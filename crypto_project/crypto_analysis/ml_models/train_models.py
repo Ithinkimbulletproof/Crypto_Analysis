@@ -1,13 +1,12 @@
 import os
 import pandas as pd
 from dotenv import load_dotenv
-from sklearn.model_selection import TimeSeriesSplit, RandomizedSearchCV
+from sklearn.model_selection import TimeSeriesSplit
 import xgboost as xgb
 import lightgbm as lgb
 import torch
+from crypto_analysis.ml_models.hyperparams_tuner import get_best_params, get_param_grid
 from crypto_analysis.ml_models.utils import (
-    save_best_params,
-    load_best_params,
     load_and_preprocess_data_by_currency,
     select_features,
     save_model_with_metadata,
@@ -20,7 +19,6 @@ from crypto_analysis.ml_models.gru_transformer import (
 )
 from crypto_analysis.ml_models.xgboost_lightgbm import (
     train_xgboost_and_lightgbm,
-    train_model,
 )
 from crypto_analysis.ml_models.prophet_arima import train_prophet, train_arima
 from crypto_analysis.ml_models.stacking import train_stacking
@@ -32,46 +30,6 @@ os.makedirs(BASE_MODELS_DIR, exist_ok=True)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Используемое устройство: {device}")
-
-
-def train_xgboost_and_lightgbm(df, params, framework, target):
-    df = df.copy()
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        five_years_ago = pd.Timestamp.now() - pd.DateOffset(years=5)
-        df = df[df["date"] >= five_years_ago]
-        df["hour"] = df["date"].dt.hour
-        df["day_of_week"] = df["date"].dt.dayofweek
-    cols_to_drop = ["cryptocurrency", "date", "news_hour", "date_y", "entities"]
-    df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
-    df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
-    if "close_price" not in df.columns:
-        raise KeyError(
-            f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
-        )
-    df["lag_1h"] = df["close_price"].shift(4)
-    df["lag_24h"] = df["close_price"].shift(96)
-    df = df.dropna()
-
-    df["price_1h"] = df["lag_1h"]
-    df["price_24h"] = df["lag_24h"]
-    X = df.drop(columns=["close_price", "price_1h", "price_24h"])
-
-    if target:
-        y = df[target]
-        horizon = "1 час" if target == "price_1h" else "24 часа"
-        print(f"Обучение {framework.upper()} для предсказания цены через {horizon}:")
-        return train_model(X, y, model_type=framework, params=params)
-
-    y_1h = df["price_1h"]
-    y_24h = df["price_24h"]
-    models = {}
-    for timeframe, y in [("1h", y_1h), ("24h", y_24h)]:
-        print(f"Обучение {framework.upper()} для предсказания цены через {timeframe}:")
-        models[f"{framework}_{timeframe}"] = train_model(
-            X, y, model_type=framework, params=params
-        )
-    return models
 
 
 def train_and_save_models():
@@ -94,30 +52,6 @@ def train_and_save_models():
         )
 
     tscv = TimeSeriesSplit(n_splits=10)
-    param_grid_xgb = {
-        "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
-        "max_depth": [5, 6, 7, 8, 9, 10, 11, 12],
-        "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
-        "subsample": [0.6, 0.7, 0.8, 0.9, 1.0],
-        "colsample_bytree": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-        "gamma": [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5],
-        "min_child_weight": [1, 2, 3, 4, 5, 6],
-        "reg_alpha": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
-        "reg_lambda": [0.5, 1, 1.25, 1.5, 1.75, 2],
-    }
-    param_grid_lgb = {
-        "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
-        "max_depth": [10, 15, 17, 20, 23, 25, 30],
-        "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
-        "num_leaves": [100, 150, 170, 190, 210, 230, 250, 300],
-        "subsample": [0.6, 0.7, 0.8, 0.9, 1.0],
-        "bagging_fraction": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-        "bagging_freq": [0, 5, 10, 15],
-        "feature_fraction": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-        "min_child_samples": [10, 20, 25, 30, 35, 40, 50],
-        "reg_alpha": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
-        "reg_lambda": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
-    }
 
     xgb_model = xgb.XGBRegressor(
         objective="reg:squarederror", tree_method="hist", device="cuda"
@@ -125,28 +59,6 @@ def train_and_save_models():
     lgb_model = lgb.LGBMRegressor(
         objective="regression", device="gpu", force_col_wise=True, verbose=-1
     )
-
-    def get_best_params(model, param_grid, X, y, params_file, model_desc):
-        if os.path.exists(params_file):
-            best_params = load_best_params(params_file)
-            print(f"✅ Загружены оптимальные параметры для {model_desc} для {currency}")
-        else:
-            random_search = RandomizedSearchCV(
-                model,
-                param_grid,
-                cv=tscv,
-                scoring="neg_mean_squared_error",
-                n_jobs=1,
-                n_iter=50,
-                random_state=42,
-            )
-            random_search.fit(X, y)
-            best_params = random_search.best_params_
-            save_best_params(best_params, params_file)
-            print(
-                f"✅ Оптимизация {model_desc} для {currency} завершена и параметры сохранены"
-            )
-        return best_params
 
     for currency, data in data_by_currency.items():
         print(f"\nОбучение моделей для {currency}...")
@@ -189,22 +101,24 @@ def train_and_save_models():
             )
             best_params_xgb[horizon] = get_best_params(
                 xgb_model,
-                param_grid_xgb,
+                get_param_grid("xgb"),
                 X_train_features,
                 df_train_std[target_col],
                 params_file_xgb,
-                f"XGBoost ({horizon})",
+                f"XGBoost ({horizon}) для {currency}",
+                cv=tscv,
             )
             params_file_lgb = os.path.join(
                 BASE_MODELS_DIR, f"best_params_lgb_{horizon}_{currency}.json"
             )
             best_params_lgb[horizon] = get_best_params(
                 lgb_model,
-                param_grid_lgb,
+                get_param_grid("lgb"),
                 X_train_features,
                 df_train_std[target_col],
                 params_file_lgb,
-                f"LightGBM ({horizon})",
+                f"LightGBM ({horizon}) для {currency}",
+                cv=tscv,
             )
 
         gru_models, transformer_models = {}, {}
