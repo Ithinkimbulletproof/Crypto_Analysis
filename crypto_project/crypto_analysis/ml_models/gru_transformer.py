@@ -54,6 +54,7 @@ def train_gru_attention(
     impute_method,
     hidden_size,
     num_layers,
+    device,
     validation_data=None,
     early_stopping_rounds=None,
 ):
@@ -157,6 +158,7 @@ def train_transformer(
     d_model,
     num_layers,
     nhead,
+    device,
     validation_data=None,
     early_stopping_rounds=None,
 ):

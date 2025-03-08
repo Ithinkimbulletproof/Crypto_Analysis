@@ -51,7 +51,7 @@ def train_and_save_models():
             "✅ Переменная CRYPTOPAIRS не установлена – будут обучаться модели для всех криптовалют."
         )
 
-    tscv = TimeSeriesSplit(n_splits=10)
+    tscv = TimeSeriesSplit(n_splits=5)
 
     xgb_model = xgb.XGBRegressor(
         objective="reg:squarederror", tree_method="hist", device="cuda"
