@@ -78,6 +78,7 @@ def train_gru_attention(
 
     best_val_loss = float("inf")
     patience_counter = 0
+    best_state_dict = model.state_dict()
 
     model.train()
     for epoch in range(epochs):
@@ -95,7 +96,7 @@ def train_gru_attention(
         scheduler.step(avg_loss)
         current_lr = scheduler.get_last_lr()[0]
         print(
-            f"GRU_Attention Epoch {epoch+1}/{epochs}, Loss: {avg_loss:.4f}, LR: {current_lr:.6f}"
+            f"GRU_Attention Epoch {epoch + 1}/{epochs}, Loss: {avg_loss:.4f}, LR: {current_lr:.6f}"
         )
 
         if validation_data is not None and early_stopping_rounds is not None:
@@ -120,7 +121,7 @@ def train_gru_attention(
             else:
                 patience_counter += 1
                 if patience_counter >= early_stopping_rounds:
-                    print(f"  Early stopping at epoch {epoch+1}")
+                    print(f"  Early stopping at epoch {epoch + 1}")
                     model.load_state_dict(best_state_dict)
                     return model
     return model
@@ -164,13 +165,26 @@ def train_transformer(
 ):
     X_train = impute_missing(X_train, method=impute_method)
     y_train = impute_missing(y_train, method=impute_method)
-    X_seq, y_seq = create_sequences(X_train, y_train, seq_len)
 
+    news_keywords = ["news", "vader", "bert", "combined", "entities"]
+    for col in X_train.columns:
+        if any(keyword in col.lower() for keyword in news_keywords):
+            flag_col = col + "_flag"
+            X_train[flag_col] = (~X_train[col].isna()).astype(int)
+            X_train[col] = X_train[col].fillna(0)
+
+    train_mean = X_train.mean()
+    train_std = X_train.std().replace(0, 1)
+    X_train = (X_train - train_mean) / train_std
+
+    X_seq, y_seq = create_sequences(X_train, y_train, seq_len)
     X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(device)
     y_tensor = torch.tensor(y_seq.reshape(-1, 1), dtype=torch.float32).to(device)
-
-    dataset = TensorDataset(X_tensor, y_tensor)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    dataset = DataLoader(
+        torch.utils.data.TensorDataset(X_tensor, y_tensor),
+        batch_size=batch_size,
+        shuffle=True,
+    )
 
     input_size = X_train.shape[1]
     model = TransformerModel(input_size, d_model, num_layers, nhead, dropout).to(device)
@@ -182,29 +196,37 @@ def train_transformer(
 
     best_val_loss = float("inf")
     patience_counter = 0
+    best_state_dict = model.state_dict()
 
     model.train()
     for epoch in range(epochs):
         total_loss = 0
-        for X_batch, y_batch in dataloader:
+        for X_batch, y_batch in dataset:
             X_batch, y_batch = X_batch.to(device), y_batch.to(device)
             optimizer.zero_grad()
             outputs = model(X_batch)
             loss = criterion(outputs, y_batch)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
             optimizer.step()
             total_loss += loss.item()
-        avg_loss = total_loss / len(dataloader)
+        avg_loss = total_loss / len(dataset)
         scheduler.step(avg_loss)
         current_lr = scheduler.get_last_lr()[0]
         print(
-            f"Transformer Epoch {epoch+1}/{epochs}, Loss: {avg_loss:.4f}, LR: {current_lr:.6f}"
+            f"Transformer Epoch {epoch + 1}/{epochs}, Loss: {avg_loss:.4f}, LR: {current_lr:.6f}"
         )
 
         if validation_data is not None and early_stopping_rounds is not None:
             X_val, y_val = validation_data
             X_val = impute_missing(X_val, method=impute_method)
             y_val = impute_missing(y_val, method=impute_method)
+            for col in X_val.columns:
+                if any(keyword in col.lower() for keyword in news_keywords):
+                    flag_col = col + "_flag"
+                    X_val[flag_col] = (~X_val[col].isna()).astype(int)
+                    X_val[col] = X_val[col].fillna(0)
+            X_val = (X_val - train_mean) / train_std
             X_val_seq, y_val_seq = create_sequences(X_val, y_val, seq_len)
             X_val_tensor = torch.tensor(X_val_seq, dtype=torch.float32).to(device)
             y_val_tensor = torch.tensor(
@@ -223,7 +245,7 @@ def train_transformer(
             else:
                 patience_counter += 1
                 if patience_counter >= early_stopping_rounds:
-                    print(f"  Early stopping at epoch {epoch+1}")
+                    print(f"  Early stopping at epoch {epoch + 1}")
                     model.load_state_dict(best_state_dict)
                     return model
     return model

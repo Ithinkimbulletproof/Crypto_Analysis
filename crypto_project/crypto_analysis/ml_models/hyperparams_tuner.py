@@ -39,7 +39,7 @@ def get_param_grid(model_name: str):
 
 
 def get_best_params(
-    model, param_grid, X, y, params_file, model_desc, cv, n_iter=10, random_state=42
+    model, param_grid, X, y, params_file, model_desc, cv, n_iter=25, random_state=42
 ):
     if os.path.exists(params_file):
         best_params = load_best_params(params_file)

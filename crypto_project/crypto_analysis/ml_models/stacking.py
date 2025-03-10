@@ -9,7 +9,6 @@ import xgboost as xgb
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Устройство: {'GPU' if torch.cuda.is_available() else 'CPU'}")
 print(torch.cuda.is_available())
 print(torch.cuda.get_device_name(0))
 print(xgb.__version__)
@@ -133,7 +132,9 @@ def get_model_predictions(model, name, X, raw_data=None):
         return pred_array
 
 
-def train_stacking(models, X_train, y_train, raw_data=None, epochs=100, lr=0.01):
+def train_stacking(
+    models, X_train, y_train, raw_data=None, epochs=200, lr=0.005, device=device
+):
     preds = []
     for name, model in models.items():
         if name.startswith("xgboost") or name.startswith("lightgbm"):

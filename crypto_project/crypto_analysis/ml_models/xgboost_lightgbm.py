@@ -35,19 +35,9 @@ def train_model(X, y, model_type, params):
     y_train, y_val = y.iloc[:split_index], y.iloc[split_index:]
 
     if model_type.lower() == "xgb":
-        X_train_cp = cp.ascontiguousarray(to_cupy_array(X_train))
-        X_val_cp = cp.ascontiguousarray(to_cupy_array(X_val))
-        y_train_cp = cp.ascontiguousarray(to_cupy_array(y_train))
-        y_val_cp = cp.ascontiguousarray(to_cupy_array(y_val))
-
-        dtrain = xgb.DMatrix(X_train_cp, label=y_train_cp)
-        dval = xgb.DMatrix(X_val_cp, label=y_val_cp)
-
-        params.update({"tree_method": "gpu_hist", "device": "cuda"})
-        model = xgb.train(
-            params, dtrain, num_boost_round=params.get("n_estimators", 100)
-        )
-        y_pred = model.predict(dval)
+        model = xgb.XGBRegressor(**params, tree_method="hist", device="cuda")
+        model.fit(X_train, y_train)
+        y_pred = model.predict(X_val)
     elif model_type.lower() == "lgb":
         params.update({"device": "gpu"})
         X_train_cp = to_cupy_array(X_train)
@@ -58,7 +48,7 @@ def train_model(X, y, model_type, params):
         val_data = lgb.Dataset(
             X_val_cp.get(), label=y_val_cp.get(), reference=train_data
         )
-        model = lgb.train(params, train_data, valid_sets=[val_data], verbose_eval=False)
+        model = lgb.train(params, train_data, valid_sets=[val_data])
         y_pred = model.predict(X_val_cp.get())
     else:
         raise ValueError("model_type должен быть 'xgb' или 'lgb'")

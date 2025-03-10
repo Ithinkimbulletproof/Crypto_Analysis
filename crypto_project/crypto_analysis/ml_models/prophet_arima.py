@@ -1,7 +1,16 @@
+import warnings
+import logging
 from prophet import Prophet
 import pmdarima as pm
 import pandas as pd
 import numpy as np
+
+warnings.filterwarnings("ignore")
+
+logger = logging.getLogger("cmdstanpy")
+logger.addHandler(logging.NullHandler())
+logger.propagate = False
+logger.setLevel(logging.CRITICAL)
 
 
 def train_prophet(series, horizon="24h", forecast_tag=None):

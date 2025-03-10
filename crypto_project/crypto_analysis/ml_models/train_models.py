@@ -29,7 +29,6 @@ BASE_MODELS_DIR = os.path.join(
 os.makedirs(BASE_MODELS_DIR, exist_ok=True)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Используемое устройство: {device}")
 
 
 def train_and_save_models():
@@ -51,11 +50,9 @@ def train_and_save_models():
             "✅ Переменная CRYPTOPAIRS не установлена – будут обучаться модели для всех криптовалют."
         )
 
-    tscv = TimeSeriesSplit(n_splits=5)
+    tscv = TimeSeriesSplit(n_splits=7)
 
-    xgb_model = xgb.XGBRegressor(
-        objective="reg:squarederror", tree_method="hist", device="cuda"
-    )
+    xgb_model = xgb.XGBRegressor(objective="reg:squarederror")
     lgb_model = lgb.LGBMRegressor(
         objective="regression", device="gpu", force_col_wise=True, verbose=-1
     )
@@ -134,14 +131,14 @@ def train_and_save_models():
                 X_tr,
                 y_tr,
                 validation_data=(X_val, y_val),
-                early_stopping_rounds=20,
+                early_stopping_rounds=10,
                 seq_len=25,
                 epochs=200,
                 batch_size=32,
                 lr=0.005,
                 dropout=0.1,
                 impute_method="ffill",
-                hidden_size=96,
+                hidden_size=128,
                 num_layers=3,
                 device=device,
             )
@@ -150,8 +147,8 @@ def train_and_save_models():
                 X_tr,
                 y_tr,
                 validation_data=(X_val, y_val),
-                early_stopping_rounds=20,
-                seq_len=15,
+                early_stopping_rounds=10,
+                seq_len=25,
                 epochs=200,
                 batch_size=64,
                 lr=0.005,
