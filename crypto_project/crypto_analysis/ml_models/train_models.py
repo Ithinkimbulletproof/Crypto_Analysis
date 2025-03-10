@@ -166,7 +166,7 @@ def train_and_save_models():
             ("24h", "close_price_24h"),
         ]:
             print(f"Обучение XGBoost для горизонта {horizon} для {currency}:")
-            best_params_xgb[horizon]["tree_method"] = "hist"
+            best_params_xgb[horizon]["tree_method"] = "gpu_hist"
             best_params_xgb[horizon]["device"] = "cuda"
             xgb_models[horizon] = train_xgboost_and_lightgbm(
                 df_train_std,

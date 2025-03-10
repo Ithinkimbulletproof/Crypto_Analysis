@@ -35,9 +35,9 @@ def train_model(X, y, model_type, params):
     y_train, y_val = y.iloc[:split_index], y.iloc[split_index:]
 
     if model_type.lower() == "xgb":
-        model = xgb.XGBRegressor(**params, tree_method="hist", device="cuda")
+        model = xgb.XGBRegressor(**params)
         model.fit(X_train, y_train)
-        y_pred = model.predict(X_val)
+        y_pred = model.predict(X_val.values)
     elif model_type.lower() == "lgb":
         params.update({"device": "gpu"})
         X_train_cp = to_cupy_array(X_train)

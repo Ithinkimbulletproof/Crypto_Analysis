@@ -7,10 +7,10 @@ from crypto_analysis.models import CryptoPrediction
 from crypto_analysis.ml_models.xgboost_lightgbm import prepare_features
 import xgboost as xgb
 
-
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(torch.cuda.is_available())
-print(torch.cuda.get_device_name(0))
+if torch.cuda.is_available():
+    print(torch.cuda.get_device_name(0))
 print(xgb.__version__)
 
 if not torch.cuda.is_available():
@@ -66,9 +66,7 @@ def get_model_predictions(model, name, X, raw_data=None):
             expected_features = booster.feature_names
             X_prepared = X_prepared.reindex(columns=expected_features, fill_value=0)
             print(f"X_prepared после reindex для {name}: {X_prepared.shape}")
-            dmatrix = xgb.DMatrix(X_prepared, enable_categorical=False)
-            model.set_param({"device": "cuda" if torch.cuda.is_available() else "cpu"})
-            pred_array = model.predict(dmatrix)
+            pred_array = model.predict(X_prepared.values)
         elif name.startswith("lightgbm"):
             expected_features = model.feature_name_
             X_prepared = X_prepared.reindex(columns=expected_features, fill_value=0)
