@@ -68,7 +68,7 @@ def get_model_predictions(model, name, X, raw_data=None):
             print(f"X_prepared после reindex для {name}: {X_prepared.shape}")
             pred_array = model.predict(X_prepared.values)
         elif name.startswith("lightgbm"):
-            expected_features = model.feature_name_
+            expected_features = model.feature_name()
             X_prepared = X_prepared.reindex(columns=expected_features, fill_value=0)
             print(f"X_prepared после reindex для {name}: {X_prepared.shape}")
             pred_array = model.predict(X_prepared)
