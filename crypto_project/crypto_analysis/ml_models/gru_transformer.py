@@ -66,7 +66,9 @@ def train_gru_attention(
     y_tensor = torch.tensor(y_seq.reshape(-1, 1), dtype=torch.float32).to(device)
 
     dataset = TensorDataset(X_tensor, y_tensor)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    dataloader = DataLoader(
+        dataset, batch_size=batch_size, shuffle=True, drop_last=True
+    )
 
     input_size = X_train.shape[1]
     model = GRUAttentionModel(input_size, hidden_size, num_layers, dropout).to(device)
