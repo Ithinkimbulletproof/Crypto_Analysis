@@ -106,28 +106,10 @@ def get_model_predictions(model, name, X, raw_data=None):
                 pred_array = np.hstack([pred_array, pred_array])
         return pred_array
 
-    elif name in ["prophet", "arima"]:
-        if name == "prophet":
-            future = model.make_future_dataframe(periods=24, freq="h")
-            forecast = model.predict(future)
-            pred_1h = forecast["yhat"].iloc[-24]
-            pred_24h = forecast["yhat"].iloc[-1]
-        else:
-            pred_1h = model.predict(n_periods=1).iloc[0]
-            pred_24h = model.predict(n_periods=24).iloc[-1]
-        pred_array = np.column_stack(
-            (np.full(len(X), pred_1h), np.full(len(X), pred_24h))
-        )
-        return pred_array
-
     else:
-        X_np = X.values if hasattr(X, "values") else X
-        pred_array = model.predict(X_np)
-        if pred_array.ndim == 1:
-            pred_array = pred_array.reshape(-1, 1)
-        if pred_array.shape[1] == 1:
-            pred_array = np.hstack([pred_array, pred_array])
-        return pred_array
+        raise ValueError(
+            f"Неизвестный тип модели для '{name}'. Допустимы только XGBoost, LightGBM и torch-модели (GRU)."
+        )
 
 
 def train_stacking(
@@ -145,10 +127,12 @@ def train_stacking(
     X_stack = np.hstack(preds_aligned)
     X_stack_tensor = torch.tensor(X_stack, dtype=torch.float32).to(device)
     y_tensor = torch.tensor(y_train.values[:min_rows], dtype=torch.float32).to(device)
+    print("X_stack_tensor device:", X_stack_tensor.device)
+    print("y_tensor device:", y_tensor.device)
 
     input_size = X_stack.shape[1]
     stacking_model = StackingModel(input_size=input_size).to(device)
-    print(f"StackingModel перемещена на {next(stacking_model.parameters()).device}")
+    print("StackingModel перемещена на", next(stacking_model.parameters()).device)
 
     optimizer = optim.Adam(stacking_model.parameters(), lr=lr)
     criterion = nn.MSELoss()

@@ -13,14 +13,8 @@ from crypto_analysis.ml_models.utils import (
     compute_relative_metrics,
     get_stacking_input,
 )
-from crypto_analysis.ml_models.gru_transformer import (
-    train_gru_attention,
-    train_transformer,
-)
-from crypto_analysis.ml_models.xgboost_lightgbm import (
-    train_xgboost_and_lightgbm,
-)
-from crypto_analysis.ml_models.prophet_arima import train_prophet, train_arima
+from crypto_analysis.ml_models.gru import train_gru_attention
+from crypto_analysis.ml_models.xgboost_lightgbm import train_xgboost_and_lightgbm
 from crypto_analysis.ml_models.stacking import train_stacking
 
 BASE_MODELS_DIR = os.path.join(
@@ -50,7 +44,7 @@ def train_and_save_models():
             "✅ Переменная CRYPTOPAIRS не установлена – будут обучаться модели для всех криптовалют."
         )
 
-    tscv = TimeSeriesSplit(n_splits=7)
+    tscv = TimeSeriesSplit(n_splits=10)
 
     xgb_model = xgb.XGBRegressor(objective="reg:squarederror")
     lgb_model = lgb.LGBMRegressor(
@@ -118,7 +112,7 @@ def train_and_save_models():
                 cv=tscv,
             )
 
-        gru_models, transformer_models = {}, {}
+        gru_models = {}
         for horizon, (X_train, y_train) in {
             "1h": (X_train_hourly, y_train_hourly),
             "24h": (X_train_4h, y_train_4h),
@@ -140,23 +134,6 @@ def train_and_save_models():
                 impute_method="ffill",
                 hidden_size=128,
                 num_layers=3,
-                device=device,
-            )
-            print(f"Обучение Transformer для горизонта {horizon} для {currency}:")
-            transformer_models[horizon] = train_transformer(
-                X_tr,
-                y_tr,
-                validation_data=(X_val, y_val),
-                early_stopping_rounds=10,
-                seq_len=25,
-                epochs=200,
-                batch_size=64,
-                lr=0.005,
-                dropout=0.2,
-                impute_method="ffill",
-                d_model=64,
-                num_layers=2,
-                nhead=4,
                 device=device,
             )
 
@@ -183,26 +160,13 @@ def train_and_save_models():
                 target=target_col,
             )
 
-        print(f"Обучение Prophet для {currency}:")
-        model_prophet = train_prophet(
-            df_train_std.set_index("date")["close_price"], forecast_tag=currency
-        )
-        print(f"Обучение ARIMA для {currency}:")
-        model_arima = train_arima(
-            df_train_std.set_index("date")["close_price"], forecast_tag=currency
-        )
-
         base_models = {
             "gru_1h": gru_models["1h"],
             "gru_24h": gru_models["24h"],
-            "transformer_1h": transformer_models["1h"],
-            "transformer_24h": transformer_models["24h"],
             "xgboost_1h": xgb_models["1h"],
             "xgboost_24h": xgb_models["24h"],
             "lightgbm_1h": lgb_models["1h"],
             "lightgbm_24h": lgb_models["24h"],
-            "prophet": model_prophet,
-            "arima": model_arima,
         }
 
         print(f"Обучение стэкинговой модели для {currency} с 2 выходами...")
@@ -228,8 +192,6 @@ def train_and_save_models():
         for model_name, horizon, model, target in [
             ("gru", "1h", gru_models["1h"], "close_price_1h"),
             ("gru", "24h", gru_models["24h"], "close_price_24h"),
-            ("transformer", "1h", transformer_models["1h"], "close_price_1h"),
-            ("transformer", "24h", transformer_models["24h"], "close_price_24h"),
             ("xgboost", "1h", xgb_models["1h"], "close_price_1h"),
             ("xgboost", "24h", xgb_models["24h"], "close_price_24h"),
             ("lightgbm", "1h", lgb_models["1h"], "close_price_1h"),
@@ -258,20 +220,6 @@ def train_and_save_models():
             (stacking_model, "stacking", "unified", currency, metrics_stack),
             (gru_models["1h"], "gru", "1h", currency, metrics.get("gru_1h")),
             (gru_models["24h"], "gru", "24h", currency, metrics.get("gru_24h")),
-            (
-                transformer_models["1h"],
-                "transformer",
-                "1h",
-                currency,
-                metrics.get("transformer_1h"),
-            ),
-            (
-                transformer_models["24h"],
-                "transformer",
-                "24h",
-                currency,
-                metrics.get("transformer_24h"),
-            ),
             (xgb_models["1h"], "xgboost", "1h", currency, metrics.get("xgboost_1h")),
             (xgb_models["24h"], "xgboost", "24h", currency, metrics.get("xgboost_24h")),
             (lgb_models["1h"], "lightgbm", "1h", currency, metrics.get("lightgbm_1h")),
@@ -282,8 +230,6 @@ def train_and_save_models():
                 currency,
                 metrics.get("lightgbm_24h"),
             ),
-            (model_prophet, "prophet", currency, currency, None),
-            (model_arima, "arima", currency, currency, None),
         ]
         for mdl, mdl_type, horizon, cur, met in models_to_save:
             save_model_with_metadata(mdl, mdl_type, horizon, cur, common_meta, met)

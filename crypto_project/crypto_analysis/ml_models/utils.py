@@ -4,6 +4,9 @@ import joblib
 import pandas as pd
 import numpy as np
 from datetime import datetime
+import torch
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 from crypto_analysis.ml_models.stacking import get_model_predictions
 
 MODEL_DIR = os.path.join(
@@ -123,11 +126,11 @@ def compute_relative_metrics(model, X, y_true, model_name=None, raw_data=None):
 
             model.eval()
             if isinstance(X, pd.DataFrame):
-                X_tensor = torch.tensor(X.values, dtype=torch.float32)
+                X_tensor = torch.tensor(X.values, dtype=torch.float32).to(device)
             elif isinstance(X, np.ndarray):
-                X_tensor = torch.tensor(X, dtype=torch.float32)
+                X_tensor = torch.tensor(X, dtype=torch.float32).to(device)
             else:
-                X_tensor = X
+                X_tensor = X.to(device)
             if X_tensor.ndim == 2:
                 X_tensor = X_tensor.unsqueeze(1)
             with torch.no_grad():
