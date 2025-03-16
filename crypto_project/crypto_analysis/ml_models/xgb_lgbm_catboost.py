@@ -2,8 +2,10 @@ import xgboost as xgb
 import lightgbm as lgb
 import pandas as pd
 import cupy as cp
+import numpy as np
 from catboost import CatBoostRegressor
 from sklearn.metrics import mean_squared_error
+from sklearn.linear_model import LinearRegression
 from crypto_analysis.ml_models.common_ml_utils import to_cupy_array
 
 
@@ -36,6 +38,7 @@ def train_model(X, y, model_type, params):
     y_train, y_val = y.iloc[:split_index], y.iloc[split_index:]
 
     if model_type.lower() == "xgb":
+        params.update({"tree_method": "gpu_hist", "predictor": "gpu_predictor"})
         model = xgb.XGBRegressor(**params)
         model.fit(X_train, y_train)
         y_pred = model.predict(X_val.values)
@@ -52,6 +55,7 @@ def train_model(X, y, model_type, params):
         model = lgb.train(params, train_data, valid_sets=[val_data])
         y_pred = model.predict(X_val_cp.get())
     elif model_type.lower() == "catboost":
+        params.update({"task_type": "GPU"})
         model = CatBoostRegressor(**params)
         model.fit(X_train, y_train, verbose=False)
         y_pred = model.predict(X_val)
@@ -65,24 +69,48 @@ def train_model(X, y, model_type, params):
     return model
 
 
-def train_xgb_lgb_catboost(df, params, framework, target):
+def train_internal_stacking(df, params_xgb, params_lgb, params_cat, target):
     df_prepared = prepare_features(df)
     df_prepared["price_1h"] = df_prepared["lag_1h"]
     df_prepared["price_24h"] = df_prepared["lag_24h"]
     X = df_prepared.drop(columns=["close_price", "price_1h", "price_24h"])
+    y = df_prepared[target]
 
-    if target:
-        y = df_prepared[target]
-        horizon = "1 час" if target == "price_1h" else "24 часа"
-        print(f"Обучение {framework.upper()} для предсказания цены через {horizon}:")
-        return train_model(X, y, model_type=framework, params=params)
+    split_index = int(len(X) * 0.8)
+    X_train, X_val = X.iloc[:split_index], X.iloc[split_index:]
+    y_train, y_val = y.iloc[:split_index], y.iloc[split_index:]
 
-    y_1h = df_prepared["price_1h"]
-    y_24h = df_prepared["price_24h"]
-    models = {}
-    for timeframe, y in [("1h", y_1h), ("24h", y_24h)]:
-        print(f"Обучение {framework.upper()} для предсказания цены через {timeframe}:")
-        models[f"{framework}_{timeframe}"] = train_model(
-            X, y, model_type=framework, params=params
-        )
-    return models
+    print("Обучение XGBoost для внутреннего стэкинга:")
+    model_xgb = train_model(X_train, y_train, model_type="xgb", params=params_xgb)
+    print("Обучение LightGBM для внутреннего стэкинга:")
+    model_lgb = train_model(X_train, y_train, model_type="lgb", params=params_lgb)
+    print("Обучение CatBoost для внутреннего стэкинга:")
+    model_cat = train_model(X_train, y_train, model_type="catboost", params=params_cat)
+
+    pred_xgb = model_xgb.predict(X_val.values)
+    pred_lgb = model_lgb.predict(X_val.values)
+    pred_cat = model_cat.predict(X_val.values)
+
+    stacking_features = np.column_stack((pred_xgb, pred_lgb, pred_cat))
+
+    meta_model = LinearRegression()
+    meta_model.fit(stacking_features, y_val)
+    meta_pred = meta_model.predict(stacking_features)
+    mse_meta = mean_squared_error(y_val, meta_pred)
+    print(f"Внутренний стэкинг: meta-model validation MSE: {mse_meta:.4f}")
+
+    return {
+        "base_models": {"xgb": model_xgb, "lgb": model_lgb, "catboost": model_cat},
+        "meta_model": meta_model,
+    }
+
+
+def predict_internal_stacking(internal_stack, X):
+    pred_xgb = internal_stack["base_models"]["xgb"].predict(X.values)
+    pred_lgb = internal_stack["base_models"]["lgb"].predict(X.values)
+    pred_cat = internal_stack["base_models"]["catboost"].predict(X.values)
+
+    import numpy as np
+
+    stacking_features = np.column_stack((pred_xgb, pred_lgb, pred_cat))
+    return internal_stack["meta_model"].predict(stacking_features)
