@@ -5,6 +5,7 @@ from sklearn.model_selection import TimeSeriesSplit
 import xgboost as xgb
 import lightgbm as lgb
 import torch
+from catboost import CatBoostRegressor
 from crypto_analysis.ml_models.hyperparams_tuner import get_best_params, get_param_grid
 from crypto_analysis.ml_models.utils import (
     load_and_preprocess_data_by_currency,
@@ -14,7 +15,7 @@ from crypto_analysis.ml_models.utils import (
     get_stacking_input,
 )
 from crypto_analysis.ml_models.gru import train_gru_attention
-from crypto_analysis.ml_models.xgboost_lightgbm import train_xgboost_and_lightgbm
+from crypto_analysis.ml_models.xgb_lgbm_catboost import train_xgb_lgb_catboost
 from crypto_analysis.ml_models.stacking import train_stacking
 
 BASE_MODELS_DIR = os.path.join(
@@ -50,6 +51,7 @@ def train_and_save_models():
     lgb_model = lgb.LGBMRegressor(
         objective="regression", device="gpu", force_col_wise=True, verbose=-1
     )
+    catboost_model = CatBoostRegressor(verbose=False)
 
     for currency, data in data_by_currency.items():
         print(f"\nОбучение моделей для {currency}...")
@@ -83,6 +85,7 @@ def train_and_save_models():
 
         best_params_xgb = {}
         best_params_lgb = {}
+        best_params_cat = {}
         for horizon, target_col in [
             ("1h", "close_price_1h"),
             ("24h", "close_price_24h"),
@@ -111,6 +114,18 @@ def train_and_save_models():
                 f"LightGBM ({horizon}) для {currency}",
                 cv=tscv,
             )
+            params_file_cat = os.path.join(
+                BASE_MODELS_DIR, f"best_params_catboost_{horizon}_{currency}.json"
+            )
+            best_params_cat[horizon] = get_best_params(
+                catboost_model,
+                get_param_grid("catboost"),
+                X_train_features,
+                df_train_std[target_col],
+                params_file_cat,
+                f"CatBoost ({horizon}) для {currency}",
+                cv=tscv,
+            )
 
         gru_models = {}
         for horizon, (X_train, y_train) in {
@@ -137,7 +152,7 @@ def train_and_save_models():
                 device=device,
             )
 
-        xgb_models, lgb_models = {}, {}
+        xgb_models, lgb_models, catboost_models = {}, {}, {}
         for horizon, target_col in [
             ("1h", "close_price_1h"),
             ("24h", "close_price_24h"),
@@ -145,7 +160,7 @@ def train_and_save_models():
             print(f"Обучение XGBoost для горизонта {horizon} для {currency}:")
             best_params_xgb[horizon]["tree_method"] = "gpu_hist"
             best_params_xgb[horizon]["device"] = "cuda"
-            xgb_models[horizon] = train_xgboost_and_lightgbm(
+            xgb_models[horizon] = train_xgb_lgb_catboost(
                 df_train_std,
                 params=best_params_xgb[horizon],
                 framework="xgb",
@@ -153,10 +168,17 @@ def train_and_save_models():
             )
             print(f"Обучение LightGBM для горизонта {horizon} для {currency}:")
             best_params_lgb[horizon]["device"] = "gpu"
-            lgb_models[horizon] = train_xgboost_and_lightgbm(
+            lgb_models[horizon] = train_xgb_lgb_catboost(
                 df_train_std,
                 params=best_params_lgb[horizon],
                 framework="lgb",
+                target=target_col,
+            )
+            print(f"Обучение CatBoost для горизонта {horizon} для {currency}:")
+            catboost_models[horizon] = train_xgb_lgb_catboost(
+                df_train_std,
+                params=best_params_cat[horizon],
+                framework="catboost",
                 target=target_col,
             )
 
@@ -167,6 +189,8 @@ def train_and_save_models():
             "xgboost_24h": xgb_models["24h"],
             "lightgbm_1h": lgb_models["1h"],
             "lightgbm_24h": lgb_models["24h"],
+            "catboost_1h": catboost_models["1h"],
+            "catboost_24h": catboost_models["24h"],
         }
 
         print(f"Обучение стэкинговой модели для {currency} с 2 выходами...")
@@ -196,8 +220,10 @@ def train_and_save_models():
             ("xgboost", "24h", xgb_models["24h"], "close_price_24h"),
             ("lightgbm", "1h", lgb_models["1h"], "close_price_1h"),
             ("lightgbm", "24h", lgb_models["24h"], "close_price_24h"),
+            ("catboost", "1h", catboost_models["1h"], "close_price_1h"),
+            ("catboost", "24h", catboost_models["24h"], "close_price_24h"),
         ]:
-            if model_name in ["xgboost", "lightgbm"]:
+            if model_name in ["xgboost", "lightgbm", "catboost"]:
                 metrics[f"{model_name}_{horizon}"] = compute_relative_metrics(
                     model,
                     X_train_features,
@@ -229,6 +255,20 @@ def train_and_save_models():
                 "24h",
                 currency,
                 metrics.get("lightgbm_24h"),
+            ),
+            (
+                catboost_models["1h"],
+                "catboost",
+                "1h",
+                currency,
+                metrics.get("catboost_1h"),
+            ),
+            (
+                catboost_models["24h"],
+                "catboost",
+                "24h",
+                currency,
+                metrics.get("catboost_24h"),
             ),
         ]
         for mdl, mdl_type, horizon, cur, met in models_to_save:

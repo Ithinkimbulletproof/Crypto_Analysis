@@ -4,7 +4,7 @@ import torch.optim as optim
 import numpy as np
 import pandas as pd
 from crypto_analysis.models import CryptoPrediction
-from crypto_analysis.ml_models.xgboost_lightgbm import prepare_features
+from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 import xgboost as xgb
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

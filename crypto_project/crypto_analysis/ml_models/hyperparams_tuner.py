@@ -1,5 +1,5 @@
 import os
-from sklearn.model_selection import RandomizedSearchCV
+from skopt import BayesSearchCV
 from crypto_analysis.ml_models.utils import load_best_params, save_best_params
 
 param_grid_xgb = {
@@ -28,25 +28,38 @@ param_grid_lgb = {
     "reg_lambda": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
 }
 
+param_grid_catboost = {
+    "iterations": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
+    "depth": [4, 5, 6, 7, 8, 9, 10, 11, 12],
+    "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
+    "l2_leaf_reg": [1, 3, 5, 7, 9, 11],
+    "border_count": [32, 50, 64, 100],
+    "bagging_temperature": [0, 1, 2, 3, 5],
+}
+
 
 def get_param_grid(model_name: str):
     if model_name == "xgb":
         return param_grid_xgb
     elif model_name == "lgb":
         return param_grid_lgb
+    elif model_name == "catboost":
+        return param_grid_catboost
     else:
         raise ValueError(f"Неизвестное имя модели: {model_name}")
 
 
 def get_best_params(
-    model, param_grid, X, y, params_file, model_desc, cv, n_iter=50, random_state=42
+    model, param_grid, X, y, params_file, model_desc, cv, n_iter=35, random_state=42
 ):
     if os.path.exists(params_file):
         best_params = load_best_params(params_file)
         print(f"✅ Загружены оптимальные параметры для {model_desc}")
     else:
-        print(f"⏳ Начинается подбор гиперпараметров для {model_desc}...")
-        random_search = RandomizedSearchCV(
+        print(
+            f"⏳ Начинается байесовская оптимизация гиперпараметров для {model_desc}..."
+        )
+        bayes_search = BayesSearchCV(
             model,
             param_grid,
             cv=cv,
@@ -56,8 +69,8 @@ def get_best_params(
             random_state=random_state,
             verbose=2,
         )
-        random_search.fit(X, y)
-        best_params = random_search.best_params_
+        bayes_search.fit(X, y)
+        best_params = bayes_search.best_params_
         save_best_params(best_params, params_file)
         print(f"✅ Оптимизация {model_desc} завершена и параметры сохранены")
     return best_params

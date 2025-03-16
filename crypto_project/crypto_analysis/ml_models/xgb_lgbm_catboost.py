@@ -2,6 +2,7 @@ import xgboost as xgb
 import lightgbm as lgb
 import pandas as pd
 import cupy as cp
+from catboost import CatBoostRegressor
 from sklearn.metrics import mean_squared_error
 from crypto_analysis.ml_models.common_ml_utils import to_cupy_array
 
@@ -50,8 +51,12 @@ def train_model(X, y, model_type, params):
         )
         model = lgb.train(params, train_data, valid_sets=[val_data])
         y_pred = model.predict(X_val_cp.get())
+    elif model_type.lower() == "catboost":
+        model = CatBoostRegressor(**params)
+        model.fit(X_train, y_train, verbose=False)
+        y_pred = model.predict(X_val)
     else:
-        raise ValueError("model_type должен быть 'xgb' или 'lgb'")
+        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
 
     mse = mean_squared_error(
         y_val.get() if isinstance(y_val, cp.ndarray) else y_val, y_pred
@@ -60,7 +65,7 @@ def train_model(X, y, model_type, params):
     return model
 
 
-def train_xgboost_and_lightgbm(df, params, framework, target):
+def train_xgb_lgb_catboost(df, params, framework, target):
     df_prepared = prepare_features(df)
     df_prepared["price_1h"] = df_prepared["lag_1h"]
     df_prepared["price_24h"] = df_prepared["lag_24h"]

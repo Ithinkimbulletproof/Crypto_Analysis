@@ -72,3 +72,4 @@ htmlcov/
 *.swo
 models/
 data_exports/
+/catboost_info/
