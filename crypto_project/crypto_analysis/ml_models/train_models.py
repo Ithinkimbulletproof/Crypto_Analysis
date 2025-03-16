@@ -1,6 +1,7 @@
 import os
 import xgboost as xgb
 import lightgbm as lgb
+from dotenv import load_dotenv
 from catboost import CatBoostRegressor
 from crypto_analysis.ml_models.xgb_lgbm_catboost import train_internal_stacking
 from crypto_analysis.ml_models.hyperparams_tuner import (
@@ -12,17 +13,22 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
 
 
 def train_and_save_models():
-    cryptopairs_env = os.environ.get("CRYPTOPAIRS", "")
+    load_dotenv()
+    cryptopairs_env = os.getenv("CRYPTOPAIRS", "")
     allowed_pairs = [
-        pair.strip() for pair in cryptopairs_env.split(",") if pair.strip()
+        pair.replace("/", "_").strip()
+        for pair in cryptopairs_env.split(",")
+        if pair.strip()
     ]
+    print("Загруженные пары из CRYPTOPAIRS:", allowed_pairs)
 
     data_by_currency = load_and_preprocess_data_by_currency()
     horizons = ["1h", "24h"]
 
     for currency, data in data_by_currency.items():
-        if allowed_pairs and currency not in allowed_pairs:
-            print(f"Пропускаем {currency}, так как не входит в CRYPTOPAIRS")
+        normalized_currency = currency.replace("/", "_").strip()
+        if allowed_pairs and normalized_currency not in allowed_pairs:
+            print(f"Пропускаем {normalized_currency}, так как не входит в CRYPTOPAIRS")
             continue
 
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
