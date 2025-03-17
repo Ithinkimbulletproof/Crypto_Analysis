@@ -3,7 +3,10 @@ import xgboost as xgb
 import lightgbm as lgb
 from dotenv import load_dotenv
 from catboost import CatBoostRegressor
-from crypto_analysis.ml_models.xgb_lgbm_catboost import train_internal_stacking
+from crypto_analysis.ml_models.xgb_lgbm_catboost import (
+    train_internal_stacking,
+    prepare_features,
+)
 from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
     get_best_params,
@@ -34,11 +37,16 @@ def train_and_save_models():
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
         df = data["unified"]
         df = df.drop(
-            columns=["cryptocurrency", "date", "news_hour", "entities"], errors="ignore"
+            columns=["cryptocurrency", "news_hour", "entities"], errors="ignore"
         )
 
-        X = df.drop(columns=["close_price"])
-        y = df["close_price"]
+        df_prepared = prepare_features(df)
+        df_prepared["price_1h"] = df_prepared["lag_1h"]
+        df_prepared["price_24h"] = df_prepared["lag_24h"]
+        X = df_prepared.drop(
+            columns=["close_price", "price_1h", "price_24h", "date"], errors="ignore"
+        )
+        y = df_prepared["close_price"]
 
         for horizon in horizons:
             params_file_xgb = os.path.join(

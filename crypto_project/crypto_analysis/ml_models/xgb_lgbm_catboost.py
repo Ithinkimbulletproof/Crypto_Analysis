@@ -24,6 +24,7 @@ def prepare_features(df):
         raise KeyError(
             f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
         )
+    df["current_price"] = df["close_price"]
     df["lag_1h"] = df["close_price"].shift(4)
     df["lag_24h"] = df["close_price"].shift(96)
     df = df.dropna()
@@ -74,7 +75,9 @@ def train_internal_stacking(df, params_xgb, params_lgb, params_cat, target):
     df_prepared = prepare_features(df)
     df_prepared["price_1h"] = df_prepared["lag_1h"]
     df_prepared["price_24h"] = df_prepared["lag_24h"]
-    X = df_prepared.drop(columns=["close_price", "price_1h", "price_24h"])
+    X = df_prepared.drop(
+        columns=["close_price", "price_1h", "price_24h"], errors="ignore"
+    )
     y = df_prepared[target]
 
     split_index = int(len(X) * 0.8)

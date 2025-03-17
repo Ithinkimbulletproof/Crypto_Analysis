@@ -5,6 +5,28 @@ import numpy as np
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 
 
+def prepare_features(df):
+    df = df.copy()
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        five_years_ago = pd.Timestamp.now() - pd.DateOffset(years=5)
+        df = df[df["date"] >= five_years_ago]
+        df["hour"] = df["date"].dt.hour
+        df["day_of_week"] = df["date"].dt.dayofweek
+    cols_to_drop = ["cryptocurrency", "news_hour", "date_y", "entities"]
+    df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
+    df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
+    if "close_price" not in df.columns:
+        raise KeyError(
+            f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
+        )
+    df["current_price"] = df["close_price"]
+    df["lag_1h"] = df["close_price"].shift(4)
+    df["lag_24h"] = df["close_price"].shift(96)
+    df = df.dropna()
+    return df
+
+
 def load_base_model(model_dir, model_name, horizon, currency):
     filename = f"{model_name}_{horizon}_{currency}.pkl"
     path = os.path.join(model_dir, filename)
@@ -27,7 +49,7 @@ def create_predictions_csv(
 
     df_processed = prepare_features(df_raw)
     X = df_processed.drop(
-        columns=["close_price", "price_1h", "price_24h"], errors="ignore"
+        columns=["close_price", "lag_1h", "lag_24h", "date"], errors="ignore"
     )
 
     base_models = {}
@@ -52,7 +74,7 @@ def create_predictions_csv(
 
 
 def load_meta_model(model_dir, horizon, currency):
-    filename = f"meta_model_{horizon}_stacking_{currency}.pkl"
+    filename = f"meta_model_{horizon}_{currency}.pkl"
     path = os.path.join(model_dir, filename)
     if not os.path.exists(path):
         raise FileNotFoundError(f"Meta-модель не найдена: {path}")
@@ -60,7 +82,7 @@ def load_meta_model(model_dir, horizon, currency):
     return meta_model
 
 
-def final_prediction(meta_model, predictions_csv_path, output_final_csv):
+def final_prediction(meta_model, predictions_csv_path, output_final_csv, currency):
     df = pd.read_csv(predictions_csv_path)
     required_columns = ["pred_xgb", "pred_lgb", "pred_cat"]
     for col in required_columns:
@@ -70,12 +92,15 @@ def final_prediction(meta_model, predictions_csv_path, output_final_csv):
     X_stacking = df[required_columns].values
     df["final_prediction"] = meta_model.predict(X_stacking)
 
+    final_value = df["final_prediction"].iloc[-1]
+
+    final_df = pd.DataFrame({"currency": [currency], "final_prediction": [final_value]})
+
     if not os.path.exists(os.path.dirname(output_final_csv)):
         os.makedirs(os.path.dirname(output_final_csv))
-
-    df.to_csv(output_final_csv, index=False)
-    print(f"🚀 Финальные предсказания сохранены в: {output_final_csv}")
-    return df["final_prediction"]
+    final_df.to_csv(output_final_csv, index=False)
+    print(f"🚀 Финальное предсказание сохранено в: {output_final_csv}")
+    return final_value
 
 
 def run_predictions():
@@ -88,9 +113,16 @@ def run_predictions():
     currency = "BTC_USDT"
     raw_csv_filename = "unified_data_BTC_USDT.csv"
 
+    raw_csv_path = os.path.join(data_directory, raw_csv_filename)
+    df_raw = pd.read_csv(raw_csv_path)
+    df_raw["date"] = pd.to_datetime(df_raw["date"], errors="coerce")
+    df_raw = df_raw.sort_values(by="date")
+    current_price = df_raw["close_price"].iloc[-1]
+
     results = {}
 
     for horizon in horizons:
+        print(f"\n🔎 Обработка горизонта: {horizon} для валюты: {currency}")
         base_output_csv = f"predictions_data_{horizon}.csv"
         final_output_csv = os.path.join(
             final_predictions_directory, f"final_predictions_{horizon}.csv"
@@ -107,12 +139,16 @@ def run_predictions():
         )
 
         meta_model = load_meta_model(model_directory, horizon, currency)
-        final_preds = final_prediction(
-            meta_model, predictions_csv_path, final_output_csv
+        final_pred = final_prediction(
+            meta_model, predictions_csv_path, final_output_csv, currency
         )
 
-        results[horizon] = final_preds
-        print(f"\n📈 Финальные предсказания для горизонта {horizon}:")
-        print(final_preds)
+        results[horizon] = final_pred
 
+        print("-" * 60)
+        print(f"Цена сейчас: {current_price:.2f}")
+        print(f"Цена через {horizon}: {final_pred:.2f}")
+        print("-" * 60)
+
+    print("\nРезультаты:", results)
     return results
