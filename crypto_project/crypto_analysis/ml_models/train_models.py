@@ -91,14 +91,12 @@ def train_and_save_models():
                 save_model_with_metadata(
                     model,
                     name=f"{model_name}_{horizon}",
-                    tag="stacking",
                     currency=currency,
                     data=data,
                 )
             save_model_with_metadata(
                 internal_stack["meta_model"],
                 name=f"meta_model_{horizon}",
-                tag="stacking",
                 currency=currency,
                 data=data,
             )

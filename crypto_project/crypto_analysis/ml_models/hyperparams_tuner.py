@@ -81,8 +81,8 @@ def select_features(X, y, var_threshold=1e-4, corr_threshold=0.05):
     return X[selected_features]
 
 
-def save_model_with_metadata(model, name, tag, currency, data, metrics=None):
-    model_path = os.path.join(MODEL_DIR, f"{name}_{tag}_{currency}.pkl")
+def save_model_with_metadata(model, name, currency, data, metrics=None):
+    model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
     joblib.dump(model, model_path)
     df_unified = data["unified"]
     last_date = df_unified["date"].max()
@@ -92,19 +92,18 @@ def save_model_with_metadata(model, name, tag, currency, data, metrics=None):
     else:
         last_date = "unknown"
     metadata = {
-        "model_name": f"{name}_{tag}_{currency}",
-        "forecast_tag": tag,
+        "model_name": f"{name}_{currency}",
         "currency": currency,
         "last_processed_date": last_date,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     if metrics is not None:
         metadata["relative_metrics"] = metrics
-    meta_path = os.path.join(MODEL_DIR, f"{name}_{tag}_{currency}_meta.json")
+    meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
     print(
-        f"✅ Модель {name}_{tag}_{currency} сохранена по пути: {model_path} с метаданными: {meta_path}"
+        f"✅ Модель {name}_{currency} сохранена по пути: {model_path} с метаданными: {meta_path}"
     )
 
 

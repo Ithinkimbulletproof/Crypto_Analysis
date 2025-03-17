@@ -38,12 +38,13 @@ def train_model(X, y, model_type, params):
     y_train, y_val = y.iloc[:split_index], y.iloc[split_index:]
 
     if model_type.lower() == "xgb":
-        params.update({"tree_method": "hist", "device": "cuda"})
+        params.update({"tree_method": "gpu_hist", "predictor": "gpu_predictor"})
         model = xgb.XGBRegressor(**params)
         model.fit(X_train, y_train)
-        y_pred = model.predict(X_val.values)
+        X_val_gpu = cp.asarray(X_val.values)
+        y_pred = model.predict(X_val_gpu)
     elif model_type.lower() == "lgb":
-        params.update({"device": "gpu"})
+        params.update({"device": "gpu", "verbose": -1})
         X_train_cp = to_cupy_array(X_train)
         X_val_cp = to_cupy_array(X_val)
         y_train_cp = to_cupy_array(y_train)
@@ -109,8 +110,5 @@ def predict_internal_stacking(internal_stack, X):
     pred_xgb = internal_stack["base_models"]["xgb"].predict(X.values)
     pred_lgb = internal_stack["base_models"]["lgb"].predict(X.values)
     pred_cat = internal_stack["base_models"]["catboost"].predict(X.values)
-
-    import numpy as np
-
     stacking_features = np.column_stack((pred_xgb, pred_lgb, pred_cat))
     return internal_stack["meta_model"].predict(stacking_features)
