@@ -14,7 +14,7 @@ def prepare_features(df):
         df = df[df["date"] >= five_years_ago]
         df["hour"] = df["date"].dt.hour
         df["day_of_week"] = df["date"].dt.dayofweek
-    cols_to_drop = ["cryptocurrency", "news_hour", "date_y", "entities"]
+    cols_to_drop = ["cryptocurrency", "entities"]
     df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
     df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
     if "close_price" not in df.columns:

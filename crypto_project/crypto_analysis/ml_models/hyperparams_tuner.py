@@ -48,14 +48,15 @@ def load_and_preprocess_data_by_currency():
                 and os.path.exists(processed_train_std_file)
                 and os.path.exists(processed_train_minmax_file)
             ):
-                df_unified = pd.read_csv(
-                    unified_file, parse_dates=["date"], low_memory=False
-                )
-                df_train_std = pd.read_csv(
-                    processed_train_std_file, parse_dates=["date"], low_memory=False
-                )
+                df_unified = pd.read_csv(unified_file, low_memory=False)
+                df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
+                df_train_std = pd.read_csv(processed_train_std_file, low_memory=False)
+                df_train_std["date"] = pd.to_datetime(df_train_std["date"], unit="s")
                 df_train_minmax = pd.read_csv(
-                    processed_train_minmax_file, parse_dates=["date"], low_memory=False
+                    processed_train_minmax_file, low_memory=False
+                )
+                df_train_minmax["date"] = pd.to_datetime(
+                    df_train_minmax["date"], unit="s"
                 )
                 df_unified.sort_values("date", inplace=True)
                 df_train_std.sort_values("date", inplace=True)
