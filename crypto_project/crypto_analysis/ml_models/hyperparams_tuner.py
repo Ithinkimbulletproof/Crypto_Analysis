@@ -7,6 +7,9 @@ from datetime import datetime
 import torch
 from skopt import BayesSearchCV
 from crypto_analysis.ml_models.stacking import get_model_predictions
+import logging
+
+logging.getLogger("lightgbm").setLevel(logging.ERROR)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -193,7 +196,7 @@ def get_stacking_input(base_models, X, raw_data=None):
 
 
 param_grid_xgb = {
-    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
+    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
     "max_depth": [5, 6, 7, 8, 9, 10, 11, 12],
     "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
     "subsample": [0.6, 0.7, 0.8, 0.9, 1.0],
@@ -205,7 +208,7 @@ param_grid_xgb = {
 }
 
 param_grid_lgb = {
-    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
+    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
     "max_depth": [10, 15, 17, 20, 23, 25, 30],
     "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
     "num_leaves": [100, 150, 170, 190, 210, 230, 250, 300],
@@ -219,7 +222,7 @@ param_grid_lgb = {
 }
 
 param_grid_catboost = {
-    "iterations": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750],
+    "iterations": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
     "depth": [4, 5, 6, 7, 8, 9, 10, 11, 12],
     "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
     "l2_leaf_reg": [1, 3, 5, 7, 9, 11],
@@ -240,7 +243,7 @@ def get_param_grid(model_name: str):
 
 
 def get_best_params(
-    model, param_grid, X, y, params_file, model_desc, cv, n_iter=30, random_state=42
+    model, param_grid, X, y, params_file, model_desc, cv, n_iter=75, random_state=42
 ):
     if os.path.exists(params_file):
         best_params = load_best_params(params_file)

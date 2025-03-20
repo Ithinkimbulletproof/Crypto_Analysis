@@ -2,6 +2,7 @@ import os
 import pandas as pd
 import joblib
 import numpy as np
+import statsmodels.api as sm
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 
 
@@ -21,8 +22,8 @@ def prepare_features(df):
             f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
         )
     df["current_price"] = df["close_price"]
-    df["lag_1h"] = df["close_price"].shift(4)
-    df["lag_24h"] = df["close_price"].shift(96)
+    df["lag_1h"] = df["close_price"].shift(1)
+    df["lag_24h"] = df["close_price"].shift(24)
     df = df.dropna()
     return df
 
@@ -82,7 +83,9 @@ def load_meta_model(model_dir, horizon, currency):
     return meta_model
 
 
-def final_prediction(meta_model, predictions_csv_path, output_final_csv, currency):
+def final_prediction_with_confidence(
+    meta_model, predictions_csv_path, output_final_csv, currency, alpha=0.05
+):
     df = pd.read_csv(predictions_csv_path)
     required_columns = ["pred_xgb", "pred_lgb", "pred_cat"]
     for col in required_columns:
@@ -90,17 +93,32 @@ def final_prediction(meta_model, predictions_csv_path, output_final_csv, currenc
             raise KeyError(f"В CSV отсутствует колонка {col}. Проверьте входной файл.")
 
     X_stacking = df[required_columns].values
-    df["final_prediction"] = meta_model.predict(X_stacking)
 
-    final_value = df["final_prediction"].iloc[-1]
+    if hasattr(meta_model, "get_prediction"):
+        X_with_const = sm.add_constant(X_stacking, has_constant="add")
+        predictions = meta_model.get_prediction(X_with_const)
+        pred_summary = predictions.summary_frame(alpha=alpha)
+        final_value = pred_summary["mean"].iloc[-1]
+        lower = pred_summary["obs_ci_lower"].iloc[-1]
+        upper = pred_summary["obs_ci_upper"].iloc[-1]
+        confidence = max(0, 100 - ((upper - lower) / final_value * 100))
+    else:
+        final_value = meta_model.predict(X_stacking)[-1]
+        confidence = None
 
-    final_df = pd.DataFrame({"currency": [currency], "final_prediction": [final_value]})
+    final_df = pd.DataFrame(
+        {
+            "currency": [currency],
+            "final_prediction": [final_value],
+            "confidence": [confidence],
+        }
+    )
 
     if not os.path.exists(os.path.dirname(output_final_csv)):
         os.makedirs(os.path.dirname(output_final_csv))
     final_df.to_csv(output_final_csv, index=False)
     print(f"🚀 Финальное предсказание сохранено в: {output_final_csv}")
-    return final_value
+    return final_value, confidence
 
 
 def run_predictions():
@@ -108,6 +126,8 @@ def run_predictions():
     data_directory = "data_exports"
     base_predictions_directory = "predictions_exports"
     final_predictions_directory = "final_predictions_exports"
+    report_directory = "reports"
+    os.makedirs(report_directory, exist_ok=True)
 
     horizons = ["1h", "24h"]
     currency = "BTC_USDT"
@@ -119,7 +139,8 @@ def run_predictions():
     df_raw = df_raw.sort_values(by="date")
     current_price = df_raw["close_price"].iloc[-1]
 
-    results = {}
+    predictions = {}
+    confidences = {}
 
     for horizon in horizons:
         print(f"\n🔎 Обработка горизонта: {horizon} для валюты: {currency}")
@@ -139,16 +160,33 @@ def run_predictions():
         )
 
         meta_model = load_meta_model(model_directory, horizon, currency)
-        final_pred = final_prediction(
+        final_pred, confidence = final_prediction_with_confidence(
             meta_model, predictions_csv_path, final_output_csv, currency
         )
 
-        results[horizon] = final_pred
+        predictions[horizon] = final_pred
+        confidences[horizon] = confidence
 
         print("-" * 60)
         print(f"Цена сейчас: {current_price:.2f}")
         print(f"Цена через {horizon}: {final_pred:.2f}")
+        if confidence is not None:
+            print(f"Уверенность: {confidence:.2f}%")
+        else:
+            print("Уровень уверенности не рассчитан")
         print("-" * 60)
 
-    print("\nРезультаты:", results)
-    return results
+    report_df = pd.DataFrame(
+        {
+            "current_price": [current_price],
+            "price_1h": [predictions.get("1h")],
+            "confidence_1h": [confidences.get("1h")],
+            "price_24h": [predictions.get("24h")],
+            "confidence_24h": [confidences.get("24h")],
+        }
+    )
+
+    report_path = os.path.join(report_directory, "prediction_report.csv")
+    report_df.to_csv(report_path, index=False)
+    print(f"\n📄 Итоговый отчет сохранён: {report_path}")
+    return report_df
