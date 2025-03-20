@@ -18,8 +18,16 @@ def get_market_data_df():
     )
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
-        df["news_hour"] = df["date"].dt.floor("h")
+        df["date"] = (
+            pd.to_datetime(df["date"])
+            .dt.tz_localize(None)
+            .apply(lambda x: x.timestamp())
+        )
+        df["news_hour"] = (
+            pd.to_datetime(df["date"], unit="s")
+            .dt.floor("h")
+            .apply(lambda x: x.timestamp())
+        )
     return df
 
 
@@ -29,8 +37,16 @@ def get_indicators_df():
     )
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
-        df["news_hour"] = df["date"].dt.floor("h")
+        df["date"] = (
+            pd.to_datetime(df["date"])
+            .dt.tz_localize(None)
+            .apply(lambda x: x.timestamp())
+        )
+        df["news_hour"] = (
+            pd.to_datetime(df["date"], unit="s")
+            .dt.floor("h")
+            .apply(lambda x: x.timestamp())
+        )
         df = df.pivot_table(
             index=["cryptocurrency", "date", "news_hour"],
             columns="indicator_name",
@@ -51,7 +67,12 @@ def get_news_sentiment_df():
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df.rename(columns={"article__published_at": "date"}, inplace=True)
-        df["news_hour"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.floor("h")
+        df["news_hour"] = (
+            pd.to_datetime(df["date"])
+            .dt.tz_localize(None)
+            .dt.floor("h")
+            .apply(lambda x: x.timestamp())
+        )
         df = (
             df.groupby("news_hour")[
                 ["vader_compound", "bert_positive", "combined_score"]
@@ -67,7 +88,12 @@ def get_key_entities_df():
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df.rename(columns={"article__published_at": "date"}, inplace=True)
-        df["news_hour"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.floor("h")
+        df["news_hour"] = (
+            pd.to_datetime(df["date"])
+            .dt.tz_localize(None)
+            .dt.floor("h")
+            .apply(lambda x: x.timestamp())
+        )
         df_entities = (
             df.groupby("news_hour")
             .agg({"entity_type": lambda x: list(x), "text": lambda x: list(x)})
@@ -128,6 +154,10 @@ def remove_outliers_iqr(data, columns):
     return data
 
 
+def get_timestamp(x):
+    return x if isinstance(x, (float, int)) else x.timestamp()
+
+
 def preprocessing_data(df):
     if "date" not in df.columns:
         if "date_x" in df.columns:
@@ -138,15 +168,24 @@ def preprocessing_data(df):
             raise KeyError("Не найдена колонка 'date' в DataFrame.")
 
     df = df.sort_values("date").reset_index(drop=True)
-    df["hour"] = df["date"].dt.hour
-    df["dayofweek"] = df["date"].dt.dayofweek
+
+    df["date_numeric"] = df["date"].apply(get_timestamp)
+    df["news_hour_numeric"] = df["news_hour"].apply(get_timestamp)
+
+    df["hour"] = pd.to_datetime(df["date"], unit="s").dt.hour
+    df["dayofweek"] = pd.to_datetime(df["date"], unit="s").dt.dayofweek
 
     price_cols = ["open_price", "high_price", "low_price", "close_price"]
     df = remove_outliers_iqr(df, price_cols)
 
     volume_cols = ["volume"]
     sentiment_cols = ["vader_compound", "bert_positive", "combined_score"]
-    numeric_cols = price_cols + volume_cols + sentiment_cols
+    numeric_cols = (
+        price_cols
+        + volume_cols
+        + sentiment_cols
+        + ["date_numeric", "news_hour_numeric"]
+    )
 
     additional_numeric = df.select_dtypes(include=[np.number]).columns.tolist()
     for col in additional_numeric:
