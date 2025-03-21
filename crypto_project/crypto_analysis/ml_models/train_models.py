@@ -49,22 +49,12 @@ def train_and_save_models():
         y = df_prepared["close_price"]
 
         for horizon in horizons:
-            params_file_xgb = os.path.join(
-                "models", f"best_params_xgb_{horizon}_{currency}.json"
-            )
-            params_file_lgb = os.path.join(
-                "models", f"best_params_lgb_{horizon}_{currency}.json"
-            )
-            params_file_cat = os.path.join(
-                "models", f"best_params_cat_{horizon}_{currency}.json"
-            )
-
             best_params_xgb = get_best_params(
                 xgb.XGBRegressor(),
                 get_param_grid("xgb"),
                 X,
                 y,
-                params_file_xgb,
+                currency,
                 f"XGBoost_{horizon}_{currency}",
                 cv=25,
             )
@@ -73,7 +63,7 @@ def train_and_save_models():
                 get_param_grid("lgb"),
                 X,
                 y,
-                params_file_lgb,
+                currency,
                 f"LightGBM_{horizon}_{currency}",
                 cv=25,
             )
@@ -82,7 +72,7 @@ def train_and_save_models():
                 get_param_grid("catboost"),
                 X,
                 y,
-                params_file_cat,
+                currency,
                 f"CatBoost_{horizon}_{currency}",
                 cv=25,
             )

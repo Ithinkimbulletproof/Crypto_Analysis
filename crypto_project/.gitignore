@@ -74,3 +74,4 @@ models/
 data_exports/
 /catboost_info/
 /predictions_exports/
+/hyperparams/

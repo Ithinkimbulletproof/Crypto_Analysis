@@ -246,7 +246,9 @@ def get_param_grid(model_name: str):
 def get_best_params(
     model, param_grid, X, y, currency, model_desc, cv, n_iter=100, random_state=42
 ):
+    currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
+    print("DEBUG: Папка для гиперпараметров будет:", params_dir)
     os.makedirs(params_dir, exist_ok=True)
     params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
 
