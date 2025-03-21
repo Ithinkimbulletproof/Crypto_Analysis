@@ -6,28 +6,6 @@ import statsmodels.api as sm
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 
 
-def prepare_features(df):
-    df = df.copy()
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        five_years_ago = pd.Timestamp.now() - pd.DateOffset(years=5)
-        df = df[df["date"] >= five_years_ago]
-        df["hour"] = df["date"].dt.hour
-        df["day_of_week"] = df["date"].dt.dayofweek
-    cols_to_drop = ["cryptocurrency", "entities"]
-    df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
-    df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
-    if "close_price" not in df.columns:
-        raise KeyError(
-            f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
-        )
-    df["current_price"] = df["close_price"]
-    df["lag_1h"] = df["close_price"].shift(1)
-    df["lag_24h"] = df["close_price"].shift(24)
-    df = df.dropna()
-    return df
-
-
 def load_base_model(model_dir, model_name, horizon, currency):
     filename = f"{model_name}_{horizon}_{currency}.pkl"
     path = os.path.join(model_dir, filename)

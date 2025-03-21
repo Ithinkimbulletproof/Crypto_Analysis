@@ -27,8 +27,8 @@ def prepare_features(df):
             f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
         )
     df["current_price"] = df["close_price"]
-    df["lag_1h"] = df["close_price"].shift(4)
-    df["lag_24h"] = df["close_price"].shift(96)
+    df["lag_1h"] = df["close_price"].shift(1)
+    df["lag_24h"] = df["close_price"].shift(24)
     df = df.dropna()
     return df
 

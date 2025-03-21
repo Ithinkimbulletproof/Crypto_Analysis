@@ -244,11 +244,15 @@ def get_param_grid(model_name: str):
 
 
 def get_best_params(
-    model, param_grid, X, y, params_file, model_desc, cv, n_iter=75, random_state=42
+    model, param_grid, X, y, currency, model_desc, cv, n_iter=100, random_state=42
 ):
+    params_dir = os.path.join("hyperparams", currency)
+    os.makedirs(params_dir, exist_ok=True)
+    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
+
     if os.path.exists(params_file):
         best_params = load_best_params(params_file)
-        print(f"✅ Загружены оптимальные параметры для {model_desc}")
+        print(f"✅ Загружены оптимальные параметры для {model_desc} из {params_file}")
     else:
         print(
             f"⏳ Начинается байесовская оптимизация гиперпараметров для {model_desc}..."
@@ -266,5 +270,7 @@ def get_best_params(
         bayes_search.fit(X, y)
         best_params = bayes_search.best_params_
         save_best_params(best_params, params_file)
-        print(f"✅ Оптимизация {model_desc} завершена и параметры сохранены")
+        print(
+            f"✅ Оптимизация {model_desc} завершена, параметры сохранены в {params_file}"
+        )
     return best_params
