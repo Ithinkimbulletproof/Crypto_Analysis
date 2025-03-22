@@ -25,10 +25,14 @@ def create_predictions_csv(
 ):
     raw_csv_path = os.path.join(data_dir, raw_csv_filename)
     df_raw = pd.read_csv(raw_csv_path)
+    df_raw = df_raw.loc[:, ~df_raw.columns.str.contains("^Unnamed")]
 
     df_processed = prepare_features(df_raw)
+    df_processed["price_1h"] = df_processed["lag_1h"]
+    df_processed["price_24h"] = df_processed["lag_24h"]
     X = df_processed.drop(
-        columns=["close_price", "lag_1h", "lag_24h", "date"], errors="ignore"
+        columns=["close_price", "current_price", "price_1h", "price_24h"],
+        errors="ignore",
     )
 
     base_models = {}

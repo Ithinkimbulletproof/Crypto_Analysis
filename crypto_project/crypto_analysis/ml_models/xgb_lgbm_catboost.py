@@ -13,8 +13,6 @@ def prepare_features(df):
     df = df.copy()
     if "date" in df.columns:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        five_years_ago = pd.Timestamp.now() - pd.DateOffset(years=5)
-        df = df[df["date"] >= five_years_ago]
         df["hour"] = df["date"].dt.hour
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
