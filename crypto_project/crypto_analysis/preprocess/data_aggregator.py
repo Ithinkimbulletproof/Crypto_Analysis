@@ -3,6 +3,8 @@ import numpy as np
 import json
 import os
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.decomposition import PCA
 from crypto_analysis.models import MarketData, IndicatorData, SentimentData, KeyEntity
 
 
@@ -139,7 +141,6 @@ def build_unified_dataframe():
 
     if not df_entities.empty:
         df_merged = pd.merge(df_merged, df_entities, on="news_hour", how="left")
-
     return df_merged
 
 
@@ -158,6 +159,34 @@ def get_timestamp(x):
     return x if isinstance(x, (float, int)) else x.timestamp()
 
 
+def process_entities_nlp(entities_series):
+    def json_to_text(json_str):
+        try:
+            data = json.loads(json_str)
+            return " ".join([f"{k}_{v}" for k, v in data.items()])
+        except Exception:
+            return ""
+
+    texts = entities_series.dropna().apply(json_to_text)
+    if texts.empty:
+        return pd.DataFrame()
+    vectorizer = TfidfVectorizer(max_features=50)
+    tfidf_matrix = vectorizer.fit_transform(texts)
+
+    pca = PCA()
+    reduced = pca.fit_transform(tfidf_matrix.toarray())
+    cumulative_variance = np.cumsum(pca.explained_variance_ratio_)
+    n_components = np.argmax(cumulative_variance >= 0.95) + 1
+    if n_components == 0:
+        n_components = 1
+    pca = PCA(n_components=n_components)
+    reduced = pca.fit_transform(tfidf_matrix.toarray())
+
+    columns = [f"entities_nlp_{i + 1}" for i in range(n_components)]
+    df_features = pd.DataFrame(reduced, index=texts.index, columns=columns)
+    return df_features
+
+
 def preprocessing_data(df):
     if "date" not in df.columns:
         if "date_x" in df.columns:
@@ -168,23 +197,38 @@ def preprocessing_data(df):
             raise KeyError("Не найдена колонка 'date' в DataFrame.")
 
     df = df.sort_values("date").reset_index(drop=True)
-
     df["date_numeric"] = df["date"].apply(get_timestamp)
     df["news_hour_numeric"] = df["news_hour"].apply(get_timestamp)
-
     df["hour"] = pd.to_datetime(df["date"], unit="s").dt.hour
     df["dayofweek"] = pd.to_datetime(df["date"], unit="s").dt.dayofweek
+
+    if "entities" in df.columns:
+        df["num_entities"] = df["entities"].apply(
+            lambda x: len(json.loads(x)) if pd.notnull(x) else 0
+        )
+        nlp_features = process_entities_nlp(df["entities"])
+        if not nlp_features.empty:
+            df = pd.concat([df, nlp_features], axis=1)
+        df = df.drop(columns=["entities"])
 
     price_cols = ["open_price", "high_price", "low_price", "close_price"]
     df = remove_outliers_iqr(df, price_cols)
 
     volume_cols = ["volume"]
     sentiment_cols = ["vader_compound", "bert_positive", "combined_score"]
+    additional_numeric_cols = []
+    if "num_entities" in df.columns:
+        additional_numeric_cols.append("num_entities")
+    if "entities_nlp_1" in df.columns:
+        nlp_cols = [col for col in df.columns if col.startswith("entities_nlp_")]
+        additional_numeric_cols.extend(nlp_cols)
+
     numeric_cols = (
         price_cols
         + volume_cols
         + sentiment_cols
         + ["date_numeric", "news_hour_numeric"]
+        + additional_numeric_cols
     )
 
     additional_numeric = df.select_dtypes(include=[np.number]).columns.tolist()
@@ -305,7 +349,6 @@ def save_csv_files_by_currency():
     os.makedirs(save_path, exist_ok=True)
 
     currencies = df["cryptocurrency"].unique()
-
     for currency in currencies:
         safe_currency = str(currency).strip().replace("/", "_").replace("\\", "_")
         df_currency = df[df["cryptocurrency"] == currency].copy()
