@@ -4,6 +4,7 @@ import joblib
 import numpy as np
 import statsmodels.api as sm
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
+from crypto_analysis.ml_models.confidence_estimator import predict_with_confidence
 
 
 def load_base_model(model_dir, model_name, horizon, currency):
@@ -30,8 +31,10 @@ def create_predictions_csv(
     df_processed = prepare_features(df_raw)
     df_processed["price_1h"] = df_processed["lag_1h"]
     df_processed["price_24h"] = df_processed["lag_24h"]
+    df_processed["actual_close_price"] = df_processed["close_price"]
+
     X = df_processed.drop(
-        columns=["close_price", "current_price", "price_1h", "price_24h"],
+        columns=["close_price", "price_1h", "price_24h", "actual_close_price"],
         errors="ignore",
     )
 
@@ -66,24 +69,31 @@ def load_meta_model(model_dir, horizon, currency):
 
 
 def final_prediction_with_confidence(
-    meta_model, predictions_csv_path, output_final_csv, currency, alpha=0.05
+    meta_model,
+    predictions_csv_path,
+    output_final_csv,
+    currency,
+    alpha=0.05,
+    threshold=10,
 ):
     df = pd.read_csv(predictions_csv_path)
-    required_columns = ["pred_xgb", "pred_lgb", "pred_cat"]
+    required_columns = ["pred_xgb", "pred_lgb", "pred_cat", "actual_close_price"]
     for col in required_columns:
         if col not in df.columns:
             raise KeyError(f"В CSV отсутствует колонка {col}. Проверьте входной файл.")
 
-    X_stacking = df[required_columns].values
+    X_stacking = df[["pred_xgb", "pred_lgb", "pred_cat"]].values
 
     if hasattr(meta_model, "get_prediction"):
-        X_with_const = sm.add_constant(X_stacking, has_constant="add")
-        predictions = meta_model.get_prediction(X_with_const)
-        pred_summary = predictions.summary_frame(alpha=alpha)
-        final_value = pred_summary["mean"].iloc[-1]
-        lower = pred_summary["obs_ci_lower"].iloc[-1]
-        upper = pred_summary["obs_ci_upper"].iloc[-1]
-        confidence = max(0, 100 - ((upper - lower) / final_value * 100))
+        mean_price = df["actual_close_price"].mean()
+        pred_mean, lower, upper, confidence = predict_with_confidence(
+            meta_model,
+            X_stacking,
+            alpha=alpha,
+            threshold=threshold,
+            mean_price=mean_price,
+        )
+        final_value = pred_mean[-1]
     else:
         final_value = meta_model.predict(X_stacking)[-1]
         confidence = None

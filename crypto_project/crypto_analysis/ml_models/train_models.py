@@ -36,9 +36,7 @@ def train_and_save_models():
 
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
         df = data["unified"]
-        df = df.drop(
-            columns=["cryptocurrency", "news_hour", "entities"], errors="ignore"
-        )
+        df = df.drop(columns=["cryptocurrency", "entities"], errors="ignore")
 
         df_prepared = prepare_features(df)
         df_prepared["price_1h"] = df_prepared["lag_1h"]
