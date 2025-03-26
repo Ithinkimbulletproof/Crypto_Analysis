@@ -47,18 +47,18 @@ def train_and_save_models():
                 df_prepared["price_1h"] = df_prepared["close_price"].shift(-1)
             else:
                 df_prepared["price_24h"] = df_prepared["close_price"].shift(-24)
-            df_prepared = df_prepared.dropna()
+            df_prepared_horizon = df_prepared.dropna()
 
-            X = df_prepared.drop(
+            X = df_prepared_horizon.drop(
                 columns=["close_price", "price_1h", "price_24h"], errors="ignore"
             )
-            y = df_prepared[target]
+            y = df_prepared_horizon[target]
 
             best_xgb = get_best_params(
-                XGBRegressor, get_param_grid("xgb"), X, y, currency, "xgb"
+                XGBRegressor, get_param_grid("xgb"), X, y, currency, f"xgb_{horizon}"
             )
             best_lgb = get_best_params(
-                LGBMRegressor, get_param_grid("lgb"), X, y, currency, "lgb"
+                LGBMRegressor, get_param_grid("lgb"), X, y, currency, f"lgb_{horizon}"
             )
             best_cat = get_best_params(
                 CatBoostRegressor,
@@ -66,11 +66,11 @@ def train_and_save_models():
                 X,
                 y,
                 currency,
-                "catboost",
+                f"catboost_{horizon}",
             )
 
             internal_stack = train_internal_stacking(
-                df_prepared,
+                df_prepared_horizon,
                 best_xgb,
                 best_lgb,
                 best_cat,

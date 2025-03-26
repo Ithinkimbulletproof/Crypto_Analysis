@@ -32,7 +32,7 @@ def prepare_features(df):
 def train_model_on_fold(X_train, y_train, model_type, params):
     if model_type.lower() == "xgb":
         params_copy = params.copy()
-        params_copy.update({"tree_method": "hist", "gpu_id": 0})
+        params_copy.update({"tree_method": "hist", "device": "cuda:0"})
         model = xgb.XGBRegressor(**params_copy)
         model.fit(X_train, y_train)
         return model

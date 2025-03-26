@@ -9,7 +9,6 @@ from sklearn.model_selection import TimeSeriesSplit
 import optuna
 from optuna.integration import XGBoostPruningCallback, LightGBMPruningCallback
 import gc
-from sklearn.metrics import make_scorer
 from crypto_analysis.ml_models.stacking import get_model_predictions
 import logging
 
@@ -258,7 +257,7 @@ def get_best_params(
     y,
     currency,
     model_desc,
-    cv=10,
+    cv=5,
     n_iter=300,
     random_state=42,
 ):
@@ -287,7 +286,7 @@ def get_best_params(
             else:
                 params[param] = trial.suggest_categorical(param, values)
 
-        if model_desc == "xgb":
+        if model_desc.startswith("xgb"):
             params.update(
                 {
                     "tree_method": "hist",
@@ -296,19 +295,14 @@ def get_best_params(
                     "eval_metric": "rmse",
                 }
             )
-            model = model_class(**params)
-            pruning_callback = XGBoostPruningCallback(trial, "validation_0-rmse")
-        elif model_desc == "lgb":
+        elif model_desc.startswith("lgb"):
             params.update(
                 {
                     "device": "gpu",
-                    "verbose": -1,
                     "objective": "regression",
                 }
             )
-            model = model_class(**params)
-            pruning_callback = LightGBMPruningCallback(trial, "l2")
-        elif model_desc == "catboost":
+        elif model_desc.startswith("catboost"):
             params.update(
                 {
                     "task_type": "GPU",
@@ -316,10 +310,15 @@ def get_best_params(
                     "verbose": False,
                 }
             )
-            model = model_class(**params)
-            pruning_callback = None
+
+        model = model_class(**params)
+
+        if model_desc.startswith("xgb"):
+            pruning_callback = XGBoostPruningCallback(trial, "validation_0-rmse")
+        elif model_desc.startswith("lgb"):
+            pruning_callback = LightGBMPruningCallback(trial, "l2")
         else:
-            model = model_class(**params)
+            pruning_callback = None
 
         tscv = TimeSeriesSplit(n_splits=cv)
         mape_scores = []
@@ -328,23 +327,21 @@ def get_best_params(
             X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
             y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
 
-            if len(X_val) < 100:
+            if len(X_val) < 24:
                 continue
 
-            model.fit(
+            current_model = model_class(**params)
+            current_model.fit(
                 X_train,
                 y_train,
-                eval_set=[(X_val, y_val)] if pruning_callback else None,
-                callbacks=[pruning_callback] if pruning_callback else None,
-                verbose=False,
             )
 
-            y_pred = model.predict(X_val)
+            y_pred = current_model.predict(X_val)
             mask = y_val != 0
             mape = np.mean(np.abs((y_val[mask] - y_pred[mask]) / y_val[mask])) * 100
             mape_scores.append(mape)
 
-            del model
+            del current_model
             gc.collect()
 
         return np.mean(mape_scores) if mape_scores else float("inf")
