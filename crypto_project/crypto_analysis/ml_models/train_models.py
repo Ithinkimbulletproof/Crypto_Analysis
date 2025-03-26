@@ -6,7 +6,7 @@ from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
 from crypto_analysis.ml_models.xgb_lgbm_catboost import (
     train_internal_stacking,
-    prepare_features
+    prepare_features,
 )
 from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
@@ -49,23 +49,24 @@ def train_and_save_models():
                 df_prepared["price_24h"] = df_prepared["close_price"].shift(-24)
             df_prepared = df_prepared.dropna()
 
-            X = df_prepared.drop(columns=["close_price", "price_1h", "price_24h"], errors="ignore")
+            X = df_prepared.drop(
+                columns=["close_price", "price_1h", "price_24h"], errors="ignore"
+            )
             y = df_prepared[target]
 
             best_xgb = get_best_params(
-                XGBRegressor(),
-                get_param_grid("xgb"),
-                X, y, currency, "xgb"
+                XGBRegressor, get_param_grid("xgb"), X, y, currency, "xgb"
             )
             best_lgb = get_best_params(
-                LGBMRegressor(),
-                get_param_grid("lgb"),
-                X, y, currency, "lgb"
+                LGBMRegressor, get_param_grid("lgb"), X, y, currency, "lgb"
             )
             best_cat = get_best_params(
-                CatBoostRegressor(verbose=False),
+                CatBoostRegressor,
                 get_param_grid("catboost"),
-                X, y, currency, "catboost"
+                X,
+                y,
+                currency,
+                "catboost",
             )
 
             internal_stack = train_internal_stacking(
