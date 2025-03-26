@@ -54,7 +54,7 @@ def train_and_save_models():
                 y,
                 currency,
                 f"XGBoost_{horizon}_{currency}",
-                cv=25,
+                cv=20,
             )
             best_params_lgb = get_best_params(
                 lgb.LGBMRegressor(),
@@ -63,7 +63,7 @@ def train_and_save_models():
                 y,
                 currency,
                 f"LightGBM_{horizon}_{currency}",
-                cv=25,
+                cv=20,
             )
             best_params_cat = get_best_params(
                 CatBoostRegressor(verbose=False),
@@ -72,7 +72,7 @@ def train_and_save_models():
                 y,
                 currency,
                 f"CatBoost_{horizon}_{currency}",
-                cv=25,
+                cv=20,
             )
 
             internal_stack = train_internal_stacking(
