@@ -1,11 +1,12 @@
 import os
-import xgboost as xgb
-import lightgbm as lgb
+import pandas as pd
 from dotenv import load_dotenv
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
 from crypto_analysis.ml_models.xgb_lgbm_catboost import (
     train_internal_stacking,
-    prepare_features,
+    prepare_features
 )
 from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
@@ -36,51 +37,43 @@ def train_and_save_models():
 
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
         df = data["unified"]
-        df = df.drop(columns=["cryptocurrency", "entities"], errors="ignore")
 
-        df_prepared = prepare_features(df)
-        df_prepared["price_1h"] = df_prepared["lag_1h"]
-        df_prepared["price_24h"] = df_prepared["lag_24h"]
-        X = df_prepared.drop(
-            columns=["close_price", "price_1h", "price_24h", "date"], errors="ignore"
-        )
-        y = df_prepared["close_price"]
+        df_prepared = prepare_features(df.copy())
 
         for horizon in horizons:
-            best_params_xgb = get_best_params(
-                xgb.XGBRegressor(),
+            target = "price_1h" if horizon == "1h" else "price_24h"
+
+            if target == "price_1h":
+                df_prepared["price_1h"] = df_prepared["close_price"].shift(-1)
+            else:
+                df_prepared["price_24h"] = df_prepared["close_price"].shift(-24)
+            df_prepared = df_prepared.dropna()
+
+            X = df_prepared.drop(columns=["close_price", "price_1h", "price_24h"], errors="ignore")
+            y = df_prepared[target]
+
+            best_xgb = get_best_params(
+                XGBRegressor(),
                 get_param_grid("xgb"),
-                X,
-                y,
-                currency,
-                f"XGBoost_{horizon}_{currency}",
-                cv=20,
+                X, y, currency, "xgb"
             )
-            best_params_lgb = get_best_params(
-                lgb.LGBMRegressor(),
+            best_lgb = get_best_params(
+                LGBMRegressor(),
                 get_param_grid("lgb"),
-                X,
-                y,
-                currency,
-                f"LightGBM_{horizon}_{currency}",
-                cv=20,
+                X, y, currency, "lgb"
             )
-            best_params_cat = get_best_params(
+            best_cat = get_best_params(
                 CatBoostRegressor(verbose=False),
                 get_param_grid("catboost"),
-                X,
-                y,
-                currency,
-                f"CatBoost_{horizon}_{currency}",
-                cv=20,
+                X, y, currency, "catboost"
             )
 
             internal_stack = train_internal_stacking(
-                df,
-                best_params_xgb,
-                best_params_lgb,
-                best_params_cat,
-                target="close_price",
+                df_prepared,
+                best_xgb,
+                best_lgb,
+                best_cat,
+                target=target,
             )
 
             for model_name, model in internal_stack["base_models"].items():

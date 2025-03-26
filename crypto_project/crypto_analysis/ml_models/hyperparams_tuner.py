@@ -5,7 +5,9 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 import torch
+from sklearn.model_selection import TimeSeriesSplit
 from skopt import BayesSearchCV
+from sklearn.metrics import make_scorer
 from crypto_analysis.ml_models.stacking import get_model_predictions
 import logging
 
@@ -197,38 +199,37 @@ def get_stacking_input(base_models, X, raw_data=None):
 
 
 param_grid_xgb = {
-    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
-    "max_depth": [5, 6, 7, 8, 9, 10, 11, 12],
-    "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
-    "subsample": [0.6, 0.7, 0.8, 0.9, 1.0],
-    "colsample_bytree": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-    "gamma": [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5],
-    "min_child_weight": [1, 2, 3, 4, 5, 6],
-    "reg_alpha": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
-    "reg_lambda": [0.5, 1, 1.25, 1.5, 1.75, 2],
+    "n_estimators": [300, 400, 500, 600],
+    "max_depth": [5, 6, 7, 8],
+    "learning_rate": [0.01, 0.02, 0.03, 0.05],
+    "subsample": [0.7, 0.8, 0.9],
+    "colsample_bytree": [0.7, 0.8, 0.9],
+    "gamma": [0, 0.1, 0.2],
+    "min_child_weight": [1, 3, 5],
+    "reg_alpha": [0, 0.01, 0.1],
+    "reg_lambda": [1, 1.5, 2],
 }
 
 param_grid_lgb = {
-    "n_estimators": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
-    "max_depth": [10, 15, 17, 20, 23, 25, 30],
-    "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
-    "num_leaves": [100, 150, 170, 190, 210, 230, 250, 300],
-    "subsample": [0.6, 0.7, 0.8, 0.9, 1.0],
-    "bagging_fraction": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-    "bagging_freq": [0, 5, 10, 15],
-    "feature_fraction": [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0],
-    "min_child_samples": [10, 20, 25, 30, 35, 40, 50],
-    "reg_alpha": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
-    "reg_lambda": [0, 0.001, 0.005, 0.01, 0.05, 0.1],
+    "n_estimators": [300, 400, 500, 600],
+    "learning_rate": [0.01, 0.02, 0.03],
+    "num_leaves": [150, 200, 250],
+    "subsample": [0.7, 0.8, 0.9],
+    "bagging_fraction": [0.7, 0.8, 0.9],
+    "bagging_freq": [5, 10],
+    "feature_fraction": [0.7, 0.8, 0.9],
+    "min_child_samples": [20, 30, 40],
+    "reg_alpha": [0, 0.01, 0.1],
+    "reg_lambda": [0, 0.01, 0.1],
 }
 
 param_grid_catboost = {
-    "iterations": [300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850],
-    "depth": [4, 5, 6, 7, 8, 9, 10, 11, 12],
-    "learning_rate": [0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1],
-    "l2_leaf_reg": [1, 3, 5, 7, 9, 11],
-    "border_count": [32, 50, 64, 100],
-    "bagging_temperature": [0, 1, 2, 3, 5],
+    "iterations": [300, 400, 500, 600],
+    "depth": [6, 8, 10],
+    "learning_rate": [0.01, 0.02, 0.03],
+    "l2_leaf_reg": [3, 5, 7],
+    "border_count": [32, 64, 100],
+    "bagging_temperature": [1, 2, 3],
 }
 
 
@@ -243,36 +244,40 @@ def get_param_grid(model_name: str):
         raise ValueError(f"Неизвестное имя модели: {model_name}")
 
 
+def mape_scorer(y_true, y_pred):
+    mask = y_true != 0
+    return -np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100
+
+
 def get_best_params(
-    model, param_grid, X, y, currency, model_desc, cv, n_iter=100, random_state=42
+    model, param_grid, X, y, currency, model_desc, cv=10, n_iter=200, random_state=42
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
-    print("DEBUG: Папка для гиперпараметров будет:", params_dir)
     os.makedirs(params_dir, exist_ok=True)
     params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
 
     if os.path.exists(params_file):
         best_params = load_best_params(params_file)
-        print(f"✅ Загружены оптимальные параметры для {model_desc} из {params_file}")
-    else:
-        print(
-            f"⏳ Начинается байесовская оптимизация гиперпараметров для {model_desc}..."
-        )
-        bayes_search = BayesSearchCV(
-            model,
-            param_grid,
-            cv=cv,
-            scoring="neg_mean_squared_error",
-            n_jobs=1,
-            n_iter=n_iter,
-            random_state=random_state,
-            verbose=2,
-        )
-        bayes_search.fit(X, y)
-        best_params = bayes_search.best_params_
-        save_best_params(best_params, params_file)
-        print(
-            f"✅ Оптимизация {model_desc} завершена, параметры сохранены в {params_file}"
-        )
+        print(f"✅ Загружены параметры для {model_desc} из {params_file}")
+        return best_params
+
+    print(f"⏳ Байесовская оптимизация для {model_desc}...")
+    tscv = TimeSeriesSplit(n_splits=cv)
+
+    bayes_search = BayesSearchCV(
+        model,
+        param_grid,
+        cv=tscv,
+        scoring=make_scorer(mape_scorer),
+        n_jobs=1,
+        n_iter=n_iter,
+        random_state=random_state,
+        verbose=2,
+    )
+
+    bayes_search.fit(X, y)
+    best_params = bayes_search.best_params_
+    save_best_params(best_params, params_file)
+    print(f"✅ Оптимизация завершена, параметры сохранены в {params_file}")
     return best_params
