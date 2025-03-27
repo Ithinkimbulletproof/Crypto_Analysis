@@ -8,7 +8,7 @@ from sklearn.linear_model import LinearRegression
 from sklearn.model_selection import TimeSeriesSplit
 
 
-def prepare_features(df):
+def prepare_features(df, standardize=True):
     df = df.copy()
     if "date" in df.columns:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
@@ -16,7 +16,9 @@ def prepare_features(df):
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
         df.drop(columns=["date"], inplace=True)
-    cols_to_drop = ["cryptocurrency", "date_y", "entities"]
+    cols_to_drop = ["cryptocurrency", "date_y", "entities"] + [
+        f"entities_nlp_{i}" for i in range(1, 41)
+    ]
     df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
     df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
     if "close_price" not in df.columns:
@@ -26,6 +28,25 @@ def prepare_features(df):
     df["current_price"] = df["close_price"]
     df["lag_1h"] = df["close_price"].shift(1)
     df["lag_24h"] = df["close_price"].shift(24)
+    if standardize:
+        from sklearn import preprocessing
+
+        numerical_cols = [
+            col
+            for col in df.columns
+            if df[col].dtype in ["float", "int"]
+            and col
+            not in [
+                "hour",
+                "day_of_week",
+                "date_numeric",
+                "news_hour_numeric",
+                "num_entities",
+            ]
+            + [f"entities_nlp_{i}" for i in range(1, 41)]
+        ]
+        scaler = preprocessing.StandardScaler()
+        df[numerical_cols] = scaler.fit_transform(df[numerical_cols])
     return df
 
 

@@ -38,7 +38,7 @@ def train_and_save_models():
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
         df = data["unified"]
 
-        df_prepared = prepare_features(df.copy())
+        df_prepared = prepare_features(df.copy(), standardize=True)
 
         for horizon in horizons:
             target = "price_1h" if horizon == "1h" else "price_24h"

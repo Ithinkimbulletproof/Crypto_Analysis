@@ -207,8 +207,8 @@ param_grid_xgb = {
     "colsample_bytree": (0.6, 0.95),
     "gamma": [0, 0.1, 0.2],
     "min_child_weight": (1, 10),
-    "reg_alpha": (0, 0.5),
-    "reg_lambda": (0.5, 2.0),
+    "reg_alpha": (0, 1.0),
+    "reg_lambda": (0.5, 3.0),
 }
 
 param_grid_lgb = {
@@ -220,8 +220,8 @@ param_grid_lgb = {
     "bagging_freq": [5, 10],
     "feature_fraction": (0.6, 0.95),
     "min_child_samples": (10, 50),
-    "reg_alpha": (0, 0.5),
-    "reg_lambda": (0, 0.5),
+    "reg_alpha": (0, 1.0),
+    "reg_lambda": (0.5, 3.0),
 }
 
 param_grid_catboost = {
@@ -257,8 +257,8 @@ def get_best_params(
     y,
     currency,
     model_desc,
-    cv=5,
-    n_iter=300,
+    cv=3,
+    n_iter=500,
     random_state=42,
 ):
     currency = os.path.basename(currency)
