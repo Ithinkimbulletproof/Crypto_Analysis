@@ -4,15 +4,13 @@ from dotenv import load_dotenv
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
-from crypto_analysis.ml_models.xgb_lgbm_catboost import (
-    train_internal_stacking,
-    prepare_features,
-)
+from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
     get_best_params,
     get_param_grid,
     save_model_with_metadata,
+    select_features_per_target,
 )
 
 
@@ -38,7 +36,7 @@ def train_and_save_models():
         print(f"\n🚀 Обучение для криптовалютных пар: {currency}")
         df = data["unified"]
 
-        df_prepared = prepare_features(df.copy(), standardize=True)
+        df_prepared = prepare_features(df.copy(), standardize=False)
 
         for horizon in horizons:
             target = "price_1h" if horizon == "1h" else "price_24h"
@@ -49,17 +47,35 @@ def train_and_save_models():
                 df_prepared["price_24h"] = df_prepared["close_price"].shift(-24)
             df_prepared_horizon = df_prepared.dropna()
 
-            X = df_prepared_horizon.drop(
+            X_all = df_prepared_horizon.drop(
                 columns=["close_price", "price_1h", "price_24h"], errors="ignore"
             )
+            selected_features = select_features_per_target(
+                X_all, df_prepared_horizon, target
+            )
+            X = X_all[selected_features]
             y = df_prepared_horizon[target]
 
             best_xgb = get_best_params(
                 XGBRegressor, get_param_grid("xgb"), X, y, currency, f"xgb_{horizon}"
             )
+            save_model_with_metadata(
+                best_xgb,
+                name=f"xgb_{horizon}",
+                currency=currency,
+                data=data,
+            )
+
             best_lgb = get_best_params(
                 LGBMRegressor, get_param_grid("lgb"), X, y, currency, f"lgb_{horizon}"
             )
+            save_model_with_metadata(
+                best_lgb,
+                name=f"lgb_{horizon}",
+                currency=currency,
+                data=data,
+            )
+
             best_cat = get_best_params(
                 CatBoostRegressor,
                 get_param_grid("catboost"),
@@ -68,28 +84,13 @@ def train_and_save_models():
                 currency,
                 f"catboost_{horizon}",
             )
-
-            internal_stack = train_internal_stacking(
-                df_prepared_horizon,
-                best_xgb,
-                best_lgb,
-                best_cat,
-                target=target,
-            )
-
-            for model_name, model in internal_stack["base_models"].items():
-                save_model_with_metadata(
-                    model,
-                    name=f"{model_name}_{horizon}",
-                    currency=currency,
-                    data=data,
-                )
             save_model_with_metadata(
-                internal_stack["meta_model"],
-                name=f"meta_model_{horizon}",
+                best_cat,
+                name=f"catboost_{horizon}",
                 currency=currency,
                 data=data,
             )
+
             print(
                 f"✅ Обучение и сохранение моделей для {horizon} и {currency} завершено!"
             )

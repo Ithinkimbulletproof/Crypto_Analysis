@@ -1,14 +1,12 @@
+import numpy as np
+import pandas as pd
 import xgboost as xgb
 import lightgbm as lgb
-import pandas as pd
-import numpy as np
 from catboost import CatBoostRegressor
-from sklearn.metrics import mean_squared_error
-from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import TimeSeriesSplit
+from sklearn.model_selection import train_test_split
 
 
-def prepare_features(df, standardize=True):
+def prepare_features(df, standardize=False):
     df = df.copy()
     if "date" in df.columns:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
@@ -50,31 +48,61 @@ def prepare_features(df, standardize=True):
     return df
 
 
-def train_model_on_fold(X_train, y_train, model_type, params):
+def train_model_on_fold(X, y, model_type, params):
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, shuffle=False
+    )
+
     if model_type.lower() == "xgb":
-        params_copy = params.copy()
-        params_copy.update({"tree_method": "hist", "device": "cuda:0"})
-        model = xgb.XGBRegressor(**params_copy)
-        model.fit(X_train, y_train)
+        params_gpu = params.copy()
+        params_gpu.update({"tree_method": "hist", "device": "cuda:0"})
+
+        dtrain = xgb.DMatrix(X_train, label=y_train)
+        dval = xgb.DMatrix(X_val, label=y_val)
+
+        params_gpu.pop("n_estimators", None)
+
+        model = xgb.train(
+            params=params_gpu,
+            dtrain=dtrain,
+            num_boost_round=1000,
+            evals=[(dval, "validation")],
+            early_stopping_rounds=10,
+            verbose_eval=False,
+        )
+        model.dval = dval
         return model
+
     elif model_type.lower() == "lgb":
-        params_copy = params.copy()
-        params_copy.update({"device": "gpu", "verbose": -1})
-        model = lgb.LGBMRegressor(**params_copy)
-        model.fit(X_train, y_train)
+        train_data = lgb.Dataset(X_train, label=y_train)
+        val_data = lgb.Dataset(X_val, label=y_val)
+        model = lgb.train(
+            params,
+            train_data,
+            num_boost_round=1000,
+            valid_sets=[val_data],
+            early_stopping_rounds=10,
+            verbose_eval=False,
+        )
         return model
+
     elif model_type.lower() == "catboost":
-        params_copy = params.copy()
-        params_copy.update({"task_type": "GPU", "devices": "0", "verbose": False})
-        model = CatBoostRegressor(**params_copy)
-        model.fit(X_train, y_train, verbose=False)
+        model = CatBoostRegressor(**params, task_type="GPU", verbose=False)
+        model.fit(
+            X_train,
+            y_train,
+            eval_set=(X_val, y_val),
+            early_stopping_rounds=10,
+            verbose=False,
+        )
         return model
+
     else:
-        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
+        raise ValueError("model_type должен быть xgboost, lightgbm или catboost")
 
 
-def train_internal_stacking(df, params_xgb, params_lgb, params_cat, target):
-    df_prepared = prepare_features(df)
+def train_base_models(df, params_xgb, params_lgb, params_cat, target):
+    df_prepared = prepare_features(df, standardize=False)
 
     if target == "price_1h":
         df_prepared["price_1h"] = df_prepared["close_price"].shift(-1)
@@ -90,62 +118,28 @@ def train_internal_stacking(df, params_xgb, params_lgb, params_cat, target):
     )
     y = df_prepared[target]
 
-    n_samples = len(X)
-    oof_preds_xgb = np.zeros(n_samples)
-    oof_preds_lgb = np.zeros(n_samples)
-    oof_preds_cat = np.zeros(n_samples)
-
-    n_splits = 5
-    tscv = TimeSeriesSplit(n_splits=n_splits)
-
-    for fold, (train_idx, val_idx) in enumerate(tscv.split(X)):
-        X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
-        y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
-
-        print(f"Fold {fold + 1}/{n_splits} - Обучение XGBoost:")
-        model_xgb = train_model_on_fold(
-            X_train, y_train, model_type="xgb", params=params_xgb
-        )
-        oof_preds_xgb[val_idx] = model_xgb.predict(X_val.values)
-
-        print(f"Fold {fold + 1}/{n_splits} - Обучение LightGBM:")
-        model_lgb = train_model_on_fold(
-            X_train, y_train, model_type="lgb", params=params_lgb
-        )
-        oof_preds_lgb[val_idx] = model_lgb.predict(X_val.values)
-
-        print(f"Fold {fold + 1}/{n_splits} - Обучение CatBoost:")
-        model_cat = train_model_on_fold(
-            X_train, y_train, model_type="catboost", params=params_cat
-        )
-        oof_preds_cat[val_idx] = model_cat.predict(X_val.values)
-
-    stacking_features = np.column_stack((oof_preds_xgb, oof_preds_lgb, oof_preds_cat))
-    meta_model = LinearRegression()
-    meta_model.fit(stacking_features, y)
-    meta_pred = meta_model.predict(stacking_features)
-    mse_meta = mean_squared_error(y, meta_pred)
-    print(f"Внутренний стэкинг: meta-model OOF MSE: {mse_meta:.4f}")
-
-    final_model_xgb = train_model_on_fold(X, y, model_type="xgb", params=params_xgb)
-    final_model_lgb = train_model_on_fold(X, y, model_type="lgb", params=params_lgb)
-    final_model_cat = train_model_on_fold(
-        X, y, model_type="catboost", params=params_cat
-    )
+    print("Обучение XGBoost...")
+    model_xgb = train_model_on_fold(X, y, model_type="xgb", params=params_xgb)
+    print("Обучение LightGBM...")
+    model_lgb = train_model_on_fold(X, y, model_type="lgb", params=params_lgb)
+    print("Обучение CatBoost...")
+    model_cat = train_model_on_fold(X, y, model_type="catboost", params=params_cat)
 
     return {
-        "base_models": {
-            "xgb": final_model_xgb,
-            "lgb": final_model_lgb,
-            "catboost": final_model_cat,
-        },
-        "meta_model": meta_model,
+        "xgb": model_xgb,
+        "lgb": model_lgb,
+        "catboost": model_cat,
     }
 
 
-def predict_internal_stacking(internal_stack, X):
-    pred_xgb = internal_stack["base_models"]["xgb"].predict(X.values)
-    pred_lgb = internal_stack["base_models"]["lgb"].predict(X.values)
-    pred_cat = internal_stack["base_models"]["catboost"].predict(X.values)
-    stacking_features = np.column_stack((pred_xgb, pred_lgb, pred_cat))
-    return internal_stack["meta_model"].predict(stacking_features)
+def predict_base_models(models, X):
+    X_prepared = prepare_features(X, standardize=False)
+    dmatrix = xgb.DMatrix(X_prepared)
+    pred_xgb = models["xgb"].predict(dmatrix)
+    pred_lgb = models["lgb"].predict(X_prepared)
+    pred_cat = models["catboost"].predict(X_prepared)
+    return {
+        "xgb": pred_xgb,
+        "lgb": pred_lgb,
+        "catboost": pred_cat,
+    }
