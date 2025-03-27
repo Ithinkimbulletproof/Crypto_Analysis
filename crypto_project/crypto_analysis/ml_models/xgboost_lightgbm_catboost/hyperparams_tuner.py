@@ -10,6 +10,9 @@ import pandas as pd
 import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
+from crypto_analysis.ml_models.xgboost_lightgbm_catboost.custom_callback import (
+    EarlyStopCallback,
+)
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -179,9 +182,12 @@ def get_best_params(
     cv=3,
     n_iter=100,
     random_state=42,
-    timeout=1800,
+    patience=10,
+    improvement_threshold=0.1,
 ):
-    from crypto_analysis.ml_models.xgb_lgbm_catboost import train_model_on_fold
+    from crypto_analysis.ml_models.xgboost_lightgbm_catboost.xgb_lgbm_catboost import (
+        train_model_on_fold,
+    )
 
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -244,7 +250,10 @@ def get_best_params(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
     )
-    study.optimize(objective, n_trials=n_iter, timeout=timeout)
+    early_stop = EarlyStopCallback(
+        patience=patience, improvement_threshold=improvement_threshold
+    )
+    study.optimize(objective, n_trials=n_iter, callbacks=[early_stop])
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
