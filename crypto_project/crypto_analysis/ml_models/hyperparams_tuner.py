@@ -229,7 +229,13 @@ def get_best_params(
             model = train_model_on_fold(
                 X_train, y_train, model_type=model_desc.split("_")[0], params=params
             )
-            y_pred = model.predict(xgb.DMatrix(X_val))
+
+            if "xgb" in model_desc:
+                y_pred = model.predict(xgb.DMatrix(X_val))
+            elif "lgb" in model_desc:
+                y_pred = model.predict(X_val.values)
+            elif "catboost" in model_desc:
+                y_pred = model.predict(X_val)
 
             mask = y_val != 0
             if mask.sum() == 0:

@@ -57,27 +57,38 @@ def train_and_save_models():
             X = X_all[selected_features]
             y = df_prepared_horizon[target]
 
-            best_xgb = get_best_params(
+            best_xgb_params = get_best_params(
                 XGBRegressor, get_param_grid("xgb"), X, y, currency, f"xgb_{horizon}"
             )
+            model_xgb = XGBRegressor(
+                **best_xgb_params,
+                tree_method="gpu_hist",
+                objective="reg:squarederror",
+                eval_metric="rmse",
+            )
+            model_xgb.fit(X, y)
             save_model_with_metadata(
-                best_xgb,
+                model_xgb,
                 name=f"xgb_{horizon}",
                 currency=currency,
                 data=data,
             )
 
-            best_lgb = get_best_params(
+            best_lgb_params = get_best_params(
                 LGBMRegressor, get_param_grid("lgb"), X, y, currency, f"lgb_{horizon}"
             )
+            model_lgb = LGBMRegressor(
+                **best_lgb_params, device="gpu", objective="regression"
+            )
+            model_lgb.fit(X, y)
             save_model_with_metadata(
-                best_lgb,
+                model_lgb,
                 name=f"lgb_{horizon}",
                 currency=currency,
                 data=data,
             )
 
-            best_cat = get_best_params(
+            best_cat_params = get_best_params(
                 CatBoostRegressor,
                 get_param_grid("catboost"),
                 X,
@@ -85,8 +96,12 @@ def train_and_save_models():
                 currency,
                 f"catboost_{horizon}",
             )
+            model_cat = CatBoostRegressor(
+                **best_cat_params, task_type="GPU", devices="0", verbose=False
+            )
+            model_cat.fit(X, y)
             save_model_with_metadata(
-                best_cat,
+                model_cat,
                 name=f"catboost_{horizon}",
                 currency=currency,
                 data=data,
