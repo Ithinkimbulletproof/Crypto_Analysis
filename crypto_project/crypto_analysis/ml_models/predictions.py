@@ -1,7 +1,7 @@
 import os
 import pandas as pd
 import joblib
-from crypto_analysis.ml_models.xgboost_lightgbm_catboost.xgb_lgbm_catboost import (
+from crypto_analysis.ml_models.xgb_lgbm_catboost import (
     prepare_features,
 )
 from crypto_analysis.ml_models.confidence_estimator import predict_with_confidence

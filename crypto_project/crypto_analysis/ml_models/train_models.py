@@ -3,10 +3,10 @@ from dotenv import load_dotenv
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
-from crypto_analysis.ml_models.xgboost_lightgbm_catboost.xgb_lgbm_catboost import (
+from crypto_analysis.ml_models.xgb_lgbm_catboost import (
     prepare_features,
 )
-from crypto_analysis.ml_models.xgboost_lightgbm_catboost.hyperparams_tuner import (
+from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
     get_best_params,
     get_param_grid,

@@ -14,10 +14,21 @@ def prepare_features(df, standardize=False):
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
         df.drop(columns=["date"], inplace=True)
-    cols_to_drop = ["cryptocurrency", "date_y", "entities"] + [
-        f"entities_nlp_{i}" for i in range(1, 41)
+
+    news_cols = [
+        "cryptocurrency",
+        "date_y",
+        "entities",
+        "news_hour",
+        "vader_compound",
+        "bert_positive",
+        "combined_score",
+        "news_available",
     ]
-    df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
+    news_cols += [f"entities_nlp_{i}" for i in range(1, 41)]
+
+    df.drop(columns=news_cols, inplace=True, errors="ignore")
+
     df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
     if "close_price" not in df.columns:
         raise KeyError(
@@ -81,8 +92,6 @@ def train_model_on_fold(X, y, model_type, params):
             train_data,
             num_boost_round=1000,
             valid_sets=[val_data],
-            early_stopping_rounds=10,
-            verbose_eval=False,
         )
         return model
 
