@@ -62,7 +62,8 @@ def train_and_save_models():
             )
             model_xgb = XGBRegressor(
                 **best_xgb_params,
-                tree_method="gpu_hist",
+                tree_method="hist",
+                device="cuda",
                 objective="reg:squarederror",
                 eval_metric="rmse",
             )

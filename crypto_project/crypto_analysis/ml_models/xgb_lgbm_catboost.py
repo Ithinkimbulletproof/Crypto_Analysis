@@ -66,7 +66,7 @@ def train_model_on_fold(X, y, model_type, params):
 
     if model_type.lower() == "xgb":
         params_gpu = params.copy()
-        params_gpu.update({"tree_method": "hist", "device": "cuda:0"})
+        params_gpu.update({"tree_method": "hist", "device": "cuda"})
 
         dtrain = xgb.DMatrix(X_train, label=y_train)
         dval = xgb.DMatrix(X_val, label=y_val)
@@ -90,7 +90,7 @@ def train_model_on_fold(X, y, model_type, params):
         model = lgb.train(
             params,
             train_data,
-            num_boost_round=1000,
+            num_boost_round=100,
             valid_sets=[val_data],
         )
         return model

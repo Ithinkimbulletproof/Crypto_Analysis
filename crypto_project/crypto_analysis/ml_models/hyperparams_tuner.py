@@ -177,8 +177,8 @@ def get_best_params(
     y,
     currency,
     model_desc,
-    cv=5,
-    n_iter=500,
+    cv=3,
+    n_iter=50,
     random_state=42,
 ):
     from crypto_analysis.ml_models.xgb_lgbm_catboost import (
@@ -209,7 +209,8 @@ def get_best_params(
         if "xgb" in model_desc:
             params.update(
                 {
-                    "tree_method": "gpu_hist",
+                    "tree_method": "hist",
+                    "device": "cuda",
                     "objective": "reg:squarederror",
                     "eval_metric": "rmse",
                 }
@@ -217,7 +218,7 @@ def get_best_params(
         elif "lgb" in model_desc:
             params.update({"device": "gpu", "objective": "regression"})
         elif "catboost" in model_desc:
-            params.update({"task_type": "GPU", "devices": "0", "verbose": False})
+            params.update({"devices": "0", "verbose": False})
 
         tscv = TimeSeriesSplit(n_splits=cv)
         mape_scores = []
