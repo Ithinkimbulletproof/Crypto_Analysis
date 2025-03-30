@@ -52,7 +52,7 @@ def load_and_preprocess_data_by_currency():
 def select_features_per_target(
     X, y, target_column, var_threshold=1e-4, corr_threshold=0.05
 ):
-    cache_key = hash((X.shape, y.shape, target_column, var_threshold, corr_threshold))
+    cache_key = hash((id(X), id(y), target_column, var_threshold, corr_threshold))
     if cache_key in feature_cache:
         return feature_cache[cache_key]
 
@@ -178,7 +178,7 @@ def get_best_params(
     currency,
     model_desc,
     cv=3,
-    n_iter=50,
+    n_iter=500,
     random_state=42,
 ):
     from crypto_analysis.ml_models.xgb_lgbm_catboost import (

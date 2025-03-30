@@ -86,23 +86,24 @@ def train_model_on_fold(X, y, model_type, params):
 
     elif model_type.lower() == "lgb":
         train_data = lgb.Dataset(X_train, label=y_train)
-        val_data = lgb.Dataset(X_val, label=y_val)
+        val_data = lgb.Dataset(X_val, label=y_val, reference=train_data)
+        params["verbose"] = -1
         model = lgb.train(
             params,
             train_data,
-            num_boost_round=100,
+            num_boost_round=1000,
             valid_sets=[val_data],
+            callbacks=[lgb.early_stopping(stopping_rounds=10)],
         )
         return model
 
     elif model_type.lower() == "catboost":
-        model = CatBoostRegressor(**params, task_type="GPU", verbose=False)
+        model = CatBoostRegressor(**params, task_type="GPU")
         model.fit(
             X_train,
             y_train,
             eval_set=(X_val, y_val),
             early_stopping_rounds=10,
-            verbose=False,
         )
         return model
 
