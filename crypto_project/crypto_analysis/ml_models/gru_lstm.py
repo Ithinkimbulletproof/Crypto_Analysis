@@ -8,7 +8,7 @@ from torch.utils.data import Dataset, DataLoader
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-DEFAULT_EPOCHS = 50
+DEFAULT_EPOCHS = 100
 
 
 def prepare_lstm_data(df, lookback=24, target_horizon="1h"):
