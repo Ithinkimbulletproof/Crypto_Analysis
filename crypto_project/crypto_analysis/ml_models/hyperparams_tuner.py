@@ -178,7 +178,7 @@ def get_best_params(
     currency,
     model_desc,
     cv=3,
-    n_iter=500,
+    n_iter=300,
     random_state=42,
 ):
     from crypto_analysis.ml_models.xgb_lgbm_catboost import (
