@@ -9,8 +9,9 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 from datetime import datetime
-from sklearn.model_selection import TimeSeriesSplit
-
+from sklearn.model_selection import TimeSeriesSplit, train_test_split
+from sklearn.metrics import mean_squared_error
+from crypto_analysis.ml_models.gru_lstm import prepare_lstm_data
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -69,9 +70,14 @@ def select_features_per_target(
     return selected_features
 
 
-def save_model_with_metadata(model, name, currency, data, metrics=None):
+def save_model_with_metadata(
+    model, name, currency, data, metrics=None, model_type=None
+):
     model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
-    joblib.dump(model, model_path)
+    if model_type == "pytorch":
+        torch.save(model.state_dict(), model_path)
+    else:
+        joblib.dump(model, model_path)
 
     df_unified = data["unified"]
     last_date = df_unified["date"].max()
@@ -91,6 +97,8 @@ def save_model_with_metadata(model, name, currency, data, metrics=None):
 
     if metrics is not None:
         metadata["relative_metrics"] = metrics
+    if model_type is not None:
+        metadata["model_type"] = model_type
 
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
     with open(meta_path, "w") as f:
@@ -99,36 +107,6 @@ def save_model_with_metadata(model, name, currency, data, metrics=None):
     print(
         f"✅ Модель {name}_{currency} сохранена по пути: {model_path} с метаданными: {meta_path}"
     )
-
-
-def compute_relative_metrics(model, X, y_true, model_name=None, raw_data=None):
-    if hasattr(model, "predict"):
-        y_pred = model.predict(X)
-    else:
-        model.eval()
-        X_tensor = torch.tensor(
-            X.values if isinstance(X, pd.DataFrame) else X, dtype=torch.float32
-        ).to(device)
-        with torch.no_grad():
-            y_pred = model(X_tensor).cpu().numpy().squeeze()
-
-    y_true = np.array(y_true).reshape(-1, 1)
-    y_pred = np.array(y_pred).reshape(-1, 1)
-
-    min_len = min(y_true.shape[0], y_pred.shape[0])
-    y_true, y_pred = y_true[:min_len], y_pred[:min_len]
-
-    metrics = {}
-    for i in range(y_true.shape[1]):
-        mask = y_true[:, i] != 0
-        if mask.sum() == 0:
-            continue
-        mape = (
-            np.mean(np.abs((y_true[mask, i] - y_pred[mask, i]) / y_true[mask, i])) * 100
-        )
-        metrics[f"MAPE_{i}h"] = mape
-
-    return metrics
 
 
 param_grids = {
@@ -221,7 +199,7 @@ def get_best_params(
             params.update({"devices": "0", "verbose": False})
 
         tscv = TimeSeriesSplit(n_splits=cv)
-        mape_scores = []
+        mse_scores = []
 
         for train_idx, val_idx in tscv.split(X):
             X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
@@ -238,16 +216,81 @@ def get_best_params(
             elif "catboost" in model_desc:
                 y_pred = model.predict(X_val)
 
-            mask = y_val != 0
-            if mask.sum() == 0:
-                continue
-            mape = np.mean(np.abs((y_val[mask] - y_pred[mask]) / y_val[mask])) * 100
-            mape_scores.append(mape)
+            mse = mean_squared_error(y_val, y_pred)
+            mse_scores.append(mse)
 
             del model
             gc.collect()
 
-        return np.mean(mape_scores) if mape_scores else float("inf")
+        return np.mean(mse_scores) if mse_scores else float("inf")
+
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=random_state),
+    )
+    study.optimize(objective, n_trials=n_iter)
+
+    best_params = study.best_params
+    save_best_params(best_params, params_file)
+    print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    return best_params
+
+
+def get_best_params_lstm_gru(
+    model_type,
+    df,
+    lookback,
+    target_horizon,
+    currency,
+    model_desc,
+    n_iter=50,
+    random_state=42,
+):
+    from crypto_analysis.ml_models.gru_lstm import train_lstm_gru_model
+
+    currency = os.path.basename(currency)
+    params_dir = os.path.join("hyperparams", currency)
+    os.makedirs(params_dir, exist_ok=True)
+    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
+
+    if os.path.exists(params_file):
+        return load_best_params(params_file)
+
+    print(f"⏳ Оптимизация с Optuna для {model_desc}...")
+
+    def objective(trial):
+        hidden_size = trial.suggest_int("hidden_size", 32, 256)
+        num_layers = trial.suggest_int("num_layers", 1, 3)
+        dropout = trial.suggest_float("dropout", 0.0, 0.5)
+        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
+        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64, 128])
+
+        model = train_lstm_gru_model(
+            df,
+            model_type=model_type,
+            lookback=lookback,
+            target_horizon=target_horizon,
+            epochs=100,
+            batch_size=batch_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout,
+            learning_rate=learning_rate,
+        )
+
+        X, y = prepare_lstm_data(df, lookback=lookback, target_horizon=target_horizon)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X, y, test_size=0.2, shuffle=False
+        )
+        model.eval()
+        with torch.no_grad():
+            X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
+            y_pred = model(X_val_tensor).cpu().numpy()
+            mse = mean_squared_error(y_val, y_pred)
+
+        del model
+        torch.cuda.empty_cache()
+        return mse
 
     study = optuna.create_study(
         direction="minimize",

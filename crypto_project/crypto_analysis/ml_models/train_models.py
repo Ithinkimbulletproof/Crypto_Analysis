@@ -10,6 +10,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_param_grid,
     save_model_with_metadata,
     select_features_per_target,
+    get_best_params_lstm_gru,
 )
 from crypto_analysis.ml_models.gru_lstm import train_lstm_gru_model
 
@@ -54,29 +55,40 @@ def train_catboost(X, y, currency, horizon):
     return model
 
 
-def train_lstm(df, horizon):
-    model, scaler = train_lstm_gru_model(
-        df, model_type="lstm", target_horizon=horizon, batch_size=32
+def train_rnn_model(df, model_type, horizon, currency):
+    lookback = 24
+    best_params = get_best_params_lstm_gru(
+        model_type,
+        df,
+        lookback,
+        horizon,
+        currency,
+        f"{model_type}_{horizon}",
     )
-    return model, scaler
-
-
-def train_gru(df, horizon):
-    model, scaler = train_lstm_gru_model(
-        df, model_type="gru", target_horizon=horizon, batch_size=32
+    model = train_lstm_gru_model(
+        df,
+        model_type=model_type,
+        lookback=lookback,
+        target_horizon=horizon,
+        epochs=100,
+        batch_size=best_params["batch_size"],
+        hidden_size=best_params["hidden_size"],
+        num_layers=best_params["num_layers"],
+        dropout=best_params["dropout"],
+        learning_rate=best_params["learning_rate"],
     )
-    return model, scaler
+    return model
 
 
 def train_all_models(df, currency, horizon):
-    df_prepared = prepare_features(df.copy(), standardize=False)
-    target = "price_1h" if horizon == "1h" else "price_24h"
-    df_prepared[target] = df_prepared["close_price"].shift(
-        -1 if horizon == "1h" else -24
-    )
+    df48 = df.copy()
+    df48["close_price_1h"] = df48["close_price"].shift(-1)
+    df48["close_price_24h"] = df48["close_price"].shift(-24)
+    df_prepared = prepare_features(df48.copy(), standardize=False)
+    target = "close_price_1h" if horizon == "1h" else "close_price_24h"
     df_prepared = df_prepared.dropna()
     X_all = df_prepared.drop(
-        columns=["close_price", "price_1h", "price_24h"], errors="ignore"
+        columns=["close_price", "close_price_1h", "close_price_24h"], errors="ignore"
     )
     selected_features = select_features_per_target(X_all, df_prepared, target)
     X = X_all[selected_features]
@@ -86,8 +98,8 @@ def train_all_models(df, currency, horizon):
     model_lgb = train_lgb(X, y, currency, horizon)
     model_cat = train_catboost(X, y, currency, horizon)
 
-    model_lstm, scaler_lstm = train_lstm(df, horizon)
-    model_gru, scaler_gru = train_gru(df, horizon)
+    model_lstm = train_rnn_model(df_prepared, "lstm", horizon, currency)
+    model_gru = train_rnn_model(df_prepared, "gru", horizon, currency)
 
     save_model_with_metadata(
         model_xgb, name=f"xgb_{horizon}", currency=currency, data={"unified": df}
@@ -103,7 +115,6 @@ def train_all_models(df, currency, horizon):
         name=f"lstm_{horizon}",
         currency=currency,
         data={"unified": df},
-        scaler=scaler_lstm,
         model_type="pytorch",
     )
     save_model_with_metadata(
@@ -111,7 +122,6 @@ def train_all_models(df, currency, horizon):
         name=f"gru_{horizon}",
         currency=currency,
         data={"unified": df},
-        scaler=scaler_gru,
         model_type="pytorch",
     )
 
