@@ -252,10 +252,6 @@ def preprocessing_data(df):
     if "close_price_24h" in features_to_scale:
         features_to_scale.remove("close_price_24h")
 
-    minmax_scaler = MinMaxScaler()
-    X_train_minmax = minmax_scaler.fit_transform(df_train[features_to_scale])
-    X_test_minmax = minmax_scaler.transform(df_test[features_to_scale])
-
     std_scaler = StandardScaler()
     X_train_std = std_scaler.fit_transform(df_train[features_to_scale])
     X_test_std = std_scaler.transform(df_test[features_to_scale])
@@ -263,18 +259,10 @@ def preprocessing_data(df):
     y_train = df_train[["close_price_1h", "close_price_24h"]]
     y_test = df_test[["close_price_1h", "close_price_24h"]]
 
-    target_scaler_minmax = MinMaxScaler()
-    y_train_minmax_scaled = target_scaler_minmax.fit_transform(y_train)
-    y_test_minmax_scaled = target_scaler_minmax.transform(y_test)
-
     target_scaler_std = StandardScaler()
     y_train_std_scaled = target_scaler_std.fit_transform(y_train)
     y_test_std_scaled = target_scaler_std.transform(y_test)
 
-    df_minmax_full = df.copy()
-    df_minmax_full[features_to_scale] = minmax_scaler.transform(
-        df_minmax_full[features_to_scale]
-    )
     df_std_full = df.copy()
     df_std_full[features_to_scale] = std_scaler.transform(
         df_std_full[features_to_scale]
@@ -282,30 +270,6 @@ def preprocessing_data(df):
 
     processed_data = {
         "df_original": df,
-        "df_train_minmax": pd.concat(
-            [
-                df_train.reset_index(drop=True),
-                pd.DataFrame(X_train_minmax, columns=features_to_scale),
-            ],
-            axis=1,
-        ),
-        "df_test_minmax": pd.concat(
-            [
-                df_test.reset_index(drop=True),
-                pd.DataFrame(X_test_minmax, columns=features_to_scale),
-            ],
-            axis=1,
-        ),
-        "X_train_minmax": pd.DataFrame(X_train_minmax, columns=features_to_scale),
-        "X_test_minmax": pd.DataFrame(X_test_minmax, columns=features_to_scale),
-        "y_train_minmax": y_train,
-        "y_test_minmax": y_test,
-        "y_train_minmax_scaled": pd.DataFrame(
-            y_train_minmax_scaled, columns=["close_price_1h", "close_price_24h"]
-        ),
-        "y_test_minmax_scaled": pd.DataFrame(
-            y_test_minmax_scaled, columns=["close_price_1h", "close_price_24h"]
-        ),
         "df_train_std": pd.concat(
             [
                 df_train.reset_index(drop=True),
@@ -313,28 +277,13 @@ def preprocessing_data(df):
             ],
             axis=1,
         ),
-        "df_test_std": pd.concat(
-            [
-                df_test.reset_index(drop=True),
-                pd.DataFrame(X_test_std, columns=features_to_scale),
-            ],
-            axis=1,
-        ),
         "X_train_std": pd.DataFrame(X_train_std, columns=features_to_scale),
-        "X_test_std": pd.DataFrame(X_test_std, columns=features_to_scale),
         "y_train_std": y_train,
-        "y_test_std": y_test,
         "y_train_std_scaled": pd.DataFrame(
             y_train_std_scaled, columns=["close_price_1h", "close_price_24h"]
         ),
-        "y_test_std_scaled": pd.DataFrame(
-            y_test_std_scaled, columns=["close_price_1h", "close_price_24h"]
-        ),
-        "df_minmax": df_minmax_full,
         "df_std": df_std_full,
-        "minmax_scaler": minmax_scaler,
         "std_scaler": std_scaler,
-        "target_scaler_minmax": target_scaler_minmax,
         "target_scaler_std": target_scaler_std,
     }
     return processed_data, features_to_scale
@@ -357,26 +306,9 @@ def save_csv_files_by_currency():
         unified_file = os.path.join(save_path, f"unified_data_{safe_currency}.csv")
         df_currency.to_csv(unified_file, index=False)
 
-        processed_train_minmax_file = os.path.join(
-            save_path, f"processed_train_minmax_{safe_currency}.csv"
-        )
-        processed_data["df_train_minmax"].to_csv(
-            processed_train_minmax_file, index=False
-        )
-
-        processed_test_minmax_file = os.path.join(
-            save_path, f"processed_test_minmax_{safe_currency}.csv"
-        )
-        processed_data["df_test_minmax"].to_csv(processed_test_minmax_file, index=False)
-
         processed_train_std_file = os.path.join(
             save_path, f"processed_train_std_{safe_currency}.csv"
         )
         processed_data["df_train_std"].to_csv(processed_train_std_file, index=False)
-
-        processed_test_std_file = os.path.join(
-            save_path, f"processed_test_std_{safe_currency}.csv"
-        )
-        processed_data["df_test_std"].to_csv(processed_test_std_file, index=False)
 
     return save_path

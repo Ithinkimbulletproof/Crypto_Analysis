@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset, DataLoader
 
@@ -13,36 +12,23 @@ DEFAULT_EPOCHS = 100
 
 def prepare_lstm_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        df.sort_values("date", inplace=True)
 
-    if "close_price" not in df.columns:
-        raise KeyError(
-            f"Колонка 'close_price' отсутствует. Доступные колонки: {df.columns.tolist()}"
-        )
+    required_columns = ['close_price', 'close_price_1h', 'close_price_24h']
+    for col in required_columns:
+        if col not in df.columns:
+            raise KeyError(f"Отсутствует необходимая колонка: {col}")
 
-    prices = df["close_price"].ffill().bfill().values.reshape(-1, 1)
+    target_col = 'close_price_1h' if target_horizon == "1h" else 'close_price_24h'
 
-    scaler = StandardScaler()
-    prices_scaled = scaler.fit_transform(prices)
+    features = df.drop(columns=['close_price_1h', 'close_price_24h']).values
+    target = df[target_col].values.reshape(-1, 1)
 
     X, y = [], []
-    if target_horizon == "1h":
-        shift = 1
-    elif target_horizon == "24h":
-        shift = 24
-    else:
-        raise ValueError("target_horizon должен быть '1h' или '24h'")
+    for i in range(len(features) - lookback):
+        X.append(features[i:i + lookback])
+        y.append(target[i + lookback])
 
-    for i in range(len(prices_scaled) - lookback - shift + 1):
-        X.append(prices_scaled[i : i + lookback])
-        y.append(prices_scaled[i + lookback + shift - 1])
-
-    X = np.array(X)
-    y = np.array(y)
-
-    return X, y, scaler
+    return np.array(X), np.array(y)
 
 
 class TimeSeriesDataset(Dataset):
@@ -85,14 +71,14 @@ class LSTMGRUModel(nn.Module):
 
 
 def train_lstm_gru_model(
-    df,
-    model_type="lstm",
-    lookback=24,
-    target_horizon="1h",
-    epochs=DEFAULT_EPOCHS,
-    batch_size=32,
+        df,
+        model_type="lstm",
+        lookback=24,
+        target_horizon="1h",
+        epochs=DEFAULT_EPOCHS,
+        batch_size=32,
 ):
-    X, y, scaler = prepare_lstm_data(
+    X, y = prepare_lstm_data(
         df, lookback=lookback, target_horizon=target_horizon
     )
 
@@ -106,7 +92,11 @@ def train_lstm_gru_model(
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    model = LSTMGRUModel(model_type=model_type).to(device)
+    model = LSTMGRUModel(
+        input_size=X.shape[2],
+        model_type=model_type
+    ).to(device)
+
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
@@ -137,4 +127,4 @@ def train_lstm_gru_model(
                 f"Val Loss: {val_loss / len(val_loader):.4f}"
             )
 
-    return model, scaler
+    return model
