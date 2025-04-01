@@ -258,7 +258,7 @@ def get_best_params_gru(
     def objective(trial):
         torch.cuda.empty_cache()
         torch.cuda.set_per_process_memory_fraction(0.5)
-        hidden_size = trial.suggest_int("hidden_size", 16, 256)
+        hidden_size = trial.suggest_int("hidden_size", 16, 128)
         num_layers = trial.suggest_int("num_layers", 1, 2)
         dropout = trial.suggest_float("dropout", 0.0, 0.5)
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
@@ -279,7 +279,7 @@ def get_best_params_gru(
             num_layers=num_layers,
             dropout=dropout,
             learning_rate=learning_rate,
-            epochs=100,
+            epochs=200,
         )
         model.eval()
         with torch.no_grad():

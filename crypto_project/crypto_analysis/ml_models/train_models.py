@@ -81,7 +81,7 @@ def train_gru(df, horizon, currency):
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
-        epochs=100,
+        epochs=200,
     )
     return model
 
