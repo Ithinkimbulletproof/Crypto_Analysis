@@ -56,7 +56,7 @@ def train_catboost(X, y, currency, horizon):
     return model
 
 
-def train_rnn_model(df, horizon, currency):
+def train_gru(df, horizon, currency):
     lookback = 24
     X, y = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
     X_train, X_val, y_train, y_val = train_test_split(
@@ -81,7 +81,7 @@ def train_rnn_model(df, horizon, currency):
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
-        epochs=50,
+        epochs=100,
     )
     return model
 
@@ -103,7 +103,7 @@ def train_all_models(df, currency, horizon):
     model_xgb = train_xgb(X, y, currency, horizon)
     model_lgb = train_lgb(X, y, currency, horizon)
     model_cat = train_catboost(X, y, currency, horizon)
-    model_gru = train_rnn_model(df_prepared, horizon, currency)
+    model_gru = train_gru(df_prepared, horizon, currency)
 
     save_model_with_metadata(
         model_xgb, name=f"xgb_{horizon}", currency=currency, data={"unified": df}

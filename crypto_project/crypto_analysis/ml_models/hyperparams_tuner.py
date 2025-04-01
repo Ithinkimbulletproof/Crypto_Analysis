@@ -1,7 +1,6 @@
 import gc
 import os
 import json
-import time
 import torch
 import optuna
 import joblib
@@ -280,7 +279,7 @@ def get_best_params_gru(
             num_layers=num_layers,
             dropout=dropout,
             learning_rate=learning_rate,
-            epochs=50,
+            epochs=100,
         )
         model.eval()
         with torch.no_grad():
