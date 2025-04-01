@@ -2,13 +2,12 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset, DataLoader
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-DEFAULT_EPOCHS = 100
+DEFAULT_EPOCHS = 50
 
 
 def prepare_lstm_data(df, lookback=24, target_horizon="1h"):
@@ -82,41 +81,43 @@ class LSTMGRUModel(nn.Module):
 
 
 def train_lstm_gru_model(
-    df,
+    X_train,
+    X_val,
+    y_train,
+    y_val,
     model_type="lstm",
-    lookback=24,
-    target_horizon="1h",
-    epochs=DEFAULT_EPOCHS,
     batch_size=32,
     hidden_size=64,
     num_layers=1,
     dropout=0.3,
     learning_rate=0.001,
+    epochs=50,
+    early_stopping=True,
+    patience=5,
+    min_delta=0.001,
 ):
-    X, y = prepare_lstm_data(df, lookback=lookback, target_horizon=target_horizon)
-
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, shuffle=False
-    )
-
-    train_dataset = TimeSeriesDataset(X_train, y_train)
-    val_dataset = TimeSeriesDataset(X_val, y_val)
-
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-
+    input_size = X_train.shape[2]
     model = LSTMGRUModel(
-        input_size=X.shape[2],
+        input_size=input_size,
         hidden_size=hidden_size,
         num_layers=num_layers,
         model_type=model_type,
         dropout=dropout,
     ).to(device)
-
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
-    print(f"Обучение {model_type.upper()} для {target_horizon} с {epochs} эпохами...")
+    train_dataset = TimeSeriesDataset(X_train, y_train)
+    val_dataset = TimeSeriesDataset(X_val, y_val)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+
+    print(f"Training {model_type.upper()} with {epochs} epochs...")
+    if early_stopping:
+        best_val_loss = float("inf")
+        no_improvement = 0
+        best_model_state = None
+
     for epoch in range(epochs):
         model.train()
         train_loss = 0
@@ -136,11 +137,20 @@ def train_lstm_gru_model(
                 loss = criterion(output, y_batch)
                 val_loss += loss.item()
 
-        if (epoch + 1) % 10 == 0:
-            print(
-                f"Эпоха {epoch + 1}/{epochs}, "
-                f"Train Loss: {train_loss / len(train_loader):.4f}, "
-                f"Val Loss: {val_loss / len(val_loader):.4f}"
-            )
+        val_loss_avg = val_loss / len(val_loader)
 
-    return model
+        if early_stopping:
+            if val_loss_avg < best_val_loss - min_delta:
+                best_val_loss = val_loss_avg
+                best_model_state = model.state_dict()
+                no_improvement = 0
+            else:
+                no_improvement += 1
+                if no_improvement >= patience:
+                    print(f"Ранняя остановка после {epoch+1} эпох")
+                    break
+
+    if early_stopping and best_model_state is not None:
+        model.load_state_dict(best_model_state)
+    model.eval()
+    return model, best_val_loss

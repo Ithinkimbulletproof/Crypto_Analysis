@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from sklearn.model_selection import train_test_split
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
@@ -12,7 +13,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     select_features_per_target,
     get_best_params_lstm_gru,
 )
-from crypto_analysis.ml_models.gru_lstm import train_lstm_gru_model
+from crypto_analysis.ml_models.gru_lstm import train_lstm_gru_model, prepare_lstm_data
 
 
 def train_xgb(X, y, currency, horizon):
@@ -57,6 +58,9 @@ def train_catboost(X, y, currency, horizon):
 
 def train_rnn_model(df, model_type, horizon, currency):
     lookback = 24
+    X, y = prepare_lstm_data(df, lookback=lookback, target_horizon=horizon)
+    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, shuffle=False)
+
     best_params = get_best_params_lstm_gru(
         model_type,
         df,
@@ -65,17 +69,19 @@ def train_rnn_model(df, model_type, horizon, currency):
         currency,
         f"{model_type}_{horizon}",
     )
-    model = train_lstm_gru_model(
-        df,
+
+    model, best_val_loss = train_lstm_gru_model(
+        X_train,
+        X_val,
+        y_train,
+        y_val,
         model_type=model_type,
-        lookback=lookback,
-        target_horizon=horizon,
-        epochs=100,
         batch_size=best_params["batch_size"],
         hidden_size=best_params["hidden_size"],
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
+        epochs=50
     )
     return model
 
