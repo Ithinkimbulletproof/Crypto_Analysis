@@ -10,7 +10,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DEFAULT_EPOCHS = 50
 
 
-def prepare_lstm_data(df, lookback=24, target_horizon="1h"):
+def prepare_gru_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
 
     required_columns = ["close_price", "close_price_1h", "close_price_24h"]
@@ -46,46 +46,29 @@ class TimeSeriesDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 
-class LSTMGRUModel(nn.Module):
-    def __init__(
-        self, input_size=1, hidden_size=64, num_layers=1, model_type="lstm", dropout=0.3
-    ):
-        super(LSTMGRUModel, self).__init__()
+class GRUModel(nn.Module):
+    def __init__(self, input_size=1, hidden_size=64, num_layers=1, dropout=0.3):
+        super(GRUModel, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
-        self.model_type = model_type.lower()
-
-        if self.model_type == "lstm":
-            self.rnn = nn.LSTM(
-                input_size, hidden_size, num_layers=num_layers, batch_first=True
-            )
-        elif self.model_type == "gru":
-            self.rnn = nn.GRU(
-                input_size, hidden_size, num_layers=num_layers, batch_first=True
-            )
-        else:
-            raise ValueError("model_type должен быть 'lstm' или 'gru'")
-
+        self.rnn = nn.GRU(
+            input_size, hidden_size, num_layers=num_layers, batch_first=True
+        )
         self.dropout = nn.Dropout(dropout)
         self.fc = nn.Linear(hidden_size, 1)
 
     def forward(self, x):
-        if self.model_type == "lstm":
-            out, (hn, cn) = self.rnn(x)
-        else:  # GRU
-            out, hn = self.rnn(x)
-
+        out, hn = self.rnn(x)
         out = self.dropout(out[:, -1, :])
         out = self.fc(out)
         return out
 
 
-def train_lstm_gru_model(
+def train_gru_model(
     X_train,
     X_val,
     y_train,
     y_val,
-    model_type="lstm",
     batch_size=32,
     hidden_size=64,
     num_layers=1,
@@ -97,11 +80,10 @@ def train_lstm_gru_model(
     min_delta=0.001,
 ):
     input_size = X_train.shape[2]
-    model = LSTMGRUModel(
+    model = GRUModel(
         input_size=input_size,
         hidden_size=hidden_size,
         num_layers=num_layers,
-        model_type=model_type,
         dropout=dropout,
     ).to(device)
     criterion = nn.MSELoss()
@@ -112,7 +94,7 @@ def train_lstm_gru_model(
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    print(f"Training {model_type.upper()} with {epochs} epochs...")
+    print(f"Training GRU with {epochs} epochs...")
     if early_stopping:
         best_val_loss = float("inf")
         no_improvement = 0

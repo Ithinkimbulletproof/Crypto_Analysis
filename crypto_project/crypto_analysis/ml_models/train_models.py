@@ -11,9 +11,9 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_param_grid,
     save_model_with_metadata,
     select_features_per_target,
-    get_best_params_lstm_gru,
+    get_best_params_gru,
 )
-from crypto_analysis.ml_models.gru_lstm import train_lstm_gru_model, prepare_lstm_data
+from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
 
 
 def train_xgb(X, y, currency, horizon):
@@ -56,32 +56,32 @@ def train_catboost(X, y, currency, horizon):
     return model
 
 
-def train_rnn_model(df, model_type, horizon, currency):
+def train_rnn_model(df, horizon, currency):
     lookback = 24
-    X, y = prepare_lstm_data(df, lookback=lookback, target_horizon=horizon)
-    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, shuffle=False)
+    X, y = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, shuffle=False
+    )
 
-    best_params = get_best_params_lstm_gru(
-        model_type,
+    best_params = get_best_params_gru(
         df,
         lookback,
         horizon,
         currency,
-        f"{model_type}_{horizon}",
+        f"gru_{horizon}",
     )
 
-    model, best_val_loss = train_lstm_gru_model(
+    model, best_val_loss = train_gru_model(
         X_train,
         X_val,
         y_train,
         y_val,
-        model_type=model_type,
         batch_size=best_params["batch_size"],
         hidden_size=best_params["hidden_size"],
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
-        epochs=50
+        epochs=50,
     )
     return model
 
@@ -103,9 +103,7 @@ def train_all_models(df, currency, horizon):
     model_xgb = train_xgb(X, y, currency, horizon)
     model_lgb = train_lgb(X, y, currency, horizon)
     model_cat = train_catboost(X, y, currency, horizon)
-
-    model_lstm = train_rnn_model(df_prepared, "lstm", horizon, currency)
-    model_gru = train_rnn_model(df_prepared, "gru", horizon, currency)
+    model_gru = train_rnn_model(df_prepared, horizon, currency)
 
     save_model_with_metadata(
         model_xgb, name=f"xgb_{horizon}", currency=currency, data={"unified": df}
@@ -115,13 +113,6 @@ def train_all_models(df, currency, horizon):
     )
     save_model_with_metadata(
         model_cat, name=f"catboost_{horizon}", currency=currency, data={"unified": df}
-    )
-    save_model_with_metadata(
-        model_lstm,
-        name=f"lstm_{horizon}",
-        currency=currency,
-        data={"unified": df},
-        model_type="pytorch",
     )
     save_model_with_metadata(
         model_gru,

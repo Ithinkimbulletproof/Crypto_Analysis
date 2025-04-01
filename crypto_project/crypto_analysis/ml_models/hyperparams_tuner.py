@@ -12,7 +12,7 @@ import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit, train_test_split
 from sklearn.metrics import mean_squared_error
-from crypto_analysis.ml_models.gru_lstm import prepare_lstm_data, train_lstm_gru_model
+from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -237,8 +237,7 @@ def get_best_params(
     return best_params
 
 
-def get_best_params_lstm_gru(
-    model_type,
+def get_best_params_gru(
     df,
     lookback,
     target_horizon,
@@ -247,7 +246,6 @@ def get_best_params_lstm_gru(
     n_iter=10,
     random_state=42,
 ):
-
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
@@ -261,21 +259,22 @@ def get_best_params_lstm_gru(
     def objective(trial):
         torch.cuda.empty_cache()
         torch.cuda.set_per_process_memory_fraction(0.5)
-        hidden_size = trial.suggest_int("hidden_size", 16, 128)
+        hidden_size = trial.suggest_int("hidden_size", 16, 256)
         num_layers = trial.suggest_int("num_layers", 1, 2)
         dropout = trial.suggest_float("dropout", 0.0, 0.5)
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [16, 24])
+        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
-        X, y = prepare_lstm_data(df, lookback=lookback, target_horizon=target_horizon)
-        X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, shuffle=False)
+        X, y = prepare_gru_data(df, lookback=lookback, target_horizon=target_horizon)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X, y, test_size=0.2, shuffle=False
+        )
 
-        model, _ = train_lstm_gru_model(
+        model, _ = train_gru_model(
             X_train,
             X_val,
             y_train,
             y_val,
-            model_type=model_type,
             batch_size=batch_size,
             hidden_size=hidden_size,
             num_layers=num_layers,
