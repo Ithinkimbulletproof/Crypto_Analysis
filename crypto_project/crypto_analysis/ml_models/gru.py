@@ -107,6 +107,8 @@ def train_gru_model(
             optimizer.step()
             train_loss += loss.item()
 
+        train_loss_avg = train_loss / len(train_loader)
+
         model.eval()
         val_loss = 0
         with torch.no_grad():
@@ -116,6 +118,10 @@ def train_gru_model(
                 val_loss += loss.item()
 
         val_loss_avg = val_loss / len(val_loader)
+
+        print(
+            f"Epoch {epoch+1}/{epochs}, Train Loss: {train_loss_avg:.6f}, Val Loss: {val_loss_avg:.6f}"
+        )
 
         if early_stopping:
             if val_loss_avg < best_val_loss - min_delta:

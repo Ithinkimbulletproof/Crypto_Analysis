@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 from datetime import datetime
-from sklearn.model_selection import TimeSeriesSplit, train_test_split
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import mean_squared_error
 from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
 from crypto_analysis.ml_models.n_beats import prepare_nbeats_data, train_nbeats_model
@@ -50,7 +50,7 @@ def load_and_preprocess_data_by_currency():
                     "processed": df_processed,
                 }
         elif filename.startswith("unified_data_") and filename.endswith(".csv"):
-            currency = filename[len("unified_data_"): -len(".csv")]
+            currency = filename[len("unified_data_") : -len(".csv")]
             unified_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
             if os.path.exists(unified_file):
                 df_unified = pd.read_csv(unified_file, low_memory=False)
@@ -255,6 +255,7 @@ def get_best_params_gru(
     model_desc,
     n_iter=10,
     random_state=42,
+    cv=3,
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -276,31 +277,36 @@ def get_best_params_gru(
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
         X, y = prepare_gru_data(df, lookback=lookback, target_horizon=target_horizon)
-        X_train, X_val, y_train, y_val = train_test_split(
-            X, y, test_size=0.2, shuffle=False
-        )
+        tscv = TimeSeriesSplit(n_splits=cv)
+        mse_scores = []
 
-        model, _ = train_gru_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=batch_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            dropout=dropout,
-            learning_rate=learning_rate,
-            epochs=200,
-        )
-        model.eval()
-        with torch.no_grad():
-            X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-            y_pred = model(X_val_tensor).cpu().numpy()
-            mse = mean_squared_error(y_val, y_pred)
+        for train_idx, val_idx in tscv.split(X):
+            X_train, X_val = X[train_idx], X[val_idx]
+            y_train, y_val = y[train_idx], y[val_idx]
 
-        del model
-        torch.cuda.empty_cache()
-        return mse
+            model, _ = train_gru_model(
+                X_train,
+                X_val,
+                y_train,
+                y_val,
+                batch_size=batch_size,
+                hidden_size=hidden_size,
+                num_layers=num_layers,
+                dropout=dropout,
+                learning_rate=learning_rate,
+                epochs=200,
+            )
+            model.eval()
+            with torch.no_grad():
+                X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
+                y_pred = model(X_val_tensor).cpu().numpy()
+                mse = mean_squared_error(y_val, y_pred)
+                mse_scores.append(mse)
+
+            del model
+            torch.cuda.empty_cache()
+
+        return np.mean(mse_scores) if mse_scores else float("inf")
 
     study = optuna.create_study(
         direction="minimize",
@@ -322,6 +328,7 @@ def get_best_params_nbeats(
     model_desc,
     n_iter=10,
     random_state=42,
+    cv=5,
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -338,34 +345,41 @@ def get_best_params_nbeats(
         torch.cuda.set_per_process_memory_fraction(0.5)
         hidden_size = trial.suggest_int("hidden_size", 16, 128)
         num_blocks = trial.suggest_int("num_blocks", 1, 5)
+        theta_size = trial.suggest_int("theta_size", 1, 10)
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
         X, y = prepare_nbeats_data(df, lookback=lookback, target_horizon=target_horizon)
-        X_train, X_val, y_train, y_val = train_test_split(
-            X, y, test_size=0.2, shuffle=False
-        )
+        tscv = TimeSeriesSplit(n_splits=cv)
+        mse_scores = []
 
-        model = train_nbeats_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=batch_size,
-            hidden_size=hidden_size,
-            num_blocks=num_blocks,
-            learning_rate=learning_rate,
-            epochs=200,
-        )
-        model.eval()
-        with torch.no_grad():
-            X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-            y_pred = model(X_val_tensor).cpu().numpy()
-            mse = mean_squared_error(y_val, y_pred)
+        for train_idx, val_idx in tscv.split(X):
+            X_train, X_val = X[train_idx], X[val_idx]
+            y_train, y_val = y[train_idx], y[val_idx]
 
-        del model
-        torch.cuda.empty_cache()
-        return mse
+            model = train_nbeats_model(
+                X_train,
+                X_val,
+                y_train,
+                y_val,
+                batch_size=batch_size,
+                hidden_size=hidden_size,
+                theta_size=theta_size,
+                num_blocks=num_blocks,
+                learning_rate=learning_rate,
+                epochs=200,
+            )
+            model.eval()
+            with torch.no_grad():
+                X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
+                y_pred = model(X_val_tensor).cpu().numpy()
+                mse = mean_squared_error(y_val, y_pred)
+                mse_scores.append(mse)
+
+            del model
+            torch.cuda.empty_cache()
+
+        return np.mean(mse_scores) if mse_scores else float("inf")
 
     study = optuna.create_study(
         direction="minimize",

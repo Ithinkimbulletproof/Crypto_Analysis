@@ -80,12 +80,15 @@ def train_nbeats_model(
     y_val,
     batch_size=32,
     hidden_size=128,
+    theta_size=1,
     num_blocks=4,
     learning_rate=0.001,
     epochs=200,
+    early_stopping=True,
+    patience=5,
+    min_delta=0.001,
 ):
     input_size = X_train.shape[1]
-    theta_size = 1
     model = NBEATSModel(input_size, hidden_size, theta_size, num_blocks).to(device)
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
@@ -96,6 +99,11 @@ def train_nbeats_model(
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     print(f"Training N-BEATS with {epochs} epochs...")
+    if early_stopping:
+        best_val_loss = float("inf")
+        no_improvement = 0
+        best_model_state = None
+
     for epoch in range(epochs):
         model.train()
         train_loss = 0
@@ -107,6 +115,8 @@ def train_nbeats_model(
             optimizer.step()
             train_loss += loss.item()
 
+        train_loss_avg = train_loss / len(train_loader)
+
         model.eval()
         val_loss = 0
         with torch.no_grad():
@@ -115,5 +125,24 @@ def train_nbeats_model(
                 loss = criterion(output, y_batch)
                 val_loss += loss.item()
 
+        val_loss_avg = val_loss / len(val_loader)
+
+        print(
+            f"Epoch {epoch+1}/{epochs}, Train Loss: {train_loss_avg:.6f}, Val Loss: {val_loss_avg:.6f}"
+        )
+
+        if early_stopping:
+            if val_loss_avg < best_val_loss - min_delta:
+                best_val_loss = val_loss_avg
+                best_model_state = model.state_dict()
+                no_improvement = 0
+            else:
+                no_improvement += 1
+                if no_improvement >= patience:
+                    print(f"Ранняя остановка после {epoch+1} эпох")
+                    break
+
+    if early_stopping and best_model_state is not None:
+        model.load_state_dict(best_model_state)
     model.eval()
     return model
