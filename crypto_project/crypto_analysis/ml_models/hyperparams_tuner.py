@@ -12,6 +12,7 @@ from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit, train_test_split
 from sklearn.metrics import mean_squared_error
 from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
+from crypto_analysis.ml_models.n_beats import prepare_nbeats_data, train_nbeats_model
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -37,16 +38,28 @@ def load_best_params(filename):
 def load_and_preprocess_data_by_currency():
     data_by_currency = {}
     for filename in os.listdir(DATA_DIR):
-        if filename.startswith("unified_data_") and filename.endswith(".csv"):
-            currency = filename[len("unified_data_") : -len(".csv")]
+        if filename.startswith("processed_data_") and filename.endswith(".csv"):
+            currency = filename[len("processed_data_") : -len(".csv")]
+            processed_file = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
+            if os.path.exists(processed_file):
+                df_processed = pd.read_csv(processed_file, low_memory=False)
+                df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
+                df_processed.sort_values("date", inplace=True)
+                data_by_currency[currency] = {
+                    "unified": df_processed,
+                    "processed": df_processed,
+                }
+        elif filename.startswith("unified_data_") and filename.endswith(".csv"):
+            currency = filename[len("unified_data_"): -len(".csv")]
             unified_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
             if os.path.exists(unified_file):
                 df_unified = pd.read_csv(unified_file, low_memory=False)
                 df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
                 df_unified.sort_values("date", inplace=True)
-                data_by_currency[currency] = {
-                    "unified": df_unified,
-                }
+                if currency in data_by_currency:
+                    data_by_currency[currency]["unified"] = df_unified
+                else:
+                    data_by_currency[currency] = {"unified": df_unified}
     return data_by_currency
 
 
@@ -159,9 +172,7 @@ def get_best_params(
     n_iter=300,
     random_state=42,
 ):
-    from crypto_analysis.ml_models.xgb_lgbm_catboost import (
-        train_model_on_fold,
-    )
+    from crypto_analysis.ml_models.xgb_lgbm_catboost import train_model_on_fold
 
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -278,6 +289,71 @@ def get_best_params_gru(
             hidden_size=hidden_size,
             num_layers=num_layers,
             dropout=dropout,
+            learning_rate=learning_rate,
+            epochs=200,
+        )
+        model.eval()
+        with torch.no_grad():
+            X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
+            y_pred = model(X_val_tensor).cpu().numpy()
+            mse = mean_squared_error(y_val, y_pred)
+
+        del model
+        torch.cuda.empty_cache()
+        return mse
+
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=random_state),
+    )
+    study.optimize(objective, n_trials=n_iter)
+
+    best_params = study.best_params
+    save_best_params(best_params, params_file)
+    print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    return best_params
+
+
+def get_best_params_nbeats(
+    df,
+    lookback,
+    target_horizon,
+    currency,
+    model_desc,
+    n_iter=10,
+    random_state=42,
+):
+    currency = os.path.basename(currency)
+    params_dir = os.path.join("hyperparams", currency)
+    os.makedirs(params_dir, exist_ok=True)
+    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
+
+    if os.path.exists(params_file):
+        return load_best_params(params_file)
+
+    print(f"⏳ Оптимизация с Optuna для {model_desc}...")
+
+    def objective(trial):
+        torch.cuda.empty_cache()
+        torch.cuda.set_per_process_memory_fraction(0.5)
+        hidden_size = trial.suggest_int("hidden_size", 16, 128)
+        num_blocks = trial.suggest_int("num_blocks", 1, 5)
+        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
+        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
+
+        X, y = prepare_nbeats_data(df, lookback=lookback, target_horizon=target_horizon)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X, y, test_size=0.2, shuffle=False
+        )
+
+        model = train_nbeats_model(
+            X_train,
+            X_val,
+            y_train,
+            y_val,
+            batch_size=batch_size,
+            hidden_size=hidden_size,
+            num_blocks=num_blocks,
             learning_rate=learning_rate,
             epochs=200,
         )

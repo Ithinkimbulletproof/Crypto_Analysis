@@ -1,7 +1,6 @@
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset, DataLoader
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -51,11 +50,8 @@ def prepare_nbeats_data(df, lookback=24, target_horizon="1h"):
             raise KeyError(f"Missing required column: {col}")
 
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
-    features = df.drop(columns=["close_price_1h", "close_price_24h"]).values
+    features = df[["close_price"]].values
     target = df[target_col].values.reshape(-1, 1)
-
-    scaler = StandardScaler()
-    features = scaler.fit_transform(features)
 
     X, y = [], []
     for i in range(len(features) - lookback):
@@ -86,7 +82,7 @@ def train_nbeats_model(
     hidden_size=128,
     num_blocks=4,
     learning_rate=0.001,
-    epochs=50,
+    epochs=200,
 ):
     input_size = X_train.shape[1]
     theta_size = 1

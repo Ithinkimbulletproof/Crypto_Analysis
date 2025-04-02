@@ -12,8 +12,10 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     save_model_with_metadata,
     select_features_per_target,
     get_best_params_gru,
+    get_best_params_nbeats,
 )
 from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
+from crypto_analysis.ml_models.n_beats import train_nbeats_model, prepare_nbeats_data
 
 
 def train_xgb(X, y, currency, horizon):
@@ -86,8 +88,37 @@ def train_gru(df, horizon, currency):
     return model
 
 
-def train_all_models(df, currency, horizon):
-    df48 = df.copy()
+def train_nbeats(df, horizon, currency):
+    lookback = 24
+    X, y = prepare_nbeats_data(df, lookback=lookback, target_horizon=horizon)
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, shuffle=False
+    )
+
+    best_params = get_best_params_nbeats(
+        df,
+        lookback,
+        horizon,
+        currency,
+        f"nbeats_{horizon}",
+    )
+
+    model = train_nbeats_model(
+        X_train,
+        X_val,
+        y_train,
+        y_val,
+        batch_size=best_params["batch_size"],
+        hidden_size=best_params["hidden_size"],
+        num_blocks=best_params["num_blocks"],
+        learning_rate=best_params["learning_rate"],
+        epochs=200,
+    )
+    return model
+
+
+def train_all_models(df_unified, df_processed, currency, horizon):
+    df48 = df_unified.copy()
     df48["close_price_1h"] = df48["close_price"].shift(-1)
     df48["close_price_24h"] = df48["close_price"].shift(-24)
     df_prepared = prepare_features(df48.copy(), standardize=False)
@@ -104,21 +135,38 @@ def train_all_models(df, currency, horizon):
     model_lgb = train_lgb(X, y, currency, horizon)
     model_cat = train_catboost(X, y, currency, horizon)
     model_gru = train_gru(df_prepared, horizon, currency)
+    model_nbeats = train_nbeats(df_processed, horizon, currency)
 
     save_model_with_metadata(
-        model_xgb, name=f"xgb_{horizon}", currency=currency, data={"unified": df}
+        model_xgb,
+        name=f"xgb_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
     )
     save_model_with_metadata(
-        model_lgb, name=f"lgb_{horizon}", currency=currency, data={"unified": df}
+        model_lgb,
+        name=f"lgb_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
     )
     save_model_with_metadata(
-        model_cat, name=f"catboost_{horizon}", currency=currency, data={"unified": df}
+        model_cat,
+        name=f"catboost_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
     )
     save_model_with_metadata(
         model_gru,
         name=f"gru_{horizon}",
         currency=currency,
-        data={"unified": df},
+        data={"unified": df_unified},
+        model_type="pytorch",
+    )
+    save_model_with_metadata(
+        model_nbeats,
+        name=f"nbeats_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
         model_type="pytorch",
     )
 
@@ -145,7 +193,8 @@ def train_and_save_models():
             continue
 
         print(f"\n🚀 Обучение для криптовалютной пары: {currency}")
-        df = data["unified"]
+        df_unified = data.get("unified")
+        df_processed = data.get("processed", df_unified)
 
         for horizon in horizons:
-            train_all_models(df, currency, horizon)
+            train_all_models(df_unified, df_processed, currency, horizon)
