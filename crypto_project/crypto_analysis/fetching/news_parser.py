@@ -103,7 +103,3 @@ def run_full_import():
             logger.info("Нет новых новостей для сохранения.")
     except Exception as e:
         logger.error(f"Ошибка импорта: {str(e)}")
-
-
-if __name__ == "__main__":
-    run_full_import()

@@ -167,7 +167,3 @@ def store_data_bulk(all_data):
         logger.info(f"Сохранено {len(new_data)} агрегированных записей")
     else:
         logger.info("Нет новых данных для сохранения")
-
-
-if __name__ == "__main__":
-    asyncio.run(fetch_data())
