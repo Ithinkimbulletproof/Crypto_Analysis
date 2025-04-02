@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset, DataLoader
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -22,9 +21,6 @@ def prepare_gru_data(df, lookback=24, target_horizon="1h"):
 
     features = df.drop(columns=["close_price_1h", "close_price_24h"]).values
     target = df[target_col].values.reshape(-1, 1)
-
-    scaler = StandardScaler()
-    features = scaler.fit_transform(features)
 
     X, y = [], []
     for i in range(len(features) - lookback):
