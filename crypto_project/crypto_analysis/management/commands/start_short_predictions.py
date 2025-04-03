@@ -9,7 +9,6 @@ from crypto_analysis.preprocess.data_preprocessing import (
 )
 from crypto_analysis.preprocess.sentiment_analysis import analyze_sentiment
 from crypto_analysis.preprocess.data_aggregator import save_csv_files_by_currency
-from crypto_analysis.ml_models.predictions import run_predictions
 
 logger = logging.getLogger(__name__)
 
@@ -67,17 +66,6 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.SUCCESS(
                     f"Файлы сохранены в {save_path} за {time.time() - start_time:.2f} сек"
-                )
-            )
-
-            self.stdout.write(
-                self.style.SUCCESS("Создание предсказаний по каждой валюте...")
-            )
-            start_time = time.time()
-            save_path = await asyncio.to_thread(run_predictions)
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"Предсказания выполнены за {time.time() - start_time:.2f} сек"
                 )
             )
 
