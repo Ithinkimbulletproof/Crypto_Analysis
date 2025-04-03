@@ -345,7 +345,7 @@ def get_best_params_nbeats(
         torch.cuda.set_per_process_memory_fraction(0.5)
         hidden_size = trial.suggest_int("hidden_size", 16, 128)
         num_blocks = trial.suggest_int("num_blocks", 1, 5)
-        theta_size = trial.suggest_int("theta_size", 1, 10)
+        theta_size = 1
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
