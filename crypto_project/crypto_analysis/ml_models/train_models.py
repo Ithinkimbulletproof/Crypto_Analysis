@@ -17,6 +17,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
 from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
 from crypto_analysis.ml_models.n_beats import train_nbeats_model, prepare_nbeats_data
 from crypto_analysis.ml_models.prophet import train_prophet_model
+from crypto_analysis.ml_models.stacking import train_stacking_model
 
 
 def train_xgb(X, y, currency, horizon):
@@ -148,7 +149,8 @@ def train_nbeats(df, horizon, currency):
 
 def train_prophet(df, horizon, currency):
     print(f"🔍 Подготовка данных для Prophet ({horizon}) для {currency}...")
-    additional_regressors = ["vader_compound", "bert_positive", "combined_score"]
+    additional_regressors = ["vader_compound", "bert_positive", "combined_score", "news_available"]
+    print(f"Тип additional_regressors: {type(additional_regressors)}, значение: {additional_regressors}")
     model, rmse = train_prophet_model(df, horizon, currency, additional_regressors)
     print(f"✅ Prophet для {currency} ({horizon}) успешно обучен с RMSE: {rmse}")
     return model
@@ -180,18 +182,38 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     df_processed = df_processed.dropna()
     print(f"Колонки в df_processed для N-BEATS: {df_processed.columns.tolist()}")
 
+    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, shuffle=False)
+
+    df_train = df_unified.iloc[:len(X_train)].reset_index()
+    df_val = df_unified.iloc[len(X_train):len(X_train) + len(X_val)].reset_index()
+
     print(f"1️⃣ Обучение XGBoost для {currency}, горизонт {horizon}...")
-    model_xgb = train_xgb(X, y, currency, horizon)
+    model_xgb = train_xgb(X_train, y_train, currency, horizon)
     print(f"2️⃣ Обучение LightGBM для {currency}, горизонт {horizon}...")
-    model_lgb = train_lgb(X, y, currency, horizon)
+    model_lgb = train_lgb(X_train, y_train, currency, horizon)
     print(f"3️⃣ Обучение CatBoost для {currency}, горизонт {horizon}...")
-    model_cat = train_catboost(X, y, currency, horizon)
+    model_cat = train_catboost(X_train, y_train, currency, horizon)
     print(f"4️⃣ Обучение GRU для {currency}, горизонт {horizon}...")
-    model_gru = train_gru(df_prepared, horizon, currency)
+    model_gru = train_gru(df_processed, horizon, currency)
     print(f"5️⃣ Обучение N-BEATS для {currency}, горизонт {horizon}...")
     model_nbeats = train_nbeats(df_processed, horizon, currency)
     print(f"6️⃣ Обучение Prophet для {currency}, горизонт {horizon}...")
     model_prophet = train_prophet(df_unified, horizon, currency)
+
+    base_models = {
+        'xgb': model_xgb,
+        'lgb': model_lgb,
+        'catboost': model_cat,
+        'gru': model_gru,
+        'nbeats': model_nbeats,
+        'prophet': model_prophet
+    }
+
+    print(f"7️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
+    meta_model = train_stacking_model(
+        base_models, X_train, y_train, X_val, y_val,
+        df_train, df_val, horizon, device='cpu'
+    )
 
     print(f"💾 Начинаем сохранение моделей для {currency}, горизонт {horizon}...")
     print(f"Сохранение XGBoost ({horizon})...")
@@ -220,7 +242,7 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         model_gru,
         name=f"gru_{horizon}",
         currency=currency,
-        data={"unified": df_unified},
+        data={"processed": df_processed},
         model_type="pytorch",
     )
     print(f"Сохранение N-BEATS ({horizon})...")
@@ -228,7 +250,7 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         model_nbeats,
         name=f"nbeats_{horizon}",
         currency=currency,
-        data={"unified": df_unified},
+        data={"processed": df_processed},
         model_type="pytorch",
     )
     print(f"Сохранение Prophet ({horizon})...")
@@ -238,6 +260,13 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         currency=currency,
         data={"unified": df_unified},
         model_type="prophet",
+    )
+    print(f"Сохранение стекинг-модели ({horizon})...")
+    save_model_with_metadata(
+        meta_model,
+        name=f"stacking_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
     )
 
     print(f"✅ Обучение и сохранение моделей для {horizon} и {currency} завершено!")

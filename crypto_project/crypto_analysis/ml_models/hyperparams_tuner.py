@@ -70,6 +70,8 @@ def select_features_per_target(
     if cache_key in feature_cache:
         return feature_cache[cache_key]
 
+    X = X.select_dtypes(include=[np.number])
+
     variances = X.var()
     features_high_var = variances[variances > var_threshold].index.tolist()
     X_filtered = X[features_high_var]

@@ -10,6 +10,7 @@ def prepare_features(df, standardize=False):
     df = df.copy()
     if "date" in df.columns:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df[df["date"].notna()]
         df["hour"] = df["date"].dt.hour
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
