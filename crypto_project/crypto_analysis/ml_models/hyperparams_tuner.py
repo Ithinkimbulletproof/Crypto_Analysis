@@ -140,7 +140,6 @@ param_grids = {
         "n_estimators": (300, 600),
         "learning_rate": (0.005, 0.05),
         "num_leaves": (50, 300),
-        "subsample": (0.6, 0.95),
         "bagging_fraction": (0.6, 0.95),
         "bagging_freq": [5, 10],
         "feature_fraction": (0.6, 0.95),

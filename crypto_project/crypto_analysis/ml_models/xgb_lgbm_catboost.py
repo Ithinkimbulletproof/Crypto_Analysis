@@ -3,6 +3,7 @@ import pandas as pd
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
+from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
 
 
@@ -15,6 +16,10 @@ def prepare_features(df, standardize=False):
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
         df.drop(columns=["date"], inplace=True)
+        if standardize:
+            scaler = StandardScaler()
+            df["close_price"] = scaler.fit_transform(df[["close_price"]])
+        return df
 
     news_cols = [
         "cryptocurrency",
