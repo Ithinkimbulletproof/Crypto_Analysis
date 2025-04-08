@@ -53,14 +53,11 @@ def train_stacking_model(
     df_val,
     horizon,
     lookback=24,
-    device="cpu",
 ):
     train_preds = stacking_predictions(
-        base_models, X_train, df_train, horizon, lookback, device
+        base_models, X_train, df_train, horizon, lookback
     )
-    val_preds = stacking_predictions(
-        base_models, X_val, df_val, horizon, lookback, device
-    )
+    val_preds = stacking_predictions(base_models, X_val, df_val, horizon, lookback)
 
     meta_model = LinearRegression()
     meta_model.fit(train_preds, y_train)

@@ -107,7 +107,7 @@ def train_gru(df, horizon, currency):
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
-        epochs=200,
+        epochs=1000,
     )
     print(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
     return model
@@ -141,7 +141,7 @@ def train_nbeats(df, horizon, currency):
         hidden_size=best_params["hidden_size"],
         num_blocks=best_params["num_blocks"],
         learning_rate=best_params["learning_rate"],
-        epochs=200,
+        epochs=1000,
     )
     print(f"✅ N-BEATS для {currency} ({horizon}) успешно обучен!")
     return model
@@ -234,7 +234,6 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         df_train,
         df_val,
         horizon,
-        device="cpu",
     )
 
     print(f"💾 Начинаем сохранение моделей для {currency}, горизонт {horizon}...")

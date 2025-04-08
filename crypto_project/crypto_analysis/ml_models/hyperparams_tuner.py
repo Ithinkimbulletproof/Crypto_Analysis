@@ -171,7 +171,7 @@ def get_best_params(
     currency,
     model_desc,
     cv=3,
-    n_iter=300,
+    n_iter=500,
     random_state=42,
 ):
     from crypto_analysis.ml_models.xgb_lgbm_catboost import train_model_on_fold
@@ -255,9 +255,9 @@ def get_best_params_gru(
     target_horizon,
     currency,
     model_desc,
-    n_iter=10,
+    n_iter=20,
     random_state=42,
-    cv=3,
+    cv=5,
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -296,7 +296,7 @@ def get_best_params_gru(
                 num_layers=num_layers,
                 dropout=dropout,
                 learning_rate=learning_rate,
-                epochs=200,
+                epochs=1000,
             )
             model.eval()
             with torch.no_grad():
@@ -328,7 +328,7 @@ def get_best_params_nbeats(
     target_horizon,
     currency,
     model_desc,
-    n_iter=10,
+    n_iter=20,
     random_state=42,
     cv=5,
 ):
@@ -369,7 +369,7 @@ def get_best_params_nbeats(
                 theta_size=theta_size,
                 num_blocks=num_blocks,
                 learning_rate=learning_rate,
-                epochs=200,
+                epochs=1000,
             )
             model.eval()
             with torch.no_grad():
