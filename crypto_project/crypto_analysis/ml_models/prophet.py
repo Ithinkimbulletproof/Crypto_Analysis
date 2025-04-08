@@ -33,8 +33,8 @@ def train_prophet_model(df, horizon, currency, additional_regressors=None):
     if additional_regressors:
         prophet_df[additional_regressors] = prophet_df[additional_regressors].fillna(0)
 
-    if prophet_df['ds'].duplicated().any():
-        prophet_df = prophet_df.groupby('ds').mean().reset_index()
+    if prophet_df["ds"].duplicated().any():
+        prophet_df = prophet_df.groupby("ds").mean().reset_index()
 
     train_size = int(len(prophet_df) * 0.8)
     train_df = prophet_df[:train_size]

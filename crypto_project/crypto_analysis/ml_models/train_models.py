@@ -149,8 +149,15 @@ def train_nbeats(df, horizon, currency):
 
 def train_prophet(df, horizon, currency):
     print(f"🔍 Подготовка данных для Prophet ({horizon}) для {currency}...")
-    additional_regressors = ["vader_compound", "bert_positive", "combined_score", "news_available"]
-    print(f"Тип additional_regressors: {type(additional_regressors)}, значение: {additional_regressors}")
+    additional_regressors = [
+        "vader_compound",
+        "bert_positive",
+        "combined_score",
+        "news_available",
+    ]
+    print(
+        f"Тип additional_regressors: {type(additional_regressors)}, значение: {additional_regressors}"
+    )
     model, rmse = train_prophet_model(df, horizon, currency, additional_regressors)
     print(f"✅ Prophet для {currency} ({horizon}) успешно обучен с RMSE: {rmse}")
     return model
@@ -158,13 +165,16 @@ def train_prophet(df, horizon, currency):
 
 def train_all_models(df_unified, df_processed, currency, horizon):
     print(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
-    df48 = df_unified.copy()
-    df48["close_price_1h"] = df48["close_price"].shift(-1)
-    df48["close_price_24h"] = df48["close_price"].shift(-24)
-    print(f"📊 Подготовка признаков для {currency}, горизонт {horizon}...")
-    df_prepared = prepare_features(df48.copy(), standardize=False)
+
+    df_prepared = df_unified.copy()
     target = "close_price_1h" if horizon == "1h" else "close_price_24h"
+    df_prepared[target] = df_prepared["close_price"].shift(
+        -1 if horizon == "1h" else -24
+    )
     df_prepared = df_prepared.dropna()
+
+    print(f"📊 Подготовка признаков для {currency}, горизонт {horizon}...")
+    df_prepared = prepare_features(df_prepared.copy(), standardize=False)
     X_all = df_prepared.drop(
         columns=["close_price", "close_price_1h", "close_price_24h"], errors="ignore"
     )
@@ -173,19 +183,24 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     X = X_all[selected_features]
     y = df_prepared[target]
 
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, shuffle=False
+    )
+    df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
+    df_val = df_prepared.iloc[len(X_train) :].reset_index(drop=True)
+
+    if target not in df_train.columns or target not in df_val.columns:
+        raise ValueError(f"Колонка '{target}' отсутствует в df_train или df_val")
+
     print(
         f"📊 Подготовка df_processed для N-BEATS для {currency}, горизонт {horizon}..."
     )
     df_processed = df_processed.copy()
-    df_processed["close_price_1h"] = df_processed["close_price"].shift(-1)
-    df_processed["close_price_24h"] = df_processed["close_price"].shift(-24)
+    df_processed[target] = df_processed["close_price"].shift(
+        -1 if horizon == "1h" else -24
+    )
     df_processed = df_processed.dropna()
     print(f"Колонки в df_processed для N-BEATS: {df_processed.columns.tolist()}")
-
-    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, shuffle=False)
-
-    df_train = df_unified.iloc[:len(X_train)].reset_index()
-    df_val = df_unified.iloc[len(X_train):len(X_train) + len(X_val)].reset_index()
 
     print(f"1️⃣ Обучение XGBoost для {currency}, горизонт {horizon}...")
     model_xgb = train_xgb(X_train, y_train, currency, horizon)
@@ -201,18 +216,25 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     model_prophet = train_prophet(df_unified, horizon, currency)
 
     base_models = {
-        'xgb': model_xgb,
-        'lgb': model_lgb,
-        'catboost': model_cat,
-        'gru': model_gru,
-        'nbeats': model_nbeats,
-        'prophet': model_prophet
+        "xgb": model_xgb,
+        "lgb": model_lgb,
+        "catboost": model_cat,
+        "gru": model_gru,
+        "nbeats": model_nbeats,
+        "prophet": model_prophet,
     }
 
     print(f"7️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
     meta_model = train_stacking_model(
-        base_models, X_train, y_train, X_val, y_val,
-        df_train, df_val, horizon, device='cpu'
+        base_models,
+        X_train,
+        y_train,
+        X_val,
+        y_val,
+        df_train,
+        df_val,
+        horizon,
+        device="cpu",
     )
 
     print(f"💾 Начинаем сохранение моделей для {currency}, горизонт {horizon}...")

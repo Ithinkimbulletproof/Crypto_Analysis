@@ -44,12 +44,11 @@ class NBEATSModel(nn.Module):
 
 def prepare_nbeats_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
-    required_columns = ["close_price", "close_price_1h", "close_price_24h"]
-    for col in required_columns:
-        if col not in df.columns:
-            raise KeyError(f"Missing required column: {col}")
-
+    if "close_price" not in df.columns:
+        raise KeyError("Missing required column: close_price")
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
+    if target_col not in df.columns:
+        raise KeyError(f"Missing required column: {target_col}")
     features = df[["close_price"]].values
     target = df[target_col].values.reshape(-1, 1)
 

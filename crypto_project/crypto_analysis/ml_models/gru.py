@@ -12,12 +12,12 @@ DEFAULT_EPOCHS = 200
 def prepare_gru_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
 
-    required_columns = ["close_price", "close_price_1h", "close_price_24h"]
-    for col in required_columns:
-        if col not in df.columns:
-            raise KeyError(f"Отсутствует необходимая колонка: {col}")
+    if "close_price" not in df.columns:
+        raise KeyError("Отсутствует необходимая колонка: close_price")
 
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
+    if target_col not in df.columns:
+        raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
 
     features = df[["close_price"]].values
     target = df[target_col].values.reshape(-1, 1)
@@ -25,12 +25,14 @@ def prepare_gru_data(df, lookback=24, target_horizon="1h"):
     feature_mean = np.mean(features)
     feature_std = np.std(features)
     if abs(feature_mean) > 1 or feature_std < 0.1 or feature_std > 2:
-        print(f"Предупреждение: 'close_price' может быть не стандартизирован. "
-              f"Среднее: {feature_mean:.4f}, Стд. отклонение: {feature_std:.4f}")
+        print(
+            f"Предупреждение: 'close_price' может быть не стандартизирован. "
+            f"Среднее: {feature_mean:.4f}, Стд. отклонение: {feature_std:.4f}"
+        )
 
     X, y = [], []
     for i in range(len(features) - lookback):
-        X.append(features[i: i + lookback])
+        X.append(features[i : i + lookback])
         y.append(target[i + lookback])
 
     return np.array(X), np.array(y)
@@ -67,19 +69,19 @@ class GRUModel(nn.Module):
 
 
 def train_gru_model(
-        X_train,
-        X_val,
-        y_train,
-        y_val,
-        batch_size=32,
-        hidden_size=64,
-        num_layers=1,
-        dropout=0.3,
-        learning_rate=0.001,
-        epochs=200,
-        early_stopping=True,
-        patience=5,
-        min_delta=0.001,
+    X_train,
+    X_val,
+    y_train,
+    y_val,
+    batch_size=32,
+    hidden_size=64,
+    num_layers=1,
+    dropout=0.3,
+    learning_rate=0.001,
+    epochs=200,
+    early_stopping=True,
+    patience=5,
+    min_delta=0.001,
 ):
     input_size = X_train.shape[2]
     model = GRUModel(
