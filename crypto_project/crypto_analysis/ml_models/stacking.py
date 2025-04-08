@@ -7,7 +7,7 @@ from crypto_analysis.ml_models.gru import prepare_gru_data
 from crypto_analysis.ml_models.n_beats import prepare_nbeats_data
 
 
-def stacking_predictions(base_models, X, df, horizon, lookback=24, device="cpu"):
+def stacking_predictions(base_models, X, df, horizon, lookback=24):
     predictions = []
     for model_name, model in base_models.items():
         if model_name in ["xgb", "lgb", "catboost"]:
@@ -15,14 +15,16 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24, device="cpu")
         elif model_name == "gru":
             X_seq, _ = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
             X_seq = X_seq[-len(X) :]
-            X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(device)
+            model_device = next(model.parameters()).device
+            X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "nbeats":
             X_seq, _ = prepare_nbeats_data(
                 df, lookback=lookback, target_horizon=horizon
             )
             X_seq = X_seq[-len(X) :]
-            X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(device)
+            model_device = next(model.parameters()).device
+            X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "prophet":
             df_prophet = df.iloc[-len(X) :].reset_index()[["ds"]].copy()

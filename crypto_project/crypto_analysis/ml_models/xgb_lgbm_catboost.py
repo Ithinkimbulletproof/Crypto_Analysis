@@ -60,19 +60,26 @@ def prepare_features(df, standardize=False):
     return df
 
 
-def train_model_on_fold(X, y, model_type, params):
+def train_model_on_fold(X, y, model_type, params, fold=None):
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
 
     if model_type.lower() == "xgb":
         params_gpu = params.copy()
-        params_gpu.update({"tree_method": "hist", "device": "cuda"})
+        params_gpu.update(
+            {
+                "tree_method": "hist",
+                "device": "cuda",
+                "objective": "reg:squarederror",
+                "eval_metric": "rmse",
+            }
+        )
+
+        params_gpu.pop("n_estimators", None)
 
         dtrain = xgb.DMatrix(X_train, label=y_train)
         dval = xgb.DMatrix(X_val, label=y_val)
-
-        params_gpu.pop("n_estimators", None)
 
         model = xgb.train(
             params=params_gpu,
@@ -99,7 +106,7 @@ def train_model_on_fold(X, y, model_type, params):
         return model
 
     elif model_type.lower() == "catboost":
-        model = CatBoostRegressor(**params, task_type="GPU")
+        model = CatBoostRegressor(**params, task_type="GPU", devices="0", verbose=False)
         model.fit(
             X_train,
             y_train,
@@ -109,7 +116,7 @@ def train_model_on_fold(X, y, model_type, params):
         return model
 
     else:
-        raise ValueError("model_type должен быть xgboost, lightgbm или catboost")
+        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
 
 
 def train_base_models(df, params_xgb, params_lgb, params_cat, target):
