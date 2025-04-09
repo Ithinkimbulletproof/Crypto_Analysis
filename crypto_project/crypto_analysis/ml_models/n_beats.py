@@ -82,7 +82,7 @@ def train_nbeats_model(
     theta_size=1,
     num_blocks=4,
     learning_rate=0.001,
-    epochs=1000,
+    epochs=2000,
     early_stopping=True,
     patience=5,
     min_delta=0.001,

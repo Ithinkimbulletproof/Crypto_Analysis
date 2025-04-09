@@ -157,10 +157,13 @@ def train_base_models(df, params_xgb, params_lgb, params_cat, target):
 
 def predict_base_models(models, X):
     X_prepared = prepare_features(X, standardize=False)
-    dmatrix = xgb.DMatrix(X_prepared)
+
+    dmatrix = xgb.DMatrix(X_prepared, feature_names=X_prepared.columns.tolist())
     pred_xgb = models["xgb"].predict(dmatrix)
+
     pred_lgb = models["lgb"].predict(X_prepared)
     pred_cat = models["catboost"].predict(X_prepared)
+
     return {
         "xgb": pred_xgb,
         "lgb": pred_lgb,

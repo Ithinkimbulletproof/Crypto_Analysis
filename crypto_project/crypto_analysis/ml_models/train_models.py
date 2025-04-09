@@ -1,4 +1,5 @@
 import os
+import pandas as pd
 from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
 from xgboost import XGBRegressor
@@ -37,6 +38,7 @@ def train_xgb(X, y, currency, horizon):
     )
     print(f"🚀 Запуск обучения XGBoost для {currency}, горизонт {horizon}...")
     model.fit(X, y)
+    model.feature_columns = list(X.columns)
     print(f"✅ XGBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -52,6 +54,7 @@ def train_lgb(X, y, currency, horizon):
     model = LGBMRegressor(**best_params, device="gpu", objective="regression")
     print(f"🚀 Запуск обучения LightGBM для {currency}, горизонт {horizon}...")
     model.fit(X, y)
+    model.feature_columns = list(X.columns)
     print(f"✅ LightGBM для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -74,6 +77,7 @@ def train_catboost(X, y, currency, horizon):
     )
     print(f"🚀 Запуск обучения CatBoost для {currency}, горизонт {horizon}...")
     model.fit(X, y)
+    model.feature_columns = list(X.columns)
     print(f"✅ CatBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -107,7 +111,7 @@ def train_gru(df, horizon, currency):
         num_layers=best_params["num_layers"],
         dropout=best_params["dropout"],
         learning_rate=best_params["learning_rate"],
-        epochs=1000,
+        epochs=2000,
     )
     print(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
     return model
@@ -141,7 +145,7 @@ def train_nbeats(df, horizon, currency):
         hidden_size=best_params["hidden_size"],
         num_blocks=best_params["num_blocks"],
         learning_rate=best_params["learning_rate"],
-        epochs=1000,
+        epochs=2000,
     )
     print(f"✅ N-BEATS для {currency} ({horizon}) успешно обучен!")
     return model
@@ -178,14 +182,27 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     X_all = df_prepared.drop(
         columns=["close_price", "close_price_1h", "close_price_24h"], errors="ignore"
     )
+    print("Колонки в X_all:", X_all.columns.tolist())
     print(f"🔧 Выбор признаков для цели {target}...")
     selected_features = select_features_per_target(X_all, df_prepared, target)
     X = X_all[selected_features]
+    print("Выбранные признаки для", target, ":", selected_features)
+    print("Колонки в X:", X.columns.tolist())
+    if "close_price_1h" in X.columns:
+        print("Предупреждение: 'close_price_1h' присутствует в X!")
     y = df_prepared[target]
+
+    if isinstance(X, pd.Series):
+        X = X.to_frame()
 
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
+    X_train = pd.DataFrame(X_train, columns=X.columns)
+    X_val = pd.DataFrame(X_val, columns=X.columns)
+    y_train = pd.Series(y_train)
+    y_val = pd.Series(y_val)
+
     df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
     df_val = df_prepared.iloc[len(X_train) :].reset_index(drop=True)
 
@@ -228,8 +245,8 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     meta_model = train_stacking_model(
         base_models,
         X_train,
-        y_train,
         X_val,
+        y_train,
         y_val,
         df_train,
         df_val,

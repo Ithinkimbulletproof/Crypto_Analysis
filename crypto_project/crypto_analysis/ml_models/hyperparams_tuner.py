@@ -64,21 +64,27 @@ def load_and_preprocess_data_by_currency():
 
 
 def select_features_per_target(
-    X, y, target_column, var_threshold=1e-4, corr_threshold=0.05
+    X_all,
+    y,
+    target_column,
+    var_threshold=1e-4,
+    corr_threshold=0.05,
 ):
-    cache_key = hash((id(X), id(y), target_column, var_threshold, corr_threshold))
+    cache_key = hash((id(X_all), id(y), target_column, var_threshold, corr_threshold))
     if cache_key in feature_cache:
         return feature_cache[cache_key]
 
-    X = X.select_dtypes(include=[np.number])
+    X = X_all.select_dtypes(include=[np.number])
 
     variances = X.var()
-    features_high_var = variances[variances > var_threshold].index.tolist()
+    valid_variances = variances.dropna()
+    features_high_var = valid_variances.index[valid_variances > var_threshold].tolist()
+
     X_filtered = X[features_high_var]
+
     corr = X_filtered.corrwith(y[target_column]).abs()
-    selected_features = [
-        feature for feature in X_filtered.columns if corr[feature] > corr_threshold
-    ]
+    valid_corr = corr.dropna()
+    selected_features = valid_corr.index[valid_corr > corr_threshold].tolist()
 
     feature_cache[cache_key] = selected_features
     print(f"✅ Отобраны признаки для {target_column}: {selected_features}")
@@ -94,9 +100,14 @@ def save_model_with_metadata(
     else:
         joblib.dump(model, model_path)
 
-    df_unified = data["unified"]
-    last_date = df_unified["date"].max()
+    if "unified" in data:
+        df_for_date = data["unified"]
+    elif "processed" in data:
+        df_for_date = data["processed"]
+    else:
+        raise ValueError("Data must contain either 'unified' or 'processed'")
 
+    last_date = df_for_date["date"].max()
     if pd.notnull(last_date):
         if isinstance(last_date, pd.Timestamp):
             last_date = last_date.strftime("%Y-%m-%d %H:%M:%S")
@@ -295,7 +306,7 @@ def get_best_params_gru(
                 num_layers=num_layers,
                 dropout=dropout,
                 learning_rate=learning_rate,
-                epochs=1000,
+                epochs=2000,
             )
             model.eval()
             with torch.no_grad():
@@ -368,7 +379,7 @@ def get_best_params_nbeats(
                 theta_size=theta_size,
                 num_blocks=num_blocks,
                 learning_rate=learning_rate,
-                epochs=1000,
+                epochs=2000,
             )
             model.eval()
             with torch.no_grad():

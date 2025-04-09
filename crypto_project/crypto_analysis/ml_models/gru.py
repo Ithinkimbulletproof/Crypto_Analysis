@@ -6,7 +6,7 @@ from torch.utils.data import Dataset, DataLoader
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-DEFAULT_EPOCHS = 1000
+DEFAULT_EPOCHS = 2000
 
 
 def prepare_gru_data(df, lookback=24, target_horizon="1h"):
@@ -78,7 +78,7 @@ def train_gru_model(
     num_layers=1,
     dropout=0.3,
     learning_rate=0.001,
-    epochs=1000,
+    epochs=2000,
     early_stopping=True,
     patience=5,
     min_delta=0.001,
