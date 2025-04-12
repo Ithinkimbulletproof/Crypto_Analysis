@@ -8,6 +8,7 @@ from xgboost import DMatrix
 from prophet import Prophet
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
+from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL_DIR = "models"
@@ -15,9 +16,8 @@ DATA_DIR = "data_exports"
 
 
 def load_latest_data(currency, standardized=False):
-    """Загружает последние данные: стандартизированные или нестандартизированные."""
     if standardized:
-        data_path = os.path.join(DATA_DIR, f"processed_train_std_{currency}.csv")
+        data_path = os.path.join(DATA_DIR, f"processed_full_std_{currency}.csv")
     else:
         data_path = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
     if not os.path.exists(data_path):
@@ -26,7 +26,6 @@ def load_latest_data(currency, standardized=False):
 
 
 def load_model(name, currency):
-    """Загружает модель из файла."""
     model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
 
@@ -64,7 +63,6 @@ def load_model(name, currency):
 
 
 def load_all_models(currency):
-    """Загружает все модели для заданной валюты."""
     horizons = ["1h", "24h"]
     models = {}
     for horizon in horizons:
@@ -86,21 +84,18 @@ def load_all_models(currency):
 
 
 def prepare_gru_prediction_data(df, lookback=24):
-    """Подготавливает данные для GRU из уже стандартизированных данных."""
-    features = df["close_price"].values  # Предполагается, что данные уже стандартизированы
+    features = df["close_price"].values
     X = [features[i - lookback : i] for i in range(lookback, len(df))]
     return np.array(X).reshape(-1, lookback, 1)
 
 
 def prepare_nbeats_prediction_data(df, lookback=24):
-    """Подготавливает данные для N-BEATS из уже стандартизированных данных."""
-    features = df["close_price"].values  # Предполагается, что данные уже стандартизированы
+    features = df["close_price"].values
     X = [features[i - lookback : i].flatten() for i in range(lookback, len(df))]
     return np.array(X)
 
 
 def predict_tree_model(model, X):
-    """Делает предсказания для древовидных моделей."""
     if "xgb" in str(type(model)).lower():
         dmatrix = DMatrix(X[model.feature_columns], feature_names=model.feature_columns)
         return model.predict(dmatrix)
@@ -108,7 +103,6 @@ def predict_tree_model(model, X):
 
 
 def predict_gru(model, X):
-    """Делает предсказания для GRU."""
     X_tensor = torch.tensor(X, dtype=torch.float32).to(device)
     with torch.no_grad():
         pred = model(X_tensor).cpu().numpy()
@@ -116,7 +110,6 @@ def predict_gru(model, X):
 
 
 def predict_nbeats(model, X):
-    """Делает предсказания для N-BEATS."""
     X_tensor = torch.tensor(X, dtype=torch.float32).to(device)
     with torch.no_grad():
         pred = model(X_tensor).cpu().numpy()
@@ -124,7 +117,6 @@ def predict_nbeats(model, X):
 
 
 def predict_prophet(model, df, horizon):
-    """Делает предсказания для Prophet."""
     additional_regressors = [
         "vader_compound",
         "bert_positive",
@@ -141,16 +133,15 @@ def predict_prophet(model, df, horizon):
 
 
 def make_predictions(currency, lookback=24):
-    """Делает предсказания для всех моделей."""
-    # Загружаем нестандартизированные данные для деревьев и Prophet
     new_data = load_latest_data(currency, standardized=False)
-
-    # Загружаем стандартизированные данные для GRU и N-BEATS
     new_data_std = load_latest_data(currency, standardized=True)
 
-    # Проверяем синхронизацию данных
     if len(new_data) != len(new_data_std):
-        raise ValueError("Длина стандартизированных и нестандартизированных данных не совпадает")
+        raise ValueError(
+            "Длина стандартизированных и нестандартизированных данных не совпадает"
+        )
+
+    new_data_prepared = prepare_features(new_data.copy(), standardize=False)
 
     models = load_all_models(currency)
     N = len(new_data)
@@ -162,19 +153,23 @@ def make_predictions(currency, lookback=24):
         base_models = models[horizon]["base_models"]
         stacking_model = models[horizon]["stacking_model"]
 
-        # Подготовка данных для деревьев
         X_tree = {
-            f"{name}_{horizon}": new_data[base_models[f"{name}_{horizon}"].feature_columns].iloc[start_index:]
+            f"{name}_{horizon}": new_data_prepared[
+                base_models[f"{name}_{horizon}"].feature_columns
+            ].iloc[start_index:]
             for name in ["xgb", "lgb", "catboost"]
         }
 
-        # Подготовка данных для GRU и N-BEATS из стандартизированных данных
         X_gru = prepare_gru_prediction_data(new_data_std.iloc[:end_index], lookback)
-        X_nbeats = prepare_nbeats_prediction_data(new_data_std.iloc[:end_index], lookback)
+        X_nbeats = prepare_nbeats_prediction_data(
+            new_data_std.iloc[:end_index], lookback
+        )
 
-        # Подготовка данных для Prophet
         future_df = pd.DataFrame(
-            {"ds": new_data["date"].iloc[start_index:] + pd.Timedelta(hours=1 if horizon == "1h" else 24)}
+            {
+                "ds": new_data["date"].iloc[start_index:]
+                + pd.Timedelta(hours=1 if horizon == "1h" else 24)
+            }
         )
         additional_regressors = [
             "vader_compound",
@@ -186,25 +181,31 @@ def make_predictions(currency, lookback=24):
             if regressor in new_data.columns:
                 future_df[regressor] = new_data[regressor].iloc[start_index:].values
 
-        # Предсказания базовых моделей
-        pred_xgb = predict_tree_model(base_models[f"xgb_{horizon}"], X_tree[f"xgb_{horizon}"])
-        pred_lgb = predict_tree_model(base_models[f"lgb_{horizon}"], X_tree[f"lgb_{horizon}"])
-        pred_cat = predict_tree_model(base_models[f"catboost_{horizon}"], X_tree[f"catboost_{horizon}"])
+        pred_xgb = predict_tree_model(
+            base_models[f"xgb_{horizon}"], X_tree[f"xgb_{horizon}"]
+        )
+        pred_lgb = predict_tree_model(
+            base_models[f"lgb_{horizon}"], X_tree[f"lgb_{horizon}"]
+        )
+        pred_cat = predict_tree_model(
+            base_models[f"catboost_{horizon}"], X_tree[f"catboost_{horizon}"]
+        )
         pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru)
         pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats)
-        pred_prophet = predict_prophet(base_models[f"prophet_{horizon}"], new_data.iloc[start_index:], horizon)
+        pred_prophet = predict_prophet(
+            base_models[f"prophet_{horizon}"], new_data.iloc[start_index:], horizon
+        )
 
-        # Объединяем предсказания базовых моделей
-        base_preds = np.column_stack([pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_prophet])
+        base_preds = np.column_stack(
+            [pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_prophet]
+        )
 
-        # Вычисляем разброс и итоговое предсказание
         stds = np.std(base_preds, axis=1)
         stacking_pred = stacking_model.predict(base_preds)
         confidence = 1 / (1 + stds)
 
         results[horizon] = {"predicted": stacking_pred, "confidence": confidence}
 
-    # Формируем результат
     dates = new_data["date"].iloc[start_index:].values
     current_prices = new_data["close_price"].iloc[start_index:].values
     df_results = pd.DataFrame(
@@ -219,4 +220,33 @@ def make_predictions(currency, lookback=24):
     )
 
     os.makedirs("all_predictions", exist_ok=True)
-    df_results.to_csv(os.path.join("all_predictions", f"predictions_{currency}.csv"), index=False)
+    df_results.to_csv(
+        os.path.join("all_predictions", f"predictions_{currency}.csv"), index=False
+    )
+
+
+def run_predictions(lookback=24):
+    unified_files = [
+        f
+        for f in os.listdir(DATA_DIR)
+        if f.startswith("unified_data_") and f.endswith(".csv")
+    ]
+
+    currencies = sorted(
+        set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files)
+    )
+
+    if not currencies:
+        print(f"В папке {DATA_DIR} не найдено файлов unified_data_*.csv")
+        return
+
+    print(f"Найдены валюты: {currencies}")
+
+    for currency in currencies:
+        try:
+            print(f"Запуск предсказаний для {currency}...")
+            make_predictions(currency, lookback)
+        except Exception as e:
+            print(f"Ошибка при обработке {currency}: {str(e)}")
+
+    print("Все предсказания завершены!")

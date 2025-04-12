@@ -240,11 +240,6 @@ def preprocessing_data(df):
 
     df["close_price_1h"] = df["close_price"].shift(-4)
     df["close_price_24h"] = df["close_price"].shift(-96)
-    df = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(drop=True)
-
-    split_idx = int(len(df) * 0.8)
-    df_train = df.iloc[:split_idx].copy().reset_index(drop=True)
-    df_test = df.iloc[split_idx:].copy().reset_index(drop=True)
 
     features_to_scale = numeric_cols.copy()
     if "close_price_1h" in features_to_scale:
@@ -253,7 +248,18 @@ def preprocessing_data(df):
         features_to_scale.remove("close_price_24h")
 
     std_scaler = StandardScaler()
-    X_train_std = std_scaler.fit_transform(df_train[features_to_scale])
+    df_full_std = df.copy()
+    df_full_std[features_to_scale] = std_scaler.fit_transform(df[features_to_scale])
+
+    df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(
+        drop=True
+    )
+
+    split_idx = int(len(df_train_full) * 0.8)
+    df_train = df_train_full.iloc[:split_idx].copy().reset_index(drop=True)
+    df_test = df_train_full.iloc[split_idx:].copy().reset_index(drop=True)
+
+    X_train_std = std_scaler.transform(df_train[features_to_scale])
     X_test_std = std_scaler.transform(df_test[features_to_scale])
 
     y_train = df_train[["close_price_1h", "close_price_24h"]]
@@ -262,11 +268,6 @@ def preprocessing_data(df):
     target_scaler_std = StandardScaler()
     y_train_std_scaled = target_scaler_std.fit_transform(y_train)
     y_test_std_scaled = target_scaler_std.transform(y_test)
-
-    df_std_full = df.copy()
-    df_std_full[features_to_scale] = std_scaler.transform(
-        df_std_full[features_to_scale]
-    )
 
     processed_data = {
         "df_original": df,
@@ -282,7 +283,7 @@ def preprocessing_data(df):
         "y_train_std_scaled": pd.DataFrame(
             y_train_std_scaled, columns=["close_price_1h", "close_price_24h"]
         ),
-        "df_std": df_std_full,
+        "df_full_std": df_full_std,
         "std_scaler": std_scaler,
         "target_scaler_std": target_scaler_std,
     }
@@ -310,5 +311,10 @@ def save_csv_files_by_currency():
             save_path, f"processed_train_std_{safe_currency}.csv"
         )
         processed_data["df_train_std"].to_csv(processed_train_std_file, index=False)
+
+        processed_full_std_file = os.path.join(
+            save_path, f"processed_full_std_{safe_currency}.csv"
+        )
+        processed_data["df_full_std"].to_csv(processed_full_std_file, index=False)
 
     return save_path
