@@ -26,12 +26,11 @@ def load_latest_data(currency, standardized=False):
 
 
 def load_model(name, currency):
-    model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
-
     with open(meta_path, "r") as f:
         metadata = json.load(f)
     model_type = metadata.get("model_type", None)
+    model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
 
     if model_type == "pytorch":
         params_file = os.path.join("hyperparams", currency, f"{name}_best_params.json")
@@ -59,6 +58,9 @@ def load_model(name, currency):
         model = joblib.load(model_path)
     else:
         model = joblib.load(model_path)
+
+    if "feature_columns" in metadata:
+        model.feature_columns = metadata["feature_columns"]
     return model
 
 
@@ -142,6 +144,8 @@ def make_predictions(currency, lookback=24):
         )
 
     new_data_prepared = prepare_features(new_data.copy(), standardize=False)
+
+    new_data_prepared.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
 
     models = load_all_models(currency)
     N = len(new_data)

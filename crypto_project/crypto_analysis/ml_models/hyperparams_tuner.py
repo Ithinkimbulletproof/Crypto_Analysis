@@ -120,12 +120,12 @@ def save_model_with_metadata(
         "last_processed_date": last_date,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-
-    if metrics is not None:
-        metadata["relative_metrics"] = metrics
     if model_type is not None:
         metadata["model_type"] = model_type
-
+    if metrics is not None:
+        metadata["relative_metrics"] = metrics
+    if hasattr(model, "feature_columns"):
+        metadata["feature_columns"] = model.feature_columns
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
