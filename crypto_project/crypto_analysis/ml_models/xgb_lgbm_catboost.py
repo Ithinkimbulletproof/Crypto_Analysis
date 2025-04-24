@@ -16,10 +16,6 @@ def prepare_features(df, standardize=False):
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
         df.drop(columns=["date"], inplace=True)
-        if standardize:
-            scaler = StandardScaler()
-            df["close_price"] = scaler.fit_transform(df[["close_price"]])
-        return df
 
     news_cols = [
         "cryptocurrency",
@@ -32,17 +28,19 @@ def prepare_features(df, standardize=False):
         "news_available",
     ]
     news_cols += [f"entities_nlp_{i}" for i in range(1, 41)]
-
     df.drop(columns=news_cols, inplace=True, errors="ignore")
 
     df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
+
     if "close_price" not in df.columns:
         raise KeyError(
             f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
         )
+
     df["current_price"] = df["close_price"]
     df["lag_1h"] = df["close_price"].shift(1)
     df["lag_24h"] = df["close_price"].shift(24)
+
     if standardize:
         from sklearn import preprocessing
 
@@ -62,6 +60,7 @@ def prepare_features(df, standardize=False):
         ]
         scaler = preprocessing.StandardScaler()
         df[numerical_cols] = scaler.fit_transform(df[numerical_cols])
+
     return df
 
 

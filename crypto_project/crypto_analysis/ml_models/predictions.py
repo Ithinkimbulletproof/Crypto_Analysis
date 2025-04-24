@@ -2,6 +2,9 @@ import os
 import json
 import numpy as np
 import pandas as pd
+import xgboost as xgb
+import lightgbm as lgb
+from catboost import CatBoostRegressor
 import torch
 import joblib
 from xgboost import DMatrix
@@ -98,10 +101,24 @@ def prepare_nbeats_prediction_data(df, lookback=24):
 
 
 def predict_tree_model(model, X):
-    if "xgb" in str(type(model)).lower():
-        dmatrix = DMatrix(X[model.feature_columns], feature_names=model.feature_columns)
-        return model.predict(dmatrix)
-    return model.predict(X[model.feature_columns])
+    if isinstance(model, xgb.XGBRegressor):
+        model_feature_names = model.get_booster().feature_names
+    elif isinstance(model, lgb.LGBMRegressor):
+        model_feature_names = model.feature_name_
+    elif isinstance(model, CatBoostRegressor):
+        model_feature_names = model.feature_names_
+    else:
+        return model.predict(X)
+
+    X_pred = X.copy()
+
+    for mf in model_feature_names:
+        if mf not in X_pred.columns:
+            X_pred[mf] = 0
+
+    X_selected = X_pred[model_feature_names]
+
+    return model.predict(X_selected)
 
 
 def predict_gru(model, X):
@@ -119,17 +136,18 @@ def predict_nbeats(model, X):
 
 
 def predict_prophet(model, df, horizon):
-    additional_regressors = [
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "news_available",
-    ]
-    future_dates = df["date"] + pd.Timedelta(hours=1 if horizon == "1h" else 24)
+    dates = pd.to_datetime(df["date"], unit="s")
+    future_dates = dates + pd.Timedelta(hours=1 if horizon == "1h" else 24)
     future_df = pd.DataFrame({"ds": future_dates})
+    additional_regressors = [
+        "vader_compound", "bert_positive", "combined_score", "news_available"
+    ]
     for regressor in additional_regressors:
         if regressor in df.columns:
-            future_df[regressor] = df[regressor].values
+            future_df[regressor] = df[regressor].fillna(0).values
+        else:
+            future_df[regressor] = 0
+
     forecast = model.predict(future_df)
     return forecast["yhat"].values
 
@@ -144,8 +162,6 @@ def make_predictions(currency, lookback=24):
         )
 
     new_data_prepared = prepare_features(new_data.copy(), standardize=False)
-
-    new_data_prepared.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
 
     models = load_all_models(currency)
     N = len(new_data)
@@ -169,12 +185,10 @@ def make_predictions(currency, lookback=24):
             new_data_std.iloc[:end_index], lookback
         )
 
-        future_df = pd.DataFrame(
-            {
-                "ds": new_data["date"].iloc[start_index:]
-                + pd.Timedelta(hours=1 if horizon == "1h" else 24)
-            }
-        )
+        dates = pd.to_datetime(new_data["date"].iloc[start_index:], unit="s")
+        future_dates = dates + pd.Timedelta(hours=1 if horizon == "1h" else 24)
+        future_df = pd.DataFrame({"ds": future_dates})
+
         additional_regressors = [
             "vader_compound",
             "bert_positive",
