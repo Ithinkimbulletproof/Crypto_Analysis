@@ -135,21 +135,9 @@ def predict_nbeats(model, X):
     return pred
 
 
-def predict_prophet(model, df, horizon):
-    dates = pd.to_datetime(df["date"], unit="s")
-    future_dates = dates + pd.Timedelta(hours=1 if horizon == "1h" else 24)
-    future_df = pd.DataFrame({"ds": future_dates})
-    additional_regressors = [
-        "vader_compound", "bert_positive", "combined_score", "news_available"
-    ]
-    for regressor in additional_regressors:
-        if regressor in df.columns:
-            future_df[regressor] = df[regressor].fillna(0).values
-        else:
-            future_df[regressor] = 0
-
+def predict_prophet(model, future_df):
     forecast = model.predict(future_df)
-    return forecast["yhat"].values
+    return forecast["yhat"].values[0]
 
 
 def make_predictions(currency, lookback=24):
@@ -161,33 +149,39 @@ def make_predictions(currency, lookback=24):
             "Длина стандартизированных и нестандартизированных данных не совпадает"
         )
 
+    if len(new_data) < lookback:
+        raise ValueError("Недостаточно данных для предсказания")
+
     new_data_prepared = prepare_features(new_data.copy(), standardize=False)
 
     models = load_all_models(currency)
-    N = len(new_data)
-    start_index = lookback
-    end_index = N
+
+    last_index = len(new_data) - 1
+    last_date = new_data["date"].iloc[last_index]
+    current_price = new_data["close_price"].iloc[last_index]
 
     results = {}
     for horizon in ["1h", "24h"]:
         base_models = models[horizon]["base_models"]
         stacking_model = models[horizon]["stacking_model"]
 
-        X_tree = {
-            f"{name}_{horizon}": new_data_prepared[
+        X_tree_last = {
+            name: new_data_prepared[
                 base_models[f"{name}_{horizon}"].feature_columns
-            ].iloc[start_index:]
+            ].iloc[[last_index]]
             for name in ["xgb", "lgb", "catboost"]
         }
 
-        X_gru = prepare_gru_prediction_data(new_data_std.iloc[:end_index], lookback)
-        X_nbeats = prepare_nbeats_prediction_data(
-            new_data_std.iloc[:end_index], lookback
+        X_gru_last = (
+            new_data_std["close_price"].values[-lookback:].reshape(1, lookback, 1)
         )
+        X_nbeats_last = new_data_std["close_price"].values[-lookback:].reshape(1, -1)
 
-        dates = pd.to_datetime(new_data["date"].iloc[start_index:], unit="s")
-        future_dates = dates + pd.Timedelta(hours=1 if horizon == "1h" else 24)
-        future_df = pd.DataFrame({"ds": future_dates})
+        future_dates = {
+            "1h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=1),
+            "24h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=24),
+        }
+        future_df = pd.DataFrame({"ds": [future_dates[horizon]]})
 
         additional_regressors = [
             "vader_compound",
@@ -197,49 +191,53 @@ def make_predictions(currency, lookback=24):
         ]
         for regressor in additional_regressors:
             if regressor in new_data.columns:
-                future_df[regressor] = new_data[regressor].iloc[start_index:].values
+                future_df[regressor] = (
+                    new_data[regressor].iloc[[last_index]].fillna(0).values
+                )
+            else:
+                future_df[regressor] = [0]
 
         pred_xgb = predict_tree_model(
-            base_models[f"xgb_{horizon}"], X_tree[f"xgb_{horizon}"]
-        )
+            base_models[f"xgb_{horizon}"], X_tree_last["xgb"]
+        )[0]
         pred_lgb = predict_tree_model(
-            base_models[f"lgb_{horizon}"], X_tree[f"lgb_{horizon}"]
-        )
+            base_models[f"lgb_{horizon}"], X_tree_last["lgb"]
+        )[0]
         pred_cat = predict_tree_model(
-            base_models[f"catboost_{horizon}"], X_tree[f"catboost_{horizon}"]
-        )
-        pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru)
-        pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats)
-        pred_prophet = predict_prophet(
-            base_models[f"prophet_{horizon}"], new_data.iloc[start_index:], horizon
-        )
+            base_models[f"catboost_{horizon}"], X_tree_last["catboost"]
+        )[0]
+        pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru_last).flatten()[0]
+        pred_nbeats = predict_nbeats(
+            base_models[f"nbeats_{horizon}"], X_nbeats_last
+        ).flatten()[0]
+        pred_prophet = predict_prophet(base_models[f"prophet_{horizon}"], future_df)
 
-        base_preds = np.column_stack(
+        base_preds = np.array(
             [pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_prophet]
         )
 
-        stds = np.std(base_preds, axis=1)
-        stacking_pred = stacking_model.predict(base_preds)
-        confidence = 1 / (1 + stds)
+        stacking_pred = stacking_model.predict(base_preds.reshape(1, -1))[0]
+
+        std = np.std(base_preds)
+        confidence = 1 / (1 + std)
 
         results[horizon] = {"predicted": stacking_pred, "confidence": confidence}
 
-    dates = new_data["date"].iloc[start_index:].values
-    current_prices = new_data["close_price"].iloc[start_index:].values
     df_results = pd.DataFrame(
         {
-            "date": dates,
-            "current_price": current_prices,
-            "predicted_1h": results["1h"]["predicted"],
-            "confidence_1h": results["1h"]["confidence"],
-            "predicted_24h": results["24h"]["predicted"],
-            "confidence_24h": results["24h"]["confidence"],
+            "date": [last_date],
+            "current_price": [current_price],
+            "predicted_1h": [results["1h"]["predicted"]],
+            "confidence_1h": [results["1h"]["confidence"]],
+            "predicted_24h": [results["24h"]["predicted"]],
+            "confidence_24h": [results["24h"]["confidence"]],
         }
     )
 
-    os.makedirs("all_predictions", exist_ok=True)
+    os.makedirs("latest_predictions", exist_ok=True)
     df_results.to_csv(
-        os.path.join("all_predictions", f"predictions_{currency}.csv"), index=False
+        os.path.join("latest_predictions", f"latest_prediction_{currency}.csv"),
+        index=False,
     )
 
 
