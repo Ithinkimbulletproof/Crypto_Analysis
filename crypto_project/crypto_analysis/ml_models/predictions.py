@@ -165,42 +165,39 @@ def make_predictions(currency, lookback=24):
 
     models = load_all_models(currency)
     N = len(new_data)
-
-    X_tree = {
-        f"{name}_{horizon}": new_data_prepared[
-            models[horizon]["base_models"][f"{name}_{horizon}"].feature_columns
-        ].iloc[-1:]
-        for horizon in ["1h", "24h"]
-        for name in ["xgb", "lgb", "catboost"]
-    }
-
-    X_gru = prepare_gru_prediction_data(new_data_std.iloc[-lookback:], lookback)
-    X_nbeats = prepare_nbeats_prediction_data(new_data_std.iloc[-lookback:], lookback)
-
-    last_date = pd.to_datetime(new_data["date"].iloc[-1], unit="s")
-    future_dates = {
-        "1h": last_date + pd.Timedelta(hours=1),
-        "24h": last_date + pd.Timedelta(hours=24)
-    }
-    future_df_1h = pd.DataFrame({"ds": [future_dates["1h"]]})
-    future_df_24h = pd.DataFrame({"ds": [future_dates["24h"]]})
-
-    additional_regressors = [
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "news_available",
-    ]
-    for regressor in additional_regressors:
-        if regressor in new_data.columns:
-            last_value = new_data[regressor].iloc[-1]
-            future_df_1h[regressor] = [last_value]
-            future_df_24h[regressor] = [last_value]
+    start_index = lookback
+    end_index = N
 
     results = {}
     for horizon in ["1h", "24h"]:
         base_models = models[horizon]["base_models"]
         stacking_model = models[horizon]["stacking_model"]
+
+        X_tree = {
+            f"{name}_{horizon}": new_data_prepared[
+                base_models[f"{name}_{horizon}"].feature_columns
+            ].iloc[start_index:]
+            for name in ["xgb", "lgb", "catboost"]
+        }
+
+        X_gru = prepare_gru_prediction_data(new_data_std.iloc[:end_index], lookback)
+        X_nbeats = prepare_nbeats_prediction_data(
+            new_data_std.iloc[:end_index], lookback
+        )
+
+        dates = pd.to_datetime(new_data["date"].iloc[start_index:], unit="s")
+        future_dates = dates + pd.Timedelta(hours=1 if horizon == "1h" else 24)
+        future_df = pd.DataFrame({"ds": future_dates})
+
+        additional_regressors = [
+            "vader_compound",
+            "bert_positive",
+            "combined_score",
+            "news_available",
+        ]
+        for regressor in additional_regressors:
+            if regressor in new_data.columns:
+                future_df[regressor] = new_data[regressor].iloc[start_index:].values
 
         pred_xgb = predict_tree_model(
             base_models[f"xgb_{horizon}"], X_tree[f"xgb_{horizon}"]
@@ -211,18 +208,11 @@ def make_predictions(currency, lookback=24):
         pred_cat = predict_tree_model(
             base_models[f"catboost_{horizon}"], X_tree[f"catboost_{horizon}"]
         )
-
         pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru)
         pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats)
-
-        if horizon == "1h":
-            pred_prophet = predict_prophet(
-                base_models[f"prophet_{horizon}"], future_df_1h, horizon
-            )
-        else:
-            pred_prophet = predict_prophet(
-                base_models[f"prophet_{horizon}"], future_df_24h, horizon
-            )
+        pred_prophet = predict_prophet(
+            base_models[f"prophet_{horizon}"], new_data.iloc[start_index:], horizon
+        )
 
         base_preds = np.column_stack(
             [pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_prophet]
@@ -232,18 +222,18 @@ def make_predictions(currency, lookback=24):
         stacking_pred = stacking_model.predict(base_preds)
         confidence = 1 / (1 + stds)
 
-        results[horizon] = {"predicted": stacking_pred[0], "confidence": confidence[0]}
+        results[horizon] = {"predicted": stacking_pred, "confidence": confidence}
 
-    last_date = new_data["date"].iloc[-1]
-    current_price = new_data["close_price"].iloc[-1]
+    dates = new_data["date"].iloc[start_index:].values
+    current_prices = new_data["close_price"].iloc[start_index:].values
     df_results = pd.DataFrame(
         {
-            "date": [last_date],
-            "current_price": [current_price],
-            "predicted_1h": [results["1h"]["predicted"]],
-            "confidence_1h": [results["1h"]["confidence"]],
-            "predicted_24h": [results["24h"]["predicted"]],
-            "confidence_24h": [results["24h"]["confidence"]],
+            "date": dates,
+            "current_price": current_prices,
+            "predicted_1h": results["1h"]["predicted"],
+            "confidence_1h": results["1h"]["confidence"],
+            "predicted_24h": results["24h"]["predicted"],
+            "confidence_24h": results["24h"]["confidence"],
         }
     )
 
