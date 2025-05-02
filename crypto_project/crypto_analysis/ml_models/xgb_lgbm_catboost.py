@@ -3,7 +3,6 @@ import pandas as pd
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
-from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
 
 

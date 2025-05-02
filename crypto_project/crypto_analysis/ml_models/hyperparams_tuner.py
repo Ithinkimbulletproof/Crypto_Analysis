@@ -219,7 +219,7 @@ def get_best_params(
         elif "lgb" in model_desc:
             params.update({"device": "gpu", "objective": "regression"})
         elif "catboost" in model_desc:
-            params.update({"devices": "0", "verbose": False})
+            pass
 
         tscv = TimeSeriesSplit(n_splits=cv)
         mse_scores = []
