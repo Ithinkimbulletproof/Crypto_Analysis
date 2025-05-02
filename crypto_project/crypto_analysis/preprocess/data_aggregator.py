@@ -2,13 +2,13 @@ import pandas as pd
 import numpy as np
 import json
 import os
-from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.preprocessing import StandardScaler
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import PCA
 from crypto_analysis.models import MarketData, IndicatorData, SentimentData, KeyEntity
 
 
-def get_market_data_df():
+def get_market_data_df(as_of_date=None):
     qs = MarketData.objects.all().values(
         "cryptocurrency",
         "date",
@@ -18,6 +18,8 @@ def get_market_data_df():
         "close_price",
         "volume",
     )
+    if as_of_date:
+        qs = qs.filter(date__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df["date"] = (
@@ -33,10 +35,12 @@ def get_market_data_df():
     return df
 
 
-def get_indicators_df():
+def get_indicators_df(as_of_date=None):
     qs = IndicatorData.objects.all().values(
         "cryptocurrency", "date", "indicator_name", "value"
     )
+    if as_of_date:
+        qs = qs.filter(date__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df["date"] = (
@@ -58,7 +62,7 @@ def get_indicators_df():
     return df
 
 
-def get_news_sentiment_df():
+def get_news_sentiment_df(as_of_date=None):
     qs = SentimentData.objects.all().values(
         "article__published_at",
         "vader_compound",
@@ -66,6 +70,8 @@ def get_news_sentiment_df():
         "combined_score",
         "article__title",
     )
+    if as_of_date:
+        qs = qs.filter(article__published_at__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df.rename(columns={"article__published_at": "date"}, inplace=True)
@@ -85,8 +91,10 @@ def get_news_sentiment_df():
     return df
 
 
-def get_key_entities_df():
+def get_key_entities_df(as_of_date=None):
     qs = KeyEntity.objects.all().values("article__published_at", "entity_type", "text")
+    if as_of_date:
+        qs = qs.filter(article__published_at__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
         df.rename(columns={"article__published_at": "date"}, inplace=True)
@@ -116,11 +124,11 @@ def get_key_entities_df():
     return pd.DataFrame()
 
 
-def build_unified_dataframe():
-    df_market = get_market_data_df()
-    df_indicators = get_indicators_df()
-    df_news = get_news_sentiment_df()
-    df_entities = get_key_entities_df()
+def build_unified_dataframe(as_of_date=None):
+    df_market = get_market_data_df(as_of_date)
+    df_indicators = get_indicators_df(as_of_date)
+    df_news = get_news_sentiment_df(as_of_date)
+    df_entities = get_key_entities_df(as_of_date)
 
     if df_market.empty:
         return pd.DataFrame()
@@ -187,6 +195,23 @@ def process_entities_nlp(entities_series):
     return df_features
 
 
+def create_target(df, hours):
+    target_col = f"close_price_{hours}h"
+    df[target_col] = np.nan
+    dates = df["date"].values
+    close_prices = df["close_price"].values
+    n = len(dates)
+    target_prices = np.full(n, np.nan)
+    for i in range(n):
+        target_time = dates[i] + hours * 3600
+        mask = df["date"] >= target_time
+        if mask.any():
+            j = mask.idxmin()
+            target_prices[i] = close_prices[j]
+    df[target_col] = target_prices
+    return df
+
+
 def preprocessing_data(df):
     if "date" not in df.columns:
         if "date_x" in df.columns:
@@ -238,8 +263,8 @@ def preprocessing_data(df):
 
     df[numeric_cols] = df[numeric_cols].fillna(df[numeric_cols].median())
 
-    df["close_price_1h"] = df["close_price"].shift(-4)
-    df["close_price_24h"] = df["close_price"].shift(-96)
+    df = create_target(df, 1)
+    df = create_target(df, 24)
 
     features_to_scale = numeric_cols.copy()
     if "close_price_1h" in features_to_scale:
@@ -290,8 +315,8 @@ def preprocessing_data(df):
     return processed_data, features_to_scale
 
 
-def save_csv_files_by_currency():
-    df = build_unified_dataframe()
+def save_csv_files_by_currency(as_of_date=None):
+    df = build_unified_dataframe(as_of_date)
     if df.empty:
         raise ValueError("Объединённый DataFrame пуст!")
 

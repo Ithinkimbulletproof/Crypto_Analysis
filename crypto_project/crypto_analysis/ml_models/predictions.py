@@ -18,14 +18,17 @@ MODEL_DIR = "models"
 DATA_DIR = "data_exports"
 
 
-def load_latest_data(currency, standardized=False):
+def load_latest_data(currency, standardized=False, as_of_date=None):
     if standardized:
         data_path = os.path.join(DATA_DIR, f"processed_full_std_{currency}.csv")
     else:
         data_path = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"Файл {data_path} не найден")
-    return pd.read_csv(data_path)
+    df = pd.read_csv(data_path)
+    if as_of_date is not None:
+        df = df[df["date"] <= as_of_date]
+    return df
 
 
 def load_model(name, currency):
@@ -140,9 +143,9 @@ def predict_prophet(model, future_df):
     return forecast["yhat"].values[0]
 
 
-def make_predictions(currency, lookback=24):
-    new_data = load_latest_data(currency, standardized=False)
-    new_data_std = load_latest_data(currency, standardized=True)
+def make_predictions(currency, lookback=24, as_of_date=None):
+    new_data = load_latest_data(currency, standardized=False, as_of_date=as_of_date)
+    new_data_std = load_latest_data(currency, standardized=True, as_of_date=as_of_date)
 
     if len(new_data) != len(new_data_std):
         raise ValueError(

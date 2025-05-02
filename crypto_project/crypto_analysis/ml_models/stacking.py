@@ -104,6 +104,8 @@ def train_stacking_model(
     y_val,
     df_train,
     df_val,
+    df_processed_train,
+    df_processed_val,
     horizon,
     lookback=24,
 ):
@@ -130,14 +132,14 @@ def train_stacking_model(
             pred = model.predict(X_train)
         elif model_name == "gru":
             X_seq, _ = prepare_gru_data(
-                df_train, lookback=lookback, target_horizon=horizon
+                df_processed_train, lookback=lookback, target_horizon=horizon
             )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "nbeats":
             X_seq, _ = prepare_nbeats_data(
-                df_train, lookback=lookback, target_horizon=horizon
+                df_processed_train, lookback=lookback, target_horizon=horizon
             )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
@@ -182,14 +184,14 @@ def train_stacking_model(
             pred = model.predict(X_val)
         elif model_name == "gru":
             X_seq, _ = prepare_gru_data(
-                df_val, lookback=lookback, target_horizon=horizon
+                df_processed_val, lookback=lookback, target_horizon=horizon
             )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "nbeats":
             X_seq, _ = prepare_nbeats_data(
-                df_val, lookback=lookback, target_horizon=horizon
+                df_processed_val, lookback=lookback, target_horizon=horizon
             )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
@@ -225,7 +227,7 @@ def train_stacking_model(
     y_val_truncated = y_val[-min_len_val:]
 
     meta_model = LinearRegression()
-    meta_model.fit(train_preds, y_train_truncated)
+    meta_model.fit(val_preds, y_val_truncated)
 
     val_predictions = meta_model.predict(val_preds)
     mse = mean_squared_error(y_val_truncated, val_predictions)

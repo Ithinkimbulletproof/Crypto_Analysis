@@ -206,6 +206,10 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
     df_val = df_prepared.iloc[len(X_train) :].reset_index(drop=True)
 
+    # Создание df_processed_train и df_processed_val
+    df_processed_train = df_processed.iloc[: len(X_train)].reset_index(drop=True)
+    df_processed_val = df_processed.iloc[len(X_train) :].reset_index(drop=True)
+
     if target not in df_train.columns or target not in df_val.columns:
         raise ValueError(f"Колонка '{target}' отсутствует в df_train или df_val")
 
@@ -250,6 +254,8 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         y_val,
         df_train,
         df_val,
+        df_processed_train,
+        df_processed_val,
         horizon,
     )
 
