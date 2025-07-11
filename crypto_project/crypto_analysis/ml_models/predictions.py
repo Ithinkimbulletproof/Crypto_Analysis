@@ -12,10 +12,14 @@ from prophet import Prophet
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
+import matplotlib.pyplot as plt
+from sklearn.linear_model import LogisticRegression
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL_DIR = "models"
 DATA_DIR = "data_exports"
+CALIBRATOR_DIR = "latest_predictions/calibrators"
+os.makedirs(CALIBRATOR_DIR, exist_ok=True)
 
 
 def load_latest_data(currency, standardized=False, as_of_date=None):
@@ -143,6 +147,47 @@ def predict_prophet(model, future_df):
     return forecast["yhat"].values[0]
 
 
+def train_confidence_calibrator(currency, error_threshold=None):
+    hist_path = os.path.join("latest_predictions", f"history_{currency}.csv")
+    if not os.path.exists(hist_path):
+        print(f"Нет истории для калибровки confidence по {currency}")
+        return None
+    df = pd.read_csv(hist_path)
+    for horizon in ["1h", "24h"]:
+        std_col = f"std_{horizon}"
+        range_col = f"range_{horizon}"
+        pred_col = f"predicted_{horizon}"
+        true_col = "current_price"
+        if std_col not in df.columns:
+            df[std_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
+        df[range_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
+        df[f"error_{horizon}"] = abs(df[pred_col] - df[true_col])
+        if error_threshold is None:
+            threshold = df[f"error_{horizon}"].median()
+        else:
+            threshold = error_threshold
+        df[f"big_error_{horizon}"] = (df[f"error_{horizon}"] > threshold).astype(int)
+        X = df[[std_col, range_col]].values
+        y = df[f"big_error_{horizon}"]
+        if len(set(y)) < 2:
+            print(f"Недостаточно разнообразия для калибровки {horizon} {currency}")
+            continue
+        clf = LogisticRegression().fit(X, y)
+        joblib.dump(
+            clf, os.path.join(CALIBRATOR_DIR, f"calibrator_{currency}_{horizon}.pkl")
+        )
+        print(f"Калибровочная модель для {currency} {horizon} обучена и сохранена.")
+
+
+def calibrated_confidence(currency, horizon, std, range_):
+    path = os.path.join(CALIBRATOR_DIR, f"calibrator_{currency}_{horizon}.pkl")
+    if not os.path.exists(path):
+        return None
+    clf = joblib.load(path)
+    proba = clf.predict_proba([[std, range_]])[0, 1]
+    return 1 - proba
+
+
 def make_predictions(currency, lookback=24, as_of_date=None):
     new_data = load_latest_data(currency, standardized=False, as_of_date=as_of_date)
     new_data_std = load_latest_data(currency, standardized=True, as_of_date=as_of_date)
@@ -168,12 +213,19 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         base_models = models[horizon]["base_models"]
         stacking_model = models[horizon]["stacking_model"]
 
-        X_tree_last = {
-            name: new_data_prepared[
-                base_models[f"{name}_{horizon}"].feature_columns
-            ].iloc[[last_index]]
-            for name in ["xgb", "lgb", "catboost"]
-        }
+        X_tree_last = {}
+        for name in ["xgb", "lgb", "catboost"]:
+            feature_cols = getattr(
+                base_models[f"{name}_{horizon}"], "feature_columns", None
+            )
+            X_tmp = new_data_prepared.copy()
+            if feature_cols is not None:
+                for col in feature_cols:
+                    if col not in X_tmp.columns:
+                        X_tmp[col] = 0
+                X_tree_last[name] = X_tmp[feature_cols].iloc[[last_index]]
+            else:
+                X_tree_last[name] = X_tmp.iloc[[last_index]]
 
         X_gru_last = (
             new_data_std["close_price"].values[-lookback:].reshape(1, lookback, 1)
@@ -222,9 +274,21 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         stacking_pred = stacking_model.predict(base_preds.reshape(1, -1))[0]
 
         std = np.std(base_preds)
-        confidence = 1 / (1 + std)
-
-        results[horizon] = {"predicted": stacking_pred, "confidence": confidence}
+        min_pred = np.min(base_preds)
+        max_pred = np.max(base_preds)
+        range_ = max_pred - min_pred
+        calibrated = calibrated_confidence(currency, horizon, std, range_)
+        if calibrated is not None:
+            confidence = calibrated
+        else:
+            confidence = 1 / (1 + std)
+        results[horizon] = {
+            "predicted": stacking_pred,
+            "confidence": confidence,
+            "std": std,
+            "min": min_pred,
+            "max": max_pred,
+        }
 
     df_results = pd.DataFrame(
         {
@@ -232,8 +296,14 @@ def make_predictions(currency, lookback=24, as_of_date=None):
             "current_price": [current_price],
             "predicted_1h": [results["1h"]["predicted"]],
             "confidence_1h": [results["1h"]["confidence"]],
+            "std_1h": [results["1h"]["std"]],
+            "min_1h": [results["1h"]["min"]],
+            "max_1h": [results["1h"]["max"]],
             "predicted_24h": [results["24h"]["predicted"]],
             "confidence_24h": [results["24h"]["confidence"]],
+            "std_24h": [results["24h"]["std"]],
+            "min_24h": [results["24h"]["min"]],
+            "max_24h": [results["24h"]["max"]],
         }
     )
 
@@ -242,6 +312,38 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         os.path.join("latest_predictions", f"latest_prediction_{currency}.csv"),
         index=False,
     )
+
+    hist_path = os.path.join("latest_predictions", f"history_{currency}.csv")
+    if os.path.exists(hist_path):
+        df_hist = pd.read_csv(hist_path)
+        df_hist = pd.concat([df_hist, df_results], ignore_index=True)
+    else:
+        df_hist = df_results.copy()
+    df_hist.to_csv(hist_path, index=False)
+    for col in ["predicted_1h", "predicted_24h"]:
+        df_hist[f"{col}_ma5"] = df_hist[col].rolling(window=5, min_periods=1).mean()
+    plt.figure(figsize=(10, 5))
+    plt.plot(
+        df_hist["date"],
+        df_hist["predicted_1h"] - df_hist["current_price"],
+        label="Ошибка 1h",
+    )
+    plt.plot(
+        df_hist["date"],
+        df_hist["predicted_24h"] - df_hist["current_price"],
+        label="Ошибка 24h",
+    )
+    plt.plot(df_hist["date"], df_hist["confidence_1h"], label="Confidence 1h")
+    plt.plot(df_hist["date"], df_hist["confidence_24h"], label="Confidence 24h")
+    plt.plot(df_hist["date"], df_hist["predicted_1h_ma5"], label="MA5 1h")
+    plt.plot(df_hist["date"], df_hist["predicted_24h_ma5"], label="MA5 24h")
+    plt.legend()
+    plt.title(f"Ошибки, Confidence и MA для {currency}")
+    plt.xlabel("date")
+    plt.ylabel("Значение")
+    plt.xticks(rotation=45)
+    plt.tight_layout()
+    plt.savefig(os.path.join("latest_predictions", f"errors_confidence_{currency}.png"))
 
 
 def run_predictions(lookback=24):
@@ -265,6 +367,7 @@ def run_predictions(lookback=24):
         try:
             print(f"Запуск предсказаний для {currency}...")
             make_predictions(currency, lookback)
+            train_confidence_calibrator(currency)
         except Exception as e:
             print(f"Ошибка при обработке {currency}: {str(e)}")
 

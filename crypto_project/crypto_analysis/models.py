@@ -18,7 +18,7 @@ class MarketData(models.Model):
 
 
 class NewsArticle(models.Model):
-    title = models.CharField(max_length=255)
+    title = models.TextField(max_length=2000)
     description = models.TextField(max_length=2000)
     url = models.URLField(unique=True)
     published_at = models.DateTimeField()

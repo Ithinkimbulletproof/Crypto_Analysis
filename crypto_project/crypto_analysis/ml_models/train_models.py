@@ -2,6 +2,7 @@ import os
 import pandas as pd
 from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
+from sklearn.model_selection import TimeSeriesSplit
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
@@ -19,6 +20,19 @@ from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
 from crypto_analysis.ml_models.n_beats import train_nbeats_model, prepare_nbeats_data
 from crypto_analysis.ml_models.prophet import train_prophet_model
 from crypto_analysis.ml_models.stacking import train_stacking_model
+import random
+import numpy as np
+import torch
+
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def train_xgb(X, y, currency, horizon):
@@ -35,10 +49,16 @@ def train_xgb(X, y, currency, horizon):
         device="cuda",
         objective="reg:squarederror",
         eval_metric="rmse",
+        reg_alpha=0.5,
+        reg_lambda=1.0,
     )
     print(f"🚀 Запуск обучения XGBoost для {currency}, горизонт {horizon}...")
     model.fit(X, y)
-    model.feature_columns = list(X.columns)
+    importances = model.feature_importances_
+    top_idx = np.argsort(importances)[-20:]
+    top_features = X.columns[top_idx]
+    model.fit(X[top_features], y)
+    model.top_features = list(top_features)
     print(f"✅ XGBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -54,7 +74,11 @@ def train_lgb(X, y, currency, horizon):
     model = LGBMRegressor(**best_params, device="gpu", objective="regression")
     print(f"🚀 Запуск обучения LightGBM для {currency}, горизонт {horizon}...")
     model.fit(X, y)
-    model.feature_columns = list(X.columns)
+    importances = model.feature_importances_
+    top_idx = np.argsort(importances)[-20:]
+    top_features = X.columns[top_idx]
+    model.fit(X[top_features], y)
+    model.top_features = list(top_features)
     print(f"✅ LightGBM для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -77,7 +101,11 @@ def train_catboost(X, y, currency, horizon):
     )
     print(f"🚀 Запуск обучения CatBoost для {currency}, горизонт {horizon}...")
     model.fit(X, y)
-    model.feature_columns = list(X.columns)
+    importances = model.feature_importances_
+    top_idx = np.argsort(importances)[-20:]
+    top_features = X.columns[top_idx]
+    model.fit(X[top_features], y)
+    model.top_features = list(top_features)
     print(f"✅ CatBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -195,6 +223,108 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     if isinstance(X, pd.Series):
         X = X.to_frame()
 
+    holdout_size = int(0.1 * len(X))
+    if holdout_size < 1:
+        holdout_size = 1
+    X_holdout, y_holdout = X.iloc[-holdout_size:], y.iloc[-holdout_size:]
+    X, y = X.iloc[:-holdout_size], y.iloc[:-holdout_size]
+    print(f"Выделено {holdout_size} записей для финального holdout-набора.")
+
+    tscv = TimeSeriesSplit(n_splits=5)
+    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "prophet": []}
+    for fold, (train_index, val_index) in enumerate(tscv.split(X)):
+        print(f"\n⏳ TimeSeriesSplit Fold {fold+1}")
+        X_train, X_val = X.iloc[train_index], X.iloc[val_index]
+        y_train, y_val = y.iloc[train_index], y.iloc[val_index]
+
+        df_train = df_prepared.iloc[train_index].reset_index(drop=True)
+        df_val = df_prepared.iloc[val_index].reset_index(drop=True)
+        df_processed_train = df_processed.iloc[train_index].reset_index(drop=True)
+        df_processed_val = df_processed.iloc[val_index].reset_index(drop=True)
+
+        model_xgb = train_xgb(X_train, y_train, currency, horizon)
+        preds_xgb = model_xgb.predict(X_val)
+        rmse_xgb = ((preds_xgb - y_val) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} XGBoost RMSE: {rmse_xgb:.4f}")
+        metrics["xgb"].append(rmse_xgb)
+
+        model_lgb = train_lgb(X_train, y_train, currency, horizon)
+        preds_lgb = model_lgb.predict(X_val)
+        rmse_lgb = ((preds_lgb - y_val) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} LightGBM RMSE: {rmse_lgb:.4f}")
+        metrics["lgb"].append(rmse_lgb)
+
+        model_cat = train_catboost(X_train, y_train, currency, horizon)
+        preds_cat = model_cat.predict(X_val)
+        rmse_cat = ((preds_cat - y_val) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} CatBoost RMSE: {rmse_cat:.4f}")
+        metrics["cat"].append(rmse_cat)
+
+        model_gru = train_gru(df_processed_train, horizon, currency)
+        X_seq_val, _ = prepare_gru_data(
+            df_processed_val, lookback=24, target_horizon=horizon
+        )
+        import torch
+
+        model_device = next(model_gru.parameters()).device
+        X_tensor_val = torch.tensor(X_seq_val, dtype=torch.float32).to(model_device)
+        preds_gru = model_gru(X_tensor_val).detach().cpu().numpy().flatten()
+        y_val_gru = y_val[-len(preds_gru) :] if len(preds_gru) < len(y_val) else y_val
+        rmse_gru = ((preds_gru - y_val_gru) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} GRU RMSE: {rmse_gru:.4f}")
+        metrics["gru"].append(rmse_gru)
+
+        model_nbeats = train_nbeats(df_processed_train, horizon, currency)
+        X_seq_val_nbeats, _ = prepare_nbeats_data(
+            df_processed_val, lookback=24, target_horizon=horizon
+        )
+        model_device_nbeats = next(model_nbeats.parameters()).device
+        X_tensor_val_nbeats = torch.tensor(X_seq_val_nbeats, dtype=torch.float32).to(
+            model_device_nbeats
+        )
+        preds_nbeats = (
+            model_nbeats(X_tensor_val_nbeats).detach().cpu().numpy().flatten()
+        )
+        y_val_nbeats = (
+            y_val[-len(preds_nbeats) :] if len(preds_nbeats) < len(y_val) else y_val
+        )
+        rmse_nbeats = ((preds_nbeats - y_val_nbeats) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} N-BEATS RMSE: {rmse_nbeats:.4f}")
+        metrics["nbeats"].append(rmse_nbeats)
+
+        model_prophet = train_prophet(df_train, horizon, currency)
+        if "date_numeric" in df_val.columns:
+            import pandas as pd
+
+            df_prophet_val = pd.DataFrame(
+                {"ds": pd.to_datetime(df_val["date_numeric"], unit="s")}
+            )
+            additional_regressors = [
+                "vader_compound",
+                "bert_positive",
+                "combined_score",
+                "news_available",
+            ]
+            for reg in additional_regressors:
+                if reg in df_val.columns:
+                    df_prophet_val[reg] = df_val[reg]
+            forecast = model_prophet.predict(df_prophet_val)
+            preds_prophet = forecast["yhat"].values
+            y_val_prophet = (
+                y_val[-len(preds_prophet) :]
+                if len(preds_prophet) < len(y_val)
+                else y_val
+            )
+            rmse_prophet = ((preds_prophet - y_val_prophet) ** 2).mean() ** 0.5
+            print(f"Fold {fold+1} Prophet RMSE: {rmse_prophet:.4f}")
+            metrics["prophet"].append(rmse_prophet)
+        else:
+            print(f"Fold {fold+1} Prophet: нет date_numeric в df_val")
+
+    for model_name, rmses in metrics.items():
+        if rmses:
+            print(f"Средний RMSE по фолдам ({model_name}): {sum(rmses)/len(rmses):.4f}")
+
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
@@ -204,11 +334,14 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     y_val = pd.Series(y_val)
 
     df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
-    df_val = df_prepared.iloc[len(X_train) :].reset_index(drop=True)
+    df_val = df_prepared.iloc[len(X_train) : len(X_train) + len(X_val)].reset_index(
+        drop=True
+    )
 
-    # Создание df_processed_train и df_processed_val
     df_processed_train = df_processed.iloc[: len(X_train)].reset_index(drop=True)
-    df_processed_val = df_processed.iloc[len(X_train) :].reset_index(drop=True)
+    df_processed_val = df_processed.iloc[
+        len(X_train) : len(X_train) + len(X_val)
+    ].reset_index(drop=True)
 
     if target not in df_train.columns or target not in df_val.columns:
         raise ValueError(f"Колонка '{target}' отсутствует в df_train или df_val")
@@ -314,6 +447,26 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     )
 
     print(f"✅ Обучение и сохранение моделей для {horizon} и {currency} завершено!")
+
+    print(f"\n📈 Финальная оценка моделей на holdout-наборе ({holdout_size} записей):")
+    preds_xgb = model_xgb.predict(X_holdout)
+    rmse_xgb = ((preds_xgb - y_holdout) ** 2).mean() ** 0.5
+    print(f"Holdout XGBoost RMSE: {rmse_xgb:.4f}")
+    preds_lgb = model_lgb.predict(X_holdout)
+    rmse_lgb = ((preds_lgb - y_holdout) ** 2).mean() ** 0.5
+    print(f"Holdout LightGBM RMSE: {rmse_lgb:.4f}")
+    preds_cat = model_cat.predict(X_holdout)
+    rmse_cat = ((preds_cat - y_holdout) ** 2).mean() ** 0.5
+    print(f"Holdout CatBoost RMSE: {rmse_cat:.4f}")
+
+    from sklearn.preprocessing import StandardScaler
+
+    scaler = StandardScaler()
+    X_std = pd.DataFrame(scaler.fit_transform(X), columns=X.columns)
+    model_xgb_std = train_xgb(X_std, y, currency, horizon)
+    preds_xgb_std = model_xgb_std.predict(scaler.transform(X_holdout))
+    rmse_xgb_std = ((preds_xgb_std - y_holdout) ** 2).mean() ** 0.5
+    print(f"Holdout XGBoost (std) RMSE: {rmse_xgb_std:.4f}")
 
 
 def train_and_save_models():

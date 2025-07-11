@@ -6,6 +6,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import PCA
 from crypto_analysis.models import MarketData, IndicatorData, SentimentData, KeyEntity
+import logging
 
 
 def get_market_data_df(as_of_date=None):
@@ -149,6 +150,56 @@ def build_unified_dataframe(as_of_date=None):
 
     if not df_entities.empty:
         df_merged = pd.merge(df_merged, df_entities, on="news_hour", how="left")
+
+    for col in ["date", "news_hour"]:
+        if col in df_merged.columns:
+            df_merged[col] = pd.to_datetime(df_merged[col], unit="s", utc=True)
+
+    sentiment_cols = ["vader_compound", "bert_positive", "combined_score"]
+    for col in sentiment_cols:
+        df_merged[f"{col}_missing"] = df_merged[col].isna().astype(int)
+        df_merged[col] = df_merged[col].fillna(0)
+    indicator_cols = [
+        c
+        for c in df_merged.columns
+        if c not in ["cryptocurrency", "date", "news_hour"] + sentiment_cols
+        and df_merged[c].dtype != "O"
+    ]
+    for col in indicator_cols:
+        df_merged[f"{col}_missing"] = df_merged[col].isna().astype(int)
+        median = df_merged[col].median()
+        df_merged[col] = df_merged[col].fillna(median)
+
+    if "close_price" in df_merged.columns:
+        df_merged["close_price"] = df_merged["close_price"].interpolate(method="time")
+
+    for col in ["close_price", "vader_compound", "bert_positive", "combined_score"]:
+        if col in df_merged.columns:
+            df_merged[f"{col}_lag1"] = df_merged.groupby("cryptocurrency")[col].shift(1)
+            df_merged[f"{col}_rolling3"] = (
+                df_merged.groupby("cryptocurrency")[col]
+                .rolling(window=3, min_periods=1)
+                .mean()
+                .reset_index(level=0, drop=True)
+            )
+
+    expected_features = [
+        "cryptocurrency",
+        "date",
+        "news_hour",
+        "vader_compound",
+        "bert_positive",
+        "combined_score",
+        "news_available",
+    ]
+    missing = [f for f in expected_features if f not in df_merged.columns]
+    if missing:
+        logging.warning(
+            f"Внимание: отсутствуют признаки {missing} в итоговом датафрейме. Добавляю их с нулями."
+        )
+        for col in missing:
+            df_merged[col] = 0
+
     return df_merged
 
 
