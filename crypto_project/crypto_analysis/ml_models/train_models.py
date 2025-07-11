@@ -18,7 +18,6 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
 )
 from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
 from crypto_analysis.ml_models.n_beats import train_nbeats_model, prepare_nbeats_data
-from crypto_analysis.ml_models.prophet import train_prophet_model
 from crypto_analysis.ml_models.stacking import train_stacking_model
 import random
 import numpy as np
@@ -35,7 +34,7 @@ if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = False
 
 
-def train_xgb(X, y, currency, horizon):
+def train_xgb(X, y, currency, horizon, use_top_features=False):
     print(
         f"🔍 Начинаем получение лучших параметров для XGBoost ({horizon}) для {currency}..."
     )
@@ -57,13 +56,14 @@ def train_xgb(X, y, currency, horizon):
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
-    model.fit(X[top_features], y)
-    model.top_features = list(top_features)
+    if use_top_features:
+        model.fit(X[top_features], y)
+        model.top_features = list(top_features)
     print(f"✅ XGBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
 
-def train_lgb(X, y, currency, horizon):
+def train_lgb(X, y, currency, horizon, use_top_features=False):
     print(
         f"🔍 Начинаем получение лучших параметров для LightGBM ({horizon}) для {currency}..."
     )
@@ -77,13 +77,14 @@ def train_lgb(X, y, currency, horizon):
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
-    model.fit(X[top_features], y)
-    model.top_features = list(top_features)
+    if use_top_features:
+        model.fit(X[top_features], y)
+        model.top_features = list(top_features)
     print(f"✅ LightGBM для {currency} ({horizon}) успешно обучен!")
     return model
 
 
-def train_catboost(X, y, currency, horizon):
+def train_catboost(X, y, currency, horizon, use_top_features=False):
     print(
         f"🔍 Начинаем получение лучших параметров для CatBoost ({horizon}) для {currency}..."
     )
@@ -104,8 +105,9 @@ def train_catboost(X, y, currency, horizon):
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
-    model.fit(X[top_features], y)
-    model.top_features = list(top_features)
+    if use_top_features:
+        model.fit(X[top_features], y)
+        model.top_features = list(top_features)
     print(f"✅ CatBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -113,7 +115,7 @@ def train_catboost(X, y, currency, horizon):
 def train_gru(df, horizon, currency):
     lookback = 24
     print(f"📊 Подготовка данных для GRU ({horizon}) для {currency}...")
-    X, y = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
+    X, y, feature_cols = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
@@ -141,6 +143,7 @@ def train_gru(df, horizon, currency):
         learning_rate=best_params["learning_rate"],
         epochs=2000,
     )
+    model.feature_columns = feature_cols
     print(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -148,7 +151,7 @@ def train_gru(df, horizon, currency):
 def train_nbeats(df, horizon, currency):
     lookback = 24
     print(f"📊 Подготовка данных для N-BEATS ({horizon}) для {currency}...")
-    X, y = prepare_nbeats_data(df, lookback=lookback, target_horizon=horizon)
+    X, y, feature_cols = prepare_nbeats_data(df, lookback=lookback, target_horizon=horizon)
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
@@ -175,6 +178,7 @@ def train_nbeats(df, horizon, currency):
         learning_rate=best_params["learning_rate"],
         epochs=2000,
     )
+    model.feature_columns = feature_cols
     print(f"✅ N-BEATS для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -195,7 +199,7 @@ def train_prophet(df, horizon, currency):
     return model
 
 
-def train_all_models(df_unified, df_processed, currency, horizon):
+def train_all_models(df_unified, df_processed, currency, horizon, ab_test_features=False):
     print(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
 
     df_prepared = df_unified.copy()
@@ -231,7 +235,7 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     print(f"Выделено {holdout_size} записей для финального holdout-набора.")
 
     tscv = TimeSeriesSplit(n_splits=5)
-    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "prophet": []}
+    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": []}
     for fold, (train_index, val_index) in enumerate(tscv.split(X)):
         print(f"\n⏳ TimeSeriesSplit Fold {fold+1}")
         X_train, X_val = X.iloc[train_index], X.iloc[val_index]
@@ -242,28 +246,26 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         df_processed_train = df_processed.iloc[train_index].reset_index(drop=True)
         df_processed_val = df_processed.iloc[val_index].reset_index(drop=True)
 
-        model_xgb = train_xgb(X_train, y_train, currency, horizon)
+        model_xgb = train_xgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
         preds_xgb = model_xgb.predict(X_val)
         rmse_xgb = ((preds_xgb - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} XGBoost RMSE: {rmse_xgb:.4f}")
         metrics["xgb"].append(rmse_xgb)
 
-        model_lgb = train_lgb(X_train, y_train, currency, horizon)
+        model_lgb = train_lgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
         preds_lgb = model_lgb.predict(X_val)
         rmse_lgb = ((preds_lgb - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} LightGBM RMSE: {rmse_lgb:.4f}")
         metrics["lgb"].append(rmse_lgb)
 
-        model_cat = train_catboost(X_train, y_train, currency, horizon)
+        model_cat = train_catboost(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
         preds_cat = model_cat.predict(X_val)
         rmse_cat = ((preds_cat - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} CatBoost RMSE: {rmse_cat:.4f}")
         metrics["cat"].append(rmse_cat)
 
         model_gru = train_gru(df_processed_train, horizon, currency)
-        X_seq_val, _ = prepare_gru_data(
-            df_processed_val, lookback=24, target_horizon=horizon
-        )
+        X_seq_val, _, feature_cols = prepare_gru_data(df_processed_val, lookback=24, target_horizon=horizon)
         import torch
 
         model_device = next(model_gru.parameters()).device
@@ -275,9 +277,7 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         metrics["gru"].append(rmse_gru)
 
         model_nbeats = train_nbeats(df_processed_train, horizon, currency)
-        X_seq_val_nbeats, _ = prepare_nbeats_data(
-            df_processed_val, lookback=24, target_horizon=horizon
-        )
+        X_seq_val_nbeats, _, feature_cols_nbeats = prepare_nbeats_data(df_processed_val, lookback=24, target_horizon=horizon)
         model_device_nbeats = next(model_nbeats.parameters()).device
         X_tensor_val_nbeats = torch.tensor(X_seq_val_nbeats, dtype=torch.float32).to(
             model_device_nbeats
@@ -292,93 +292,30 @@ def train_all_models(df_unified, df_processed, currency, horizon):
         print(f"Fold {fold+1} N-BEATS RMSE: {rmse_nbeats:.4f}")
         metrics["nbeats"].append(rmse_nbeats)
 
-        model_prophet = train_prophet(df_train, horizon, currency)
-        if "date_numeric" in df_val.columns:
-            import pandas as pd
-
-            df_prophet_val = pd.DataFrame(
-                {"ds": pd.to_datetime(df_val["date_numeric"], unit="s")}
-            )
-            additional_regressors = [
-                "vader_compound",
-                "bert_positive",
-                "combined_score",
-                "news_available",
-            ]
-            for reg in additional_regressors:
-                if reg in df_val.columns:
-                    df_prophet_val[reg] = df_val[reg]
-            forecast = model_prophet.predict(df_prophet_val)
-            preds_prophet = forecast["yhat"].values
-            y_val_prophet = (
-                y_val[-len(preds_prophet) :]
-                if len(preds_prophet) < len(y_val)
-                else y_val
-            )
-            rmse_prophet = ((preds_prophet - y_val_prophet) ** 2).mean() ** 0.5
-            print(f"Fold {fold+1} Prophet RMSE: {rmse_prophet:.4f}")
-            metrics["prophet"].append(rmse_prophet)
-        else:
-            print(f"Fold {fold+1} Prophet: нет date_numeric в df_val")
-
     for model_name, rmses in metrics.items():
         if rmses:
             print(f"Средний RMSE по фолдам ({model_name}): {sum(rmses)/len(rmses):.4f}")
 
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, shuffle=False
-    )
-    X_train = pd.DataFrame(X_train, columns=X.columns)
-    X_val = pd.DataFrame(X_val, columns=X.columns)
-    y_train = pd.Series(y_train)
-    y_val = pd.Series(y_val)
-
+    print(f"\nОбучение финальных моделей на всех данных до holdout...")
+    X_train, y_train = X, y
     df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
-    df_val = df_prepared.iloc[len(X_train) : len(X_train) + len(X_val)].reset_index(
-        drop=True
-    )
-
     df_processed_train = df_processed.iloc[: len(X_train)].reset_index(drop=True)
-    df_processed_val = df_processed.iloc[
-        len(X_train) : len(X_train) + len(X_val)
-    ].reset_index(drop=True)
 
-    if target not in df_train.columns or target not in df_val.columns:
-        raise ValueError(f"Колонка '{target}' отсутствует в df_train или df_val")
-
-    print(
-        f"📊 Подготовка df_processed для N-BEATS для {currency}, горизонт {horizon}..."
-    )
-    df_processed = df_processed.copy()
-    df_processed[target] = df_processed["close_price"].shift(
-        -1 if horizon == "1h" else -24
-    )
-    df_processed = df_processed.dropna()
-    print(f"Колонки в df_processed для N-BEATS: {df_processed.columns.tolist()}")
-
-    print(f"1️⃣ Обучение XGBoost для {currency}, горизонт {horizon}...")
-    model_xgb = train_xgb(X_train, y_train, currency, horizon)
-    print(f"2️⃣ Обучение LightGBM для {currency}, горизонт {horizon}...")
-    model_lgb = train_lgb(X_train, y_train, currency, horizon)
-    print(f"3️⃣ Обучение CatBoost для {currency}, горизонт {horizon}...")
-    model_cat = train_catboost(X_train, y_train, currency, horizon)
-    print(f"4️⃣ Обучение GRU для {currency}, горизонт {horizon}...")
-    model_gru = train_gru(df_processed, horizon, currency)
-    print(f"5️⃣ Обучение N-BEATS для {currency}, горизонт {horizon}...")
-    model_nbeats = train_nbeats(df_processed, horizon, currency)
-    print(f"6️⃣ Обучение Prophet для {currency}, горизонт {horizon}...")
-    model_prophet = train_prophet(df_unified, horizon, currency)
+    model_xgb_all = train_xgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+    model_lgb_all = train_lgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+    model_cat_all = train_catboost(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+    model_gru_all = train_gru(df_processed_train, horizon, currency)
+    model_nbeats_all = train_nbeats(df_processed_train, horizon, currency)
 
     base_models = {
-        "xgb": model_xgb,
-        "lgb": model_lgb,
-        "catboost": model_cat,
-        "gru": model_gru,
-        "nbeats": model_nbeats,
-        "prophet": model_prophet,
+        "xgb": model_xgb_all,
+        "lgb": model_lgb_all,
+        "catboost": model_cat_all,
+        "gru": model_gru_all,
+        "nbeats": model_nbeats_all,
     }
 
-    print(f"7️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
+    print(f"6️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
     meta_model = train_stacking_model(
         base_models,
         X_train,
@@ -395,28 +332,28 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     print(f"💾 Начинаем сохранение моделей для {currency}, горизонт {horizon}...")
     print(f"Сохранение XGBoost ({horizon})...")
     save_model_with_metadata(
-        model_xgb,
+        model_xgb_all,
         name=f"xgb_{horizon}",
         currency=currency,
         data={"unified": df_unified},
     )
     print(f"Сохранение LightGBM ({horizon})...")
     save_model_with_metadata(
-        model_lgb,
+        model_lgb_all,
         name=f"lgb_{horizon}",
         currency=currency,
         data={"unified": df_unified},
     )
     print(f"Сохранение CatBoost ({horizon})...")
     save_model_with_metadata(
-        model_cat,
+        model_cat_all,
         name=f"catboost_{horizon}",
         currency=currency,
         data={"unified": df_unified},
     )
     print(f"Сохранение GRU ({horizon})...")
     save_model_with_metadata(
-        model_gru,
+        model_gru_all,
         name=f"gru_{horizon}",
         currency=currency,
         data={"processed": df_processed},
@@ -424,19 +361,11 @@ def train_all_models(df_unified, df_processed, currency, horizon):
     )
     print(f"Сохранение N-BEATS ({horizon})...")
     save_model_with_metadata(
-        model_nbeats,
+        model_nbeats_all,
         name=f"nbeats_{horizon}",
         currency=currency,
         data={"processed": df_processed},
         model_type="pytorch",
-    )
-    print(f"Сохранение Prophet ({horizon})...")
-    save_model_with_metadata(
-        model_prophet,
-        name=f"prophet_{horizon}",
-        currency=currency,
-        data={"unified": df_unified},
-        model_type="prophet",
     )
     print(f"Сохранение стекинг-модели ({horizon})...")
     save_model_with_metadata(

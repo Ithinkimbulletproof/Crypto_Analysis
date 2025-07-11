@@ -8,7 +8,6 @@ from catboost import CatBoostRegressor
 import torch
 import joblib
 from xgboost import DMatrix
-from prophet import Prophet
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
@@ -43,23 +42,21 @@ def load_model(name, currency):
     model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
 
     if model_type == "pytorch":
-        params_file = os.path.join("hyperparams", currency, f"{name}_best_params.json")
-        with open(params_file, "r") as f:
-            best_params = json.load(f)
+        arch_params = metadata.get("arch_params", {})
         if "gru" in name:
             model = GRUModel(
-                input_size=1,
-                hidden_size=best_params["hidden_size"],
-                num_layers=best_params["num_layers"],
-                dropout=best_params["dropout"],
+                input_size=arch_params.get("input_size", 1),
+                hidden_size=arch_params.get("hidden_size", 64),
+                num_layers=arch_params.get("num_layers", 1),
+                dropout=arch_params.get("dropout", 0.3),
+                use_attention=arch_params.get("use_attention", True),
             )
         elif "nbeats" in name:
-            lookback = 24
             model = NBEATSModel(
-                input_size=lookback,
-                hidden_size=best_params["hidden_size"],
-                theta_size=1,
-                num_blocks=best_params["num_blocks"],
+                input_size=arch_params.get("input_size", 24),
+                hidden_size=arch_params.get("hidden_size", 128),
+                theta_size=arch_params.get("theta_size", 1),
+                num_blocks=arch_params.get("num_blocks", 4),
             )
         model.load_state_dict(torch.load(model_path))
         model.to(device)
@@ -71,6 +68,8 @@ def load_model(name, currency):
 
     if "feature_columns" in metadata:
         model.feature_columns = metadata["feature_columns"]
+    if "top_features" in metadata:
+        model.top_features = metadata["top_features"]
     return model
 
 
@@ -84,7 +83,6 @@ def load_all_models(currency):
             f"catboost_{horizon}",
             f"gru_{horizon}",
             f"nbeats_{horizon}",
-            f"prophet_{horizon}",
         ]
         stacking_name = f"stacking_{horizon}"
 
@@ -96,15 +94,23 @@ def load_all_models(currency):
 
 
 def prepare_gru_prediction_data(df, lookback=24):
-    features = df["close_price"].values
+    feature_cols = [
+        col for col in df.select_dtypes(include=[np.number]).columns
+        if col not in ["close_price_1h", "close_price_24h"]
+    ]
+    features = df[feature_cols].values
     X = [features[i - lookback : i] for i in range(lookback, len(df))]
-    return np.array(X).reshape(-1, lookback, 1)
+    return np.array(X).reshape(-1, lookback, len(feature_cols)), feature_cols
 
 
 def prepare_nbeats_prediction_data(df, lookback=24):
-    features = df["close_price"].values
+    feature_cols = [
+        col for col in df.select_dtypes(include=[np.number]).columns
+        if col not in ["close_price_1h", "close_price_24h"]
+    ]
+    features = df[feature_cols].values
     X = [features[i - lookback : i].flatten() for i in range(lookback, len(df))]
-    return np.array(X)
+    return np.array(X), feature_cols
 
 
 def predict_tree_model(model, X):
@@ -227,30 +233,14 @@ def make_predictions(currency, lookback=24, as_of_date=None):
             else:
                 X_tree_last[name] = X_tmp.iloc[[last_index]]
 
-        X_gru_last = (
-            new_data_std["close_price"].values[-lookback:].reshape(1, lookback, 1)
-        )
-        X_nbeats_last = new_data_std["close_price"].values[-lookback:].reshape(1, -1)
+        X_gru_last, feature_cols_gru = prepare_gru_prediction_data(new_data_std, lookback)
+        X_nbeats_last, feature_cols_nbeats = prepare_nbeats_prediction_data(new_data_std, lookback)
 
         future_dates = {
             "1h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=1),
             "24h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=24),
         }
         future_df = pd.DataFrame({"ds": [future_dates[horizon]]})
-
-        additional_regressors = [
-            "vader_compound",
-            "bert_positive",
-            "combined_score",
-            "news_available",
-        ]
-        for regressor in additional_regressors:
-            if regressor in new_data.columns:
-                future_df[regressor] = (
-                    new_data[regressor].iloc[[last_index]].fillna(0).values
-                )
-            else:
-                future_df[regressor] = [0]
 
         pred_xgb = predict_tree_model(
             base_models[f"xgb_{horizon}"], X_tree_last["xgb"]
@@ -261,10 +251,8 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         pred_cat = predict_tree_model(
             base_models[f"catboost_{horizon}"], X_tree_last["catboost"]
         )[0]
-        pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru_last).flatten()[0]
-        pred_nbeats = predict_nbeats(
-            base_models[f"nbeats_{horizon}"], X_nbeats_last
-        ).flatten()[0]
+        pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru_last[-1:]).flatten()[0]
+        pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats_last[-1:]).flatten()[0]
         pred_prophet = predict_prophet(base_models[f"prophet_{horizon}"], future_df)
 
         base_preds = np.array(
@@ -308,42 +296,9 @@ def make_predictions(currency, lookback=24, as_of_date=None):
     )
 
     os.makedirs("latest_predictions", exist_ok=True)
-    df_results.to_csv(
-        os.path.join("latest_predictions", f"latest_prediction_{currency}.csv"),
-        index=False,
-    )
+    df_results.to_csv(f"latest_predictions/prediction_{currency}.csv", index=False)
 
-    hist_path = os.path.join("latest_predictions", f"history_{currency}.csv")
-    if os.path.exists(hist_path):
-        df_hist = pd.read_csv(hist_path)
-        df_hist = pd.concat([df_hist, df_results], ignore_index=True)
-    else:
-        df_hist = df_results.copy()
-    df_hist.to_csv(hist_path, index=False)
-    for col in ["predicted_1h", "predicted_24h"]:
-        df_hist[f"{col}_ma5"] = df_hist[col].rolling(window=5, min_periods=1).mean()
-    plt.figure(figsize=(10, 5))
-    plt.plot(
-        df_hist["date"],
-        df_hist["predicted_1h"] - df_hist["current_price"],
-        label="Ошибка 1h",
-    )
-    plt.plot(
-        df_hist["date"],
-        df_hist["predicted_24h"] - df_hist["current_price"],
-        label="Ошибка 24h",
-    )
-    plt.plot(df_hist["date"], df_hist["confidence_1h"], label="Confidence 1h")
-    plt.plot(df_hist["date"], df_hist["confidence_24h"], label="Confidence 24h")
-    plt.plot(df_hist["date"], df_hist["predicted_1h_ma5"], label="MA5 1h")
-    plt.plot(df_hist["date"], df_hist["predicted_24h_ma5"], label="MA5 24h")
-    plt.legend()
-    plt.title(f"Ошибки, Confidence и MA для {currency}")
-    plt.xlabel("date")
-    plt.ylabel("Значение")
-    plt.xticks(rotation=45)
-    plt.tight_layout()
-    plt.savefig(os.path.join("latest_predictions", f"errors_confidence_{currency}.png"))
+    return results
 
 
 def run_predictions(lookback=24):

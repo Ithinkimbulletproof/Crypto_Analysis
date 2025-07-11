@@ -92,72 +92,59 @@ def preprocess_data():
     if new_entries:
         with transaction.atomic():
             IndicatorData.objects.bulk_create(new_entries, batch_size=1000)
-            logger.info("Новые записи успешно сохранены в БД.")
+        logger.info("Новые записи успешно сохранены в БД.")
 
 
 def calculate_indicators(data):
     indicators = pd.DataFrame()
-
-    logger.info("Вычисляем RSI 14...")
-    indicators["RSI 14"] = ta.momentum.RSIIndicator(
-        data["close_price"], window=14
-    ).rsi()
-
-    logger.info("Вычисляем MACD...")
+    indicators["RSI 14"] = ta.momentum.RSIIndicator(data["close_price"], window=14).rsi()
     macd_indicator = ta.trend.MACD(data["close_price"])
     indicators["MACD"] = macd_indicator.macd()
     indicators["MACD Signal"] = macd_indicator.macd_signal()
     indicators["MACD Hist"] = macd_indicator.macd_diff()
-
-    logger.info("Вычисляем SMA 20...")
-    indicators["SMA 20"] = ta.trend.SMAIndicator(
-        data["close_price"], window=20
-    ).sma_indicator()
-
-    logger.info("Вычисляем EMA 50...")
-    indicators["EMA 50"] = ta.trend.EMAIndicator(
-        data["close_price"], window=50
-    ).ema_indicator()
-
-    logger.info("Вычисляем Bollinger Bands...")
+    indicators["SMA 20"] = ta.trend.SMAIndicator(data["close_price"], window=20).sma_indicator()
+    indicators["EMA 50"] = ta.trend.EMAIndicator(data["close_price"], window=50).ema_indicator()
     bb_indicator = ta.volatility.BollingerBands(data["close_price"], window=20)
     indicators["BBANDS Upper"] = bb_indicator.bollinger_hband()
     indicators["BBANDS Middle"] = bb_indicator.bollinger_mavg()
     indicators["BBANDS Lower"] = bb_indicator.bollinger_lband()
-
-    logger.info("Вычисляем ATR 14...")
     indicators["ATR 14"] = ta.volatility.AverageTrueRange(
         data["high_price"], data["low_price"], data["close_price"], window=14
     ).average_true_range()
-
-    logger.info("Вычисляем Stochastic Oscillator...")
     stoch_indicator = ta.momentum.StochasticOscillator(
         data["high_price"], data["low_price"], data["close_price"], window=14
     )
     indicators["STOCH SlowK"] = stoch_indicator.stoch()
     indicators["STOCH SlowD"] = stoch_indicator.stoch_signal()
-
-    logger.info("Вычисляем VWAP...")
     indicators["VWAP"] = calculate_vwap(data)
 
-    logger.info("Вычисляем ADX 14...")
-    indicators["ADX 14"] = ta.trend.ADXIndicator(
-        data["high_price"], data["low_price"], data["close_price"], window=14
-    ).adx()
+    indicators["Momentum 10"] = ta.momentum.MomentumIndicator(data["close_price"], window=10).momentum()
+    indicators["ROC 10"] = ta.momentum.ROCIndicator(data["close_price"], window=10).roc()
+    indicators["CCI 20"] = ta.trend.CCIIndicator(data["high_price"], data["low_price"], data["close_price"], window=20).cci()
+    indicators["Williams %R 14"] = ta.momentum.WilliamsRIndicator(data["high_price"], data["low_price"], data["close_price"], lbp=14).williams_r()
+    indicators["Parabolic SAR"] = ta.trend.PSARIndicator(data["high_price"], data["low_price"], data["close_price"]).psar()
+    indicators["ADX 14"] = ta.trend.ADXIndicator(data["high_price"], data["low_price"], data["close_price"], window=14).adx()
+    indicators["Volatility 20"] = data["close_price"].rolling(window=20).std()
+    indicators["Rolling Min 20"] = data["close_price"].rolling(window=20).min()
+    indicators["Rolling Max 20"] = data["close_price"].rolling(window=20).max()
+    indicators["Z-Score 20"] = (data["close_price"] - data["close_price"].rolling(window=20).mean()) / data["close_price"].rolling(window=20).std()
+    indicators["SMA 5"] = ta.trend.SMAIndicator(data["close_price"], window=5).sma_indicator()
+    indicators["SMA 50"] = ta.trend.SMAIndicator(data["close_price"], window=50).sma_indicator()
+    indicators["SMA 100"] = ta.trend.SMAIndicator(data["close_price"], window=100).sma_indicator()
+    indicators["EMA 10"] = ta.trend.EMAIndicator(data["close_price"], window=10).ema_indicator()
+    indicators["EMA 100"] = ta.trend.EMAIndicator(data["close_price"], window=100).ema_indicator()
 
-    logger.info("Вычисляем OBV...")
-    indicators["OBV"] = ta.volume.OnBalanceVolumeIndicator(
-        data["close_price"], data["volume"]
-    ).on_balance_volume()
+    indicators["Close Diff 1"] = data["close_price"].diff(1)
+    indicators["Close Pct Change 1"] = data["close_price"].pct_change(1)
+    indicators["Volume Diff 1"] = data["volume"].diff(1)
+    indicators["Volume Pct Change 1"] = data["volume"].pct_change(1)
 
-    indicators["date"] = data["date"]
-    indicators = indicators.melt(
-        id_vars=["date"], var_name="indicator", value_name="value"
-    )
-
-    logger.info("Все индикаторы вычислены.")
-    return indicators
+    indicators_long = indicators.reset_index().melt(id_vars=["index"], var_name="indicator", value_name="value")
+    indicators_long = indicators_long.rename(columns={"index": "date"})
+    return indicators_long
 
 
 def calculate_vwap(data):
-    return (data["close_price"] * data["volume"]).cumsum() / data["volume"].cumsum()
+    typical_price = (data["high_price"] + data["low_price"] + data["close_price"]) / 3
+    vwap = (typical_price * data["volume"]).cumsum() / data["volume"].cumsum()
+    return vwap

@@ -13,6 +13,9 @@ from crypto_analysis.models import MarketData
 from datetime import datetime, timezone, timedelta
 from asgiref.sync import sync_to_async
 from django.db import close_old_connections
+import yfinance as yf
+import pandas as pd
+import requests
 
 load_dotenv()
 
@@ -167,3 +170,71 @@ def store_data_bulk(all_data):
         logger.info(f"Сохранено {len(new_data)} агрегированных записей")
     else:
         logger.info("Нет новых данных для сохранения")
+
+
+def fetch_and_store_external_assets(tickers, name_map=None, interval="1h", period="max"):
+    if name_map is None:
+        name_map = {t: t for t in tickers}
+
+    for ticker in tickers:
+        print(f"Загрузка данных для {ticker}...")
+        df = yf.download(ticker, interval=interval, period=period)
+        if df.empty:
+            print(f"Нет данных для {ticker}")
+            continue
+        df = df.reset_index()
+        date_col = None
+        for candidate in ["Datetime", "Date", "index"]:
+            if candidate in df.columns:
+                date_col = candidate
+                break
+        if date_col is None:
+            print(f"Не найден столбец даты для {ticker}")
+            continue
+        for _, row in df.iterrows():
+            dt = row[date_col]
+            if pd.isnull(dt):
+                continue
+            if not isinstance(dt, pd.Timestamp):
+                dt = pd.to_datetime(dt)
+            dt = dt.tz_localize(None)
+            exists = MarketData.objects.filter(cryptocurrency=name_map[ticker], date=dt).exists()
+            if exists:
+                continue
+            MarketData.objects.create(
+                cryptocurrency=name_map[ticker],
+                date=dt,
+                open_price=row['Open'],
+                high_price=row['High'],
+                low_price=row['Low'],
+                close_price=row['Close'],
+                volume=row['Volume'] if not pd.isnull(row['Volume']) else 0.0,
+            )
+        print(f"Данные для {ticker} сохранены.")
+
+
+def fetch_and_store_fear_greed_index():
+    from crypto_analysis.models import MarketData
+    url = "https://api.alternative.me/fng/?limit=0&format=json"
+    resp = requests.get(url)
+    if resp.status_code != 200:
+        print(f"Ошибка загрузки F&G Index: {resp.status_code}")
+        return
+    data = resp.json().get("data", [])
+    for entry in data:
+        timestamp = int(entry["timestamp"])
+        dt = pd.to_datetime(timestamp, unit="s", utc=True).tz_localize(None)
+        value = float(entry["value"])
+        exists = MarketData.objects.filter(cryptocurrency="FEAR_GREED", date=dt).exists()
+        if exists:
+            continue
+        MarketData.objects.create(
+            cryptocurrency="FEAR_GREED",
+            date=dt,
+            open_price=0.0,
+            high_price=0.0,
+            low_price=0.0,
+            close_price=value,
+            volume=0.0,
+        )
+    print(f"Fear & Greed Index: загружено {len(data)} записей.")

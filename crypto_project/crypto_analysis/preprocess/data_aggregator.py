@@ -1,12 +1,8 @@
 import pandas as pd
 import numpy as np
-import json
 import os
 from sklearn.preprocessing import StandardScaler
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.decomposition import PCA
-from crypto_analysis.models import MarketData, IndicatorData, SentimentData, KeyEntity
-import logging
+from crypto_analysis.models import MarketData, IndicatorData
 
 
 def get_market_data_df(as_of_date=None):
@@ -63,73 +59,9 @@ def get_indicators_df(as_of_date=None):
     return df
 
 
-def get_news_sentiment_df(as_of_date=None):
-    qs = SentimentData.objects.all().values(
-        "article__published_at",
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "article__title",
-    )
-    if as_of_date:
-        qs = qs.filter(article__published_at__lte=pd.to_datetime(as_of_date, unit="s"))
-    df = pd.DataFrame.from_records(qs)
-    if not df.empty:
-        df.rename(columns={"article__published_at": "date"}, inplace=True)
-        df["news_hour"] = (
-            pd.to_datetime(df["date"])
-            .dt.tz_localize(None)
-            .dt.floor("h")
-            .apply(lambda x: x.timestamp())
-        )
-        df = (
-            df.groupby("news_hour")[
-                ["vader_compound", "bert_positive", "combined_score"]
-            ]
-            .mean()
-            .reset_index()
-        )
-    return df
-
-
-def get_key_entities_df(as_of_date=None):
-    qs = KeyEntity.objects.all().values("article__published_at", "entity_type", "text")
-    if as_of_date:
-        qs = qs.filter(article__published_at__lte=pd.to_datetime(as_of_date, unit="s"))
-    df = pd.DataFrame.from_records(qs)
-    if not df.empty:
-        df.rename(columns={"article__published_at": "date"}, inplace=True)
-        df["news_hour"] = (
-            pd.to_datetime(df["date"])
-            .dt.tz_localize(None)
-            .dt.floor("h")
-            .apply(lambda x: x.timestamp())
-        )
-        df_entities = (
-            df.groupby("news_hour")
-            .agg({"entity_type": lambda x: list(x), "text": lambda x: list(x)})
-            .reset_index()
-        )
-        df_entities["entities"] = df_entities.apply(
-            lambda row: json.dumps(
-                {
-                    row["entity_type"][i]: row["text"][i]
-                    for i in range(len(row["entity_type"]))
-                },
-                ensure_ascii=False,
-            ),
-            axis=1,
-        )
-        df_entities = df_entities.drop(columns=["entity_type", "text"])
-        return df_entities
-    return pd.DataFrame()
-
-
 def build_unified_dataframe(as_of_date=None):
     df_market = get_market_data_df(as_of_date)
     df_indicators = get_indicators_df(as_of_date)
-    df_news = get_news_sentiment_df(as_of_date)
-    df_entities = get_key_entities_df(as_of_date)
 
     if df_market.empty:
         return pd.DataFrame()
@@ -142,27 +74,29 @@ def build_unified_dataframe(as_of_date=None):
         suffixes=("", "_ind"),
     )
 
-    if not df_news.empty:
-        df_merged = pd.merge(
-            df_merged, df_news, on="news_hour", how="left", suffixes=("", "_news")
-        )
-        df_merged["news_available"] = (~df_merged["vader_compound"].isna()).astype(int)
-
-    if not df_entities.empty:
-        df_merged = pd.merge(df_merged, df_entities, on="news_hour", how="left")
-
     for col in ["date", "news_hour"]:
         if col in df_merged.columns:
             df_merged[col] = pd.to_datetime(df_merged[col], unit="s", utc=True)
 
-    sentiment_cols = ["vader_compound", "bert_positive", "combined_score"]
-    for col in sentiment_cols:
-        df_merged[f"{col}_missing"] = df_merged[col].isna().astype(int)
-        df_merged[col] = df_merged[col].fillna(0)
+    from crypto_analysis.models import MarketData
+    fg_qs = MarketData.objects.filter(cryptocurrency="FEAR_GREED").values("date", "close_price")
+    df_fg = pd.DataFrame.from_records(fg_qs)
+    if not df_fg.empty:
+        df_fg = df_fg.rename(columns={"close_price": "fear_greed_index"})
+        df_fg["date"] = pd.to_datetime(df_fg["date"])
+        df_fg = df_fg.sort_values("date")
+        df_merged = pd.merge_asof(
+            df_merged.sort_values("date"),
+            df_fg[["date", "fear_greed_index"]].sort_values("date"),
+            on="date",
+            direction="backward"
+        )
+        df_merged["fear_greed_index"] = df_merged["fear_greed_index"].interpolate(method="nearest")
+
     indicator_cols = [
         c
         for c in df_merged.columns
-        if c not in ["cryptocurrency", "date", "news_hour"] + sentiment_cols
+        if c not in ["cryptocurrency", "date", "news_hour"]
         and df_merged[c].dtype != "O"
     ]
     for col in indicator_cols:
@@ -173,7 +107,7 @@ def build_unified_dataframe(as_of_date=None):
     if "close_price" in df_merged.columns:
         df_merged["close_price"] = df_merged["close_price"].interpolate(method="time")
 
-    for col in ["close_price", "vader_compound", "bert_positive", "combined_score"]:
+    for col in ["close_price"]:
         if col in df_merged.columns:
             df_merged[f"{col}_lag1"] = df_merged.groupby("cryptocurrency")[col].shift(1)
             df_merged[f"{col}_rolling3"] = (
@@ -183,22 +117,43 @@ def build_unified_dataframe(as_of_date=None):
                 .reset_index(level=0, drop=True)
             )
 
-    expected_features = [
-        "cryptocurrency",
-        "date",
-        "news_hour",
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "news_available",
+    main_symbol = None
+    for sym in ["BTC/USDT", "BTCUSDT", "BTC"]:
+        if sym in df_merged["cryptocurrency"].unique():
+            main_symbol = sym
+            break
+    if main_symbol is None:
+        main_symbol = df_merged["cryptocurrency"].unique()[0]
+
+    external_assets = [
+        "ETH/USDT", "ETHUSDT", "ETH",
+        "SPX", "GOLD", "DXY", "NASDAQ"
     ]
-    missing = [f for f in expected_features if f not in df_merged.columns]
-    if missing:
-        logging.warning(
-            f"Внимание: отсутствуют признаки {missing} в итоговом датафрейме. Добавляю их с нулями."
-        )
-        for col in missing:
-            df_merged[col] = 0
+    windows = [7, 14, 30]
+
+    df_main = df_merged[df_merged["cryptocurrency"] == main_symbol][["date", "close_price"]].copy()
+    df_main = df_main.rename(columns={"close_price": f"close_{main_symbol}"})
+    df_main = df_main.set_index("date")
+
+    for asset in external_assets:
+        if asset not in df_merged["cryptocurrency"].unique():
+            continue
+        df_ext = df_merged[df_merged["cryptocurrency"] == asset][["date", "close_price"]].copy()
+        df_ext = df_ext.rename(columns={"close_price": f"close_{asset}"})
+        df_ext = df_ext.set_index("date")
+        df_corr = df_main.join(df_ext, how="inner")
+        for win in windows:
+            win_h = win * 24
+            col_name = f"corr_{main_symbol.lower()}_{asset.lower()}_{win}d"
+            df_corr[col_name] = (
+                df_corr[f"close_{main_symbol}"].rolling(window=win_h, min_periods=12).corr(df_corr[f"close_{asset}"])
+            )
+            df_merged = pd.merge(
+                df_merged,
+                df_corr[[col_name]].reset_index(),
+                on=["date"],
+                how="left",
+            )
 
     return df_merged
 
@@ -218,51 +173,6 @@ def get_timestamp(x):
     return x if isinstance(x, (float, int)) else x.timestamp()
 
 
-def process_entities_nlp(entities_series):
-    def json_to_text(json_str):
-        try:
-            data = json.loads(json_str)
-            return " ".join([f"{k}_{v}" for k, v in data.items()])
-        except Exception:
-            return ""
-
-    texts = entities_series.dropna().apply(json_to_text)
-    if texts.empty:
-        return pd.DataFrame()
-    vectorizer = TfidfVectorizer(max_features=50)
-    tfidf_matrix = vectorizer.fit_transform(texts)
-
-    pca = PCA()
-    reduced = pca.fit_transform(tfidf_matrix.toarray())
-    cumulative_variance = np.cumsum(pca.explained_variance_ratio_)
-    n_components = np.argmax(cumulative_variance >= 0.95) + 1
-    if n_components == 0:
-        n_components = 1
-    pca = PCA(n_components=n_components)
-    reduced = pca.fit_transform(tfidf_matrix.toarray())
-
-    columns = [f"entities_nlp_{i + 1}" for i in range(n_components)]
-    df_features = pd.DataFrame(reduced, index=texts.index, columns=columns)
-    return df_features
-
-
-def create_target(df, hours):
-    target_col = f"close_price_{hours}h"
-    df[target_col] = np.nan
-    dates = df["date"].values
-    close_prices = df["close_price"].values
-    n = len(dates)
-    target_prices = np.full(n, np.nan)
-    for i in range(n):
-        target_time = dates[i] + hours * 3600
-        mask = df["date"] >= target_time
-        if mask.any():
-            j = mask.idxmin()
-            target_prices[i] = close_prices[j]
-    df[target_col] = target_prices
-    return df
-
-
 def preprocessing_data(df):
     if "date" not in df.columns:
         if "date_x" in df.columns:
@@ -278,34 +188,11 @@ def preprocessing_data(df):
     df["hour"] = pd.to_datetime(df["date"], unit="s").dt.hour
     df["dayofweek"] = pd.to_datetime(df["date"], unit="s").dt.dayofweek
 
-    if "entities" in df.columns:
-        df["num_entities"] = df["entities"].apply(
-            lambda x: len(json.loads(x)) if pd.notnull(x) else 0
-        )
-        nlp_features = process_entities_nlp(df["entities"])
-        if not nlp_features.empty:
-            df = pd.concat([df, nlp_features], axis=1)
-        df = df.drop(columns=["entities"])
-
     price_cols = ["open_price", "high_price", "low_price", "close_price"]
     df = remove_outliers_iqr(df, price_cols)
 
     volume_cols = ["volume"]
-    sentiment_cols = ["vader_compound", "bert_positive", "combined_score"]
-    additional_numeric_cols = []
-    if "num_entities" in df.columns:
-        additional_numeric_cols.append("num_entities")
-    if "entities_nlp_1" in df.columns:
-        nlp_cols = [col for col in df.columns if col.startswith("entities_nlp_")]
-        additional_numeric_cols.extend(nlp_cols)
-
-    numeric_cols = (
-        price_cols
-        + volume_cols
-        + sentiment_cols
-        + ["date_numeric", "news_hour_numeric"]
-        + additional_numeric_cols
-    )
+    numeric_cols = price_cols + volume_cols + ["date_numeric", "news_hour_numeric"]
 
     additional_numeric = df.select_dtypes(include=[np.number]).columns.tolist()
     for col in additional_numeric:
@@ -314,8 +201,8 @@ def preprocessing_data(df):
 
     df[numeric_cols] = df[numeric_cols].fillna(df[numeric_cols].median())
 
-    df = create_target(df, 1)
-    df = create_target(df, 24)
+    df["close_price_1h"] = df.groupby("cryptocurrency")["close_price"].shift(-1)
+    df["close_price_24h"] = df.groupby("cryptocurrency")["close_price"].shift(-24)
 
     features_to_scale = numeric_cols.copy()
     if "close_price_1h" in features_to_scale:
@@ -323,19 +210,13 @@ def preprocessing_data(df):
     if "close_price_24h" in features_to_scale:
         features_to_scale.remove("close_price_24h")
 
-    std_scaler = StandardScaler()
-    df_full_std = df.copy()
-    df_full_std[features_to_scale] = std_scaler.fit_transform(df[features_to_scale])
-
-    df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(
-        drop=True
-    )
-
+    df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(drop=True)
     split_idx = int(len(df_train_full) * 0.8)
     df_train = df_train_full.iloc[:split_idx].copy().reset_index(drop=True)
     df_test = df_train_full.iloc[split_idx:].copy().reset_index(drop=True)
 
-    X_train_std = std_scaler.transform(df_train[features_to_scale])
+    std_scaler = StandardScaler()
+    X_train_std = std_scaler.fit_transform(df_train[features_to_scale])
     X_test_std = std_scaler.transform(df_test[features_to_scale])
 
     y_train = df_train[["close_price_1h", "close_price_24h"]]
@@ -344,6 +225,9 @@ def preprocessing_data(df):
     target_scaler_std = StandardScaler()
     y_train_std_scaled = target_scaler_std.fit_transform(y_train)
     y_test_std_scaled = target_scaler_std.transform(y_test)
+
+    df_full_std = df.copy()
+    df_full_std[features_to_scale] = std_scaler.transform(df[features_to_scale])
 
     processed_data = {
         "df_original": df,

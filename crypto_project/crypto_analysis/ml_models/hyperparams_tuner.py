@@ -13,6 +13,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import mean_squared_error
 from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
 from crypto_analysis.ml_models.n_beats import prepare_nbeats_data, train_nbeats_model
+from sklearn.model_selection import train_test_split
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -126,6 +127,26 @@ def save_model_with_metadata(
         metadata["relative_metrics"] = metrics
     if hasattr(model, "feature_columns"):
         metadata["feature_columns"] = model.feature_columns
+    if hasattr(model, "top_features"):
+        metadata["top_features"] = model.top_features
+    if model_type == "pytorch":
+        arch_params = {}
+        if isinstance(model, torch.nn.Module) and "GRUModel" in str(type(model)):
+            arch_params["input_size"] = model.rnn.input_size
+            arch_params["hidden_size"] = model.hidden_size
+            arch_params["num_layers"] = model.num_layers
+            arch_params["dropout"] = model.dropout.p
+            arch_params["use_attention"] = model.use_attention
+
+        elif isinstance(model, torch.nn.Module) and "NBEATSModel" in str(type(model)):
+            if hasattr(model, "blocks") and len(model.blocks) > 0:
+                first_block = model.blocks[0]
+                arch_params["input_size"] = first_block.fc1.in_features
+                arch_params["hidden_size"] = first_block.fc1.out_features
+            arch_params["theta_size"] = model.theta_size
+            arch_params["num_blocks"] = len(model.blocks)
+
+        metadata["arch_params"] = arch_params
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
@@ -403,3 +424,31 @@ def get_best_params_nbeats(
     save_best_params(best_params, params_file)
     print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
     return best_params
+
+
+def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
+    def objective(trial):
+        params = {
+            'max_depth': trial.suggest_int('max_depth', 3, 10),
+            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3, log=True),
+            'subsample': trial.suggest_float('subsample', 0.5, 1.0),
+            'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 1.0),
+            'n_estimators': trial.suggest_int('n_estimators', 50, 300),
+            'gamma': trial.suggest_float('gamma', 0, 5),
+            'reg_alpha': trial.suggest_float('reg_alpha', 0, 2),
+            'reg_lambda': trial.suggest_float('reg_lambda', 0, 2),
+            'tree_method': 'hist',
+            'objective': 'reg:squarederror',
+            'eval_metric': 'rmse',
+        }
+        X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=test_size, random_state=random_state)
+        model = xgb.XGBRegressor(**params, verbosity=0, n_jobs=1)
+        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], early_stopping_rounds=10, verbose=False)
+        preds = model.predict(X_val)
+        score = mean_squared_error(y_val, preds, squared=False)  # RMSE
+        return score
+    study = optuna.create_study(direction='minimize')
+    study.optimize(objective, n_trials=n_trials)
+    print('Лучшие параметры:', study.best_params)
+    print('Лучший RMSE:', study.best_value)
+    return study.best_params, study.best_value

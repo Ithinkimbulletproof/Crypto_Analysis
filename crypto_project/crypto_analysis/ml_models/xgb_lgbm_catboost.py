@@ -4,6 +4,8 @@ import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
 from sklearn.model_selection import train_test_split
+import matplotlib.pyplot as plt
+import seaborn as sns
 
 
 def prepare_features(df, standardize=False):
@@ -15,19 +17,6 @@ def prepare_features(df, standardize=False):
         df["day_of_week"] = df["date"].dt.dayofweek
         df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
         df.drop(columns=["date"], inplace=True)
-
-    news_cols = [
-        "cryptocurrency",
-        "date_y",
-        "entities",
-        "news_hour",
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "news_available",
-    ]
-    news_cols += [f"entities_nlp_{i}" for i in range(1, 41)]
-    df.drop(columns=news_cols, inplace=True, errors="ignore")
 
     df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
 
@@ -47,15 +36,12 @@ def prepare_features(df, standardize=False):
             col
             for col in df.columns
             if df[col].dtype in ["float", "int"]
-            and col
-            not in [
+            and col not in [
                 "hour",
                 "day_of_week",
                 "date_numeric",
                 "news_hour_numeric",
-                "num_entities",
             ]
-            + [f"entities_nlp_{i}" for i in range(1, 41)]
         ]
         scaler = preprocessing.StandardScaler()
         df[numerical_cols] = scaler.fit_transform(df[numerical_cols])
@@ -167,3 +153,35 @@ def predict_base_models(models, X):
         "lgb": pred_lgb,
         "catboost": pred_cat,
     }
+
+
+def plot_feature_importance(model, feature_names, model_type="xgb", top_n=20, save_path=None):
+    if model_type == "xgb":
+        if hasattr(model, 'get_score'):
+            importance_dict = model.get_score(importance_type='weight')
+            importances = np.array([importance_dict.get(f, 0) for f in feature_names])
+        elif hasattr(model, 'feature_importances_'):
+            importances = model.feature_importances_
+        else:
+            raise ValueError("Неизвестный тип XGBoost модели")
+    elif model_type == "lgb":
+        importances = model.feature_importance()
+    elif model_type == "catboost":
+        importances = model.get_feature_importance()
+    else:
+        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
+
+    indices = np.argsort(importances)[::-1][:top_n]
+    top_features = [feature_names[i] for i in indices]
+    top_importances = importances[indices]
+
+    plt.figure(figsize=(10, max(4, top_n // 2)))
+    sns.barplot(x=top_importances, y=top_features, orient='h')
+    plt.title(f"Топ-{top_n} важнейших признаков для {model_type.upper()}")
+    plt.xlabel("Важность")
+    plt.ylabel("Признак")
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path)
+        print(f"График важности признаков сохранён в {save_path}")
+    plt.show()

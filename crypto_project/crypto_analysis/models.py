@@ -17,27 +17,6 @@ class MarketData(models.Model):
         return f"{self.cryptocurrency} | {self.date} | Close: {self.close_price:.2f}"
 
 
-class NewsArticle(models.Model):
-    title = models.TextField(max_length=2000)
-    description = models.TextField(max_length=2000)
-    url = models.URLField(unique=True)
-    published_at = models.DateTimeField()
-    source = models.CharField(max_length=50)
-    language = models.CharField(max_length=10, default="en")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        indexes = [
-            models.Index(fields=["published_at"]),
-            models.Index(fields=["source"]),
-        ]
-        ordering = ["-published_at"]
-
-    def __str__(self):
-        return self.title[:50]
-
-
 class IndicatorData(models.Model):
     cryptocurrency = models.CharField(max_length=50)
     date = models.DateTimeField()
@@ -54,47 +33,6 @@ class IndicatorData(models.Model):
 
     def __str__(self):
         return f"{self.cryptocurrency} - {self.indicator_name} - {self.date}"
-
-
-class SentimentData(models.Model):
-    article = models.OneToOneField(
-        NewsArticle, on_delete=models.CASCADE, related_name="sentiment_data"
-    )
-    vader_compound = models.FloatField()
-    bert_positive = models.FloatField()
-    emotion_scores = models.JSONField(default=dict)
-    topic_scores = models.JSONField(default=dict)
-    combined_score = models.FloatField()
-    analyzed_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        indexes = [
-            models.Index(fields=["combined_score"]),
-            models.Index(fields=["bert_positive"]),
-        ]
-
-
-class KeyEntity(models.Model):
-    ENTITY_TYPES = [
-        ("ORG", "Organization"),
-        ("PRODUCT", "Product"),
-        ("GPE", "Location"),
-        ("MONEY", "Money"),
-    ]
-
-    article = models.ForeignKey(
-        NewsArticle, on_delete=models.CASCADE, related_name="entities"
-    )
-    entity_type = models.CharField(max_length=20, choices=ENTITY_TYPES)
-    text = models.CharField(max_length=255)
-    count = models.IntegerField(default=1)
-
-    class Meta:
-        unique_together = ("article", "entity_type", "text")
-        indexes = [
-            models.Index(fields=["entity_type"]),
-            models.Index(fields=["text"]),
-        ]
 
 
 class CryptoPrediction(models.Model):

@@ -19,28 +19,25 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 class NBEATSBlock(nn.Module):
     def __init__(self, input_size, hidden_size, theta_size):
         super(NBEATSBlock, self).__init__()
-        self.fc = nn.Sequential(
-            nn.Linear(input_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, theta_size),
-        )
+        self.fc1 = nn.Linear(input_size, hidden_size)
+        self.fc2 = nn.Linear(hidden_size, hidden_size)
+        self.fc3 = nn.Linear(hidden_size, hidden_size)
+        self.fc4 = nn.Linear(hidden_size, theta_size)
+        self.relu = nn.ReLU()
 
     def forward(self, x):
-        return self.fc(x)
+        x = self.relu(self.fc1(x))
+        x = self.relu(self.fc2(x))
+        x = self.relu(self.fc3(x))
+        theta = self.fc4(x)
+        return theta
 
 
 class NBEATSModel(nn.Module):
     def __init__(self, input_size, hidden_size, theta_size, num_blocks):
         super(NBEATSModel, self).__init__()
         self.blocks = nn.ModuleList(
-            [
-                NBEATSBlock(input_size, hidden_size, theta_size)
-                for _ in range(num_blocks)
-            ]
+            [NBEATSBlock(input_size, hidden_size, theta_size) for _ in range(num_blocks)]
         )
         self.theta_size = theta_size
 
@@ -51,23 +48,24 @@ class NBEATSModel(nn.Module):
             forecast += theta[:, : self.theta_size]
         return forecast
 
-
 def prepare_nbeats_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
-    if "close_price" not in df.columns:
-        raise KeyError("Missing required column: close_price")
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
     if target_col not in df.columns:
-        raise KeyError(f"Missing required column: {target_col}")
-    features = df[["close_price"]].values
+        raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+    feature_cols = [
+        col for col in df.select_dtypes(include=[np.number]).columns
+        if col not in [target_col, "close_price_1h", "close_price_24h"]
+    ]
+    features = df[feature_cols].values
     target = df[target_col].values.reshape(-1, 1)
-
     X, y = [], []
     for i in range(len(features) - lookback):
         X.append(features[i : i + lookback].flatten())
         y.append(target[i + lookback])
-
-    return np.array(X), np.array(y)
+    X = np.array(X)
+    y = np.array(y)
+    return X, y, feature_cols
 
 
 class TimeSeriesDataset(Dataset):

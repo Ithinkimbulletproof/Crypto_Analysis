@@ -21,31 +21,20 @@ DEFAULT_EPOCHS = 2000
 
 def prepare_gru_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
-
-    if "close_price" not in df.columns:
-        raise KeyError("Отсутствует необходимая колонка: close_price")
-
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
     if target_col not in df.columns:
         raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
-
-    features = df[["close_price"]].values
+    feature_cols = [
+        col for col in df.select_dtypes(include=[np.number]).columns
+        if col not in [target_col, "close_price_1h", "close_price_24h"]
+    ]
+    features = df[feature_cols].values
     target = df[target_col].values.reshape(-1, 1)
-
-    feature_mean = np.mean(features)
-    feature_std = np.std(features)
-    if abs(feature_mean) > 1 or feature_std < 0.1 or feature_std > 2:
-        print(
-            f"Предупреждение: 'close_price' может быть не стандартизирован. "
-            f"Среднее: {feature_mean:.4f}, Стд. отклонение: {feature_std:.4f}"
-        )
-
     X, y = [], []
     for i in range(len(features) - lookback):
         X.append(features[i : i + lookback])
         y.append(target[i + lookback])
-
-    return np.array(X), np.array(y)
+    return np.array(X), np.array(y), feature_cols
 
 
 class TimeSeriesDataset(Dataset):
@@ -60,22 +49,55 @@ class TimeSeriesDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 
+class Attention(nn.Module):
+    def __init__(self, hidden_size):
+        super(Attention, self).__init__()
+        self.hidden_size = hidden_size
+        self.attn = nn.Linear(hidden_size, hidden_size)
+        self.v = nn.Parameter(torch.rand(hidden_size))
+
+    def forward(self, encoder_outputs, return_weights=False):
+        energy = torch.tanh(self.attn(encoder_outputs))
+        energy = energy @ self.v  # (batch, seq_len)
+        attn_weights = torch.softmax(energy, dim=1).unsqueeze(2)
+        context = torch.sum(encoder_outputs * attn_weights, dim=1)
+        if return_weights:
+            return context, attn_weights.squeeze(-1)
+        return context
+
 class GRUModel(nn.Module):
-    def __init__(self, input_size=1, hidden_size=64, num_layers=1, dropout=0.3):
+    def __init__(self, input_size=1, hidden_size=64, num_layers=1, dropout=0.3, use_attention=True):
         super(GRUModel, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
+        self.use_attention = use_attention
         self.rnn = nn.GRU(
             input_size, hidden_size, num_layers=num_layers, batch_first=True
         )
         self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Linear(hidden_size, 1)
+        if use_attention:
+            self.attention = Attention(hidden_size)
+            self.fc = nn.Linear(hidden_size, 1)
+        else:
+            self.fc = nn.Linear(hidden_size, 1)
 
     def forward(self, x):
         out, hn = self.rnn(x)
-        out = self.dropout(out[:, -1, :])
-        out = self.fc(out)
+        if self.use_attention:
+            context = self.attention(out)
+            out = self.dropout(context)
+            out = self.fc(out)
+        else:
+            out = self.dropout(out[:, -1, :])
+            out = self.fc(out)
         return out
+
+    def get_attention_weights(self, x):
+        self.eval()
+        with torch.no_grad():
+            out, hn = self.rnn(x)
+            _, attn_weights = self.attention(out, return_weights=True)
+        return attn_weights
 
 
 def train_gru_model(
@@ -92,6 +114,7 @@ def train_gru_model(
     early_stopping=True,
     patience=5,
     min_delta=0.001,
+    use_attention=True,
 ):
     input_size = X_train.shape[2]
     model = GRUModel(
@@ -99,6 +122,7 @@ def train_gru_model(
         hidden_size=hidden_size,
         num_layers=num_layers,
         dropout=dropout,
+        use_attention=use_attention,
     ).to(device)
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
