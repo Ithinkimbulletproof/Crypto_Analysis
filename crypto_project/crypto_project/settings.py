@@ -92,3 +92,7 @@ USE_TZ = True
 STATIC_URL = "static/"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# --- Custom Data Aggregation Settings ---
+EXTERNAL_ASSETS = ["ETH/USDT", "ETHUSDT", "ETH", "SPX", "GOLD", "DXY", "NASDAQ"]
+MARKET_WINDOWS = [7, 14, 30]

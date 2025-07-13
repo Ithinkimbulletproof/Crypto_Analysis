@@ -1,11 +1,15 @@
 import numpy as np
 import pandas as pd
+import warnings
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
 from sklearn.model_selection import train_test_split
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 
 def prepare_features(df, standardize=False):

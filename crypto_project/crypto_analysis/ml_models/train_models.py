@@ -1,5 +1,6 @@
 import os
 import pandas as pd
+import warnings
 from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
 from sklearn.model_selection import TimeSeriesSplit
@@ -23,6 +24,9 @@ from crypto_analysis.ml_models.tft import TFTWrapper
 import random
 import numpy as np
 import torch
+
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 
 SEED = 42

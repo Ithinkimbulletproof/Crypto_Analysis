@@ -1,25 +1,62 @@
 import ta
 import logging
 import pandas as pd
+import numpy as np
 from django.db import transaction
 from datetime import datetime, timedelta
 from django.utils.timezone import make_aware
 from crypto_analysis.models import MarketData, IndicatorData
+from concurrent.futures import ProcessPoolExecutor
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+def process_crypto_group(args):
+    crypto, data, overlap_period, calc_start_date = args
+    from crypto_analysis.models import IndicatorData
+
+    last_indicator = (
+        IndicatorData.objects.filter(cryptocurrency=crypto)
+        .order_by("-date")
+        .first()
+    )
+    if last_indicator:
+        last_date = last_indicator.date
+        data_calc = data[data["date"] > (last_date - overlap_period)]
+    else:
+        data_calc = data[data["date"] >= calc_start_date]
+    if data_calc.empty:
+        return []
+    indicators = calculate_indicators(data_calc)
+    indicators = indicators.dropna(subset=["value"])
+    existing_keys = set(
+        IndicatorData.objects.filter(
+            cryptocurrency=crypto, date__in=data_calc["date"].unique()
+        ).values_list("date", "indicator_name")
+    )
+    new_entries = []
+    for _, row in indicators.iterrows():
+        key = (row["date"], row["indicator"])
+        if key not in existing_keys:
+            new_entries.append(
+                dict(
+                    cryptocurrency=crypto,
+                    date=row["date"],
+                    indicator_name=row["indicator"],
+                    value=row["value"],
+                )
+            )
+    return new_entries
 
 def preprocess_data():
     start_date = make_aware(datetime.now() - timedelta(days=2000))
     market_data = MarketData.objects.filter(date__gte=start_date).order_by(
         "cryptocurrency", "date"
     )
-
     if not market_data.exists():
         logger.info("Данных в MarketData не найдено.")
         return
-
     df = pd.DataFrame.from_records(
         market_data.values(
             "cryptocurrency",
@@ -33,70 +70,26 @@ def preprocess_data():
     )
     df["date"] = pd.to_datetime(df["date"])
     logger.info(f"Загружено {len(df)} записей из MarketData.")
-
     calc_start_date = make_aware(datetime.now() - timedelta(days=1900))
-    grouped = df.groupby("cryptocurrency")
-    new_entries = []
-
+    grouped = list(df.groupby("cryptocurrency"))
     overlap_period = timedelta(days=60)
-
-    for crypto, data in grouped:
-        logger.info(f"Обрабатываем {crypto}: всего записей = {len(data)}")
-        last_indicator = (
-            IndicatorData.objects.filter(cryptocurrency=crypto)
-            .order_by("-date")
-            .first()
-        )
-        if last_indicator:
-            last_date = last_indicator.date
-            logger.info(
-                f"Для {crypto} индикаторы уже рассчитаны до {last_date}. Используем перекрытие: {overlap_period}."
-            )
-            data_calc = data[data["date"] > (last_date - overlap_period)]
-        else:
-            logger.info(
-                f"Для {crypto} индикаторы ещё не вычислялись, используем данные с {calc_start_date}."
-            )
-            data_calc = data[data["date"] >= calc_start_date]
-
-        logger.info(f"Для {crypto} используется {len(data_calc)} записей для расчёта.")
-        if data_calc.empty:
-            logger.info(f"Для {crypto} нет новых записей для расчёта. Пропускаем.")
-            continue
-
-        indicators = calculate_indicators(data_calc)
-        indicators = indicators.dropna(subset=["value"])
-        logger.info(
-            f"Для {crypto} получено {len(indicators)} валидных записей индикаторов."
-        )
-
-        existing_keys = set(
-            IndicatorData.objects.filter(
-                cryptocurrency=crypto, date__in=data_calc["date"].unique()
-            ).values_list("date", "indicator_name")
-        )
-
-        for _, row in indicators.iterrows():
-            key = (row["date"], row["indicator"])
-            if key not in existing_keys:
-                new_entries.append(
-                    IndicatorData(
-                        cryptocurrency=crypto,
-                        date=row["date"],
-                        indicator_name=row["indicator"],
-                        value=row["value"],
-                    )
-                )
-
-    logger.info(f"Всего новых записей для вставки: {len(new_entries)}")
-    if new_entries:
+    all_new_entries = []
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        args = [(crypto, data, overlap_period, calc_start_date) for crypto, data in grouped]
+        results = executor.map(process_crypto_group, args)
+        for new_entries_for_crypto in results:
+            all_new_entries.extend(new_entries_for_crypto)
+    logger.info(f"Всего новых записей для вставки: {len(all_new_entries)}")
+    if all_new_entries:
+        objs = [IndicatorData(**entry) for entry in all_new_entries]
         with transaction.atomic():
-            IndicatorData.objects.bulk_create(new_entries, batch_size=1000)
+            IndicatorData.objects.bulk_create(objs, batch_size=1000)
         logger.info("Новые записи успешно сохранены в БД.")
 
 
 def calculate_indicators(data):
-    indicators = pd.DataFrame()
+    indicators = pd.DataFrame(index=data.index)
+    indicators["date"] = data["date"]
     indicators["RSI 14"] = ta.momentum.RSIIndicator(
         data["close_price"], window=14
     ).rsi()
@@ -124,9 +117,7 @@ def calculate_indicators(data):
     indicators["STOCH SlowD"] = stoch_indicator.stoch_signal()
     indicators["VWAP"] = calculate_vwap(data)
 
-    indicators["Momentum 10"] = ta.momentum.MomentumIndicator(
-        data["close_price"], window=10
-    ).momentum()
+    indicators["Momentum 10"] = data["close_price"] - data["close_price"].shift(10)
     indicators["ROC 10"] = ta.momentum.ROCIndicator(
         data["close_price"], window=10
     ).roc()
@@ -169,10 +160,16 @@ def calculate_indicators(data):
     indicators["Volume Diff 1"] = data["volume"].diff(1)
     indicators["Volume Pct Change 1"] = data["volume"].pct_change(1)
 
-    indicators_long = indicators.reset_index().melt(
-        id_vars=["index"], var_name="indicator", value_name="value"
+    indicators_long = indicators.melt(
+        id_vars=["date"], var_name="indicator", value_name="value"
     )
-    indicators_long = indicators_long.rename(columns={"index": "date"})
+
+    indicators_long["date"] = pd.to_datetime(indicators_long["date"])
+    if indicators_long["date"].dt.tz is None:
+        indicators_long["date"] = indicators_long["date"].dt.tz_localize('UTC')
+
+    indicators_long["value"] = indicators_long["value"].replace([np.inf, -np.inf], np.nan)
+    
     return indicators_long
 
 

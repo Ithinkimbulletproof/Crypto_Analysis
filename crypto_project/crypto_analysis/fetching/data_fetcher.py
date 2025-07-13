@@ -1,21 +1,24 @@
 import os
 import asyncio
 import platform
+import logging
+from datetime import datetime, timezone, timedelta
 
 if platform.system() == "Windows":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 import ccxt
 import ccxt.async_support as ccxt_async
-import logging
-from dotenv import load_dotenv
-from django.db.models import Max
-from crypto_analysis.models import MarketData
-from datetime import datetime, timezone, timedelta
-from asgiref.sync import sync_to_async
-from django.db import close_old_connections
 import yfinance as yf
 import pandas as pd
 import requests
+from dotenv import load_dotenv
+from django.db.models import Max
+from django.db import close_old_connections
+from asgiref.sync import sync_to_async
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from crypto_analysis.models import MarketData
 
 load_dotenv()
 
@@ -26,6 +29,24 @@ logger = logging.getLogger(__name__)
 def get_default_start_date():
     start_date = datetime.now() - timedelta(days=2000)
     return int(start_date.timestamp() * 1000)
+
+
+def get_traditional_assets():
+    traditional_assets_str = os.getenv("TRADITIONAL_ASSETS", "")
+    if not traditional_assets_str:
+        return {}
+    
+    assets = {}
+    for asset in traditional_assets_str.split(","):
+        if ":" in asset:
+            ticker, name = asset.split(":", 1)
+            assets[ticker.strip()] = name.strip()
+    
+    return assets
+
+
+def get_since(last_date, default_start_date):
+    return int(last_date.timestamp() * 1000) if last_date else default_start_date
 
 
 @sync_to_async
@@ -39,70 +60,6 @@ def get_last_date(symbol):
     except Exception as e:
         logger.error(f"Ошибка при получении последней даты: {str(e)}")
         return None
-
-
-def get_since(last_date, default_start_date):
-    return int(last_date.timestamp() * 1000) if last_date else default_start_date
-
-
-async def fetch_data():
-    exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
-    symbols = os.getenv("CRYPTOPAIRS").split(",")
-    timeframe = "1h"
-    default_start_date = get_default_start_date()
-
-    logger.info(f"Загрузка данных для пар: {symbols}")
-    await asyncio.gather(
-        *[
-            process_exchange(exchange, symbols, default_start_date, timeframe)
-            for exchange in exchanges
-        ]
-    )
-    logger.info("Загрузка данных завершена")
-
-
-async def process_exchange(exchange, symbols, default_start_date, timeframe):
-    logger.info(f"Обработка биржи: {exchange.id}")
-    try:
-        await exchange.load_markets()
-        exchange_id = exchange.id
-        tasks = [
-            fetch_and_store_data(
-                exchange,
-                symbol,
-                get_since(await get_last_date(symbol), default_start_date),
-                timeframe,
-            )
-            for symbol in symbols
-            if symbol in exchange.markets
-        ]
-        await asyncio.gather(*tasks)
-    except Exception as e:
-        logger.error(f"Ошибка на бирже {exchange.id}: {str(e)}")
-    finally:
-        await exchange.close()
-
-
-async def fetch_and_store_data(exchange, symbol, since, timeframe):
-    retries, all_data = 3, []
-    while retries > 0:
-        try:
-            data = await exchange.fetch_ohlcv(symbol, timeframe, since=since)
-            if not data:
-                logger.info(f"Нет новых данных для {symbol}")
-                break
-            logger.info(f"Получено {len(data)} записей для {symbol}")
-            all_data.extend([(symbol, exchange.id, *record) for record in data])
-            since = data[-1][0] + 1
-            retries = 3
-        except ccxt.NetworkError as e:
-            retries -= 1
-            logger.warning(f"Ошибка сети: {e}. Попыток: {retries}")
-            await asyncio.sleep(60 * (4 - retries))
-        except Exception as e:
-            logger.error(f"Ошибка: {e}")
-            break
-    await store_data_bulk(all_data)
 
 
 @sync_to_async
@@ -172,18 +129,84 @@ def store_data_bulk(all_data):
         logger.info("Нет новых данных для сохранения")
 
 
-def fetch_and_store_external_assets(
-    tickers, name_map=None, interval="1h", period="max"
-):
-    if name_map is None:
-        name_map = {t: t for t in tickers}
+async def fetch_and_store_data(exchange, symbol, since, timeframe):
+    retries, all_data = 3, []
+    
+    while retries > 0:
+        try:
+            data = await exchange.fetch_ohlcv(symbol, timeframe, since=since)
+            if not data:
+                logger.info(f"Нет новых данных для {symbol}")
+                break
+                
+            logger.info(f"Получено {len(data)} записей для {symbol}")
+            all_data.extend([(symbol, exchange.id, *record) for record in data])
+            since = data[-1][0] + 1
+            retries = 3
+            
+        except ccxt.NetworkError as e:
+            retries -= 1
+            logger.warning(f"Ошибка сети: {e}. Попыток: {retries}")
+            await asyncio.sleep(60 * (4 - retries))
+        except Exception as e:
+            logger.error(f"Ошибка: {e}")
+            break
+            
+    await store_data_bulk(all_data)
 
-    for ticker in tickers:
-        print(f"Загрузка данных для {ticker}...")
-        df = yf.download(ticker, interval=interval, period=period)
+
+async def process_exchange(exchange, symbols, default_start_date, timeframe):
+    logger.info(f"Обработка биржи: {exchange.id}")
+    
+    try:
+        await exchange.load_markets()
+        
+        tasks = [
+            fetch_and_store_data(
+                exchange,
+                symbol,
+                get_since(await get_last_date(symbol), default_start_date),
+                timeframe,
+            )
+            for symbol in symbols
+            if symbol in exchange.markets
+        ]
+        
+        await asyncio.gather(*tasks)
+        
+    except Exception as e:
+        logger.error(f"Ошибка на бирже {exchange.id}: {str(e)}")
+    finally:
+        await exchange.close()
+
+
+async def fetch_crypto_data():
+    exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
+    symbols = os.getenv("CRYPTOPAIRS").split(",")
+    timeframe = "1h"
+    default_start_date = get_default_start_date()
+
+    logger.info(f"Загрузка криптовалютных данных для пар: {symbols}")
+    
+    await asyncio.gather(
+        *[
+            process_exchange(exchange, symbols, default_start_date, timeframe)
+            for exchange in exchanges
+        ]
+    )
+    
+    logger.info("Загрузка криптовалютных данных завершена")
+
+
+def fetch_and_save_ticker_data(args):
+    ticker, name = args
+    try:
+        logger.info(f"Загрузка данных для {ticker} ({name})...")
+        df = yf.download(ticker, interval="1h", period="max", auto_adjust=True)
         if df.empty:
-            print(f"Нет данных для {ticker}")
-            continue
+            logger.warning(f"Нет данных для {ticker}")
+            return f"{ticker}: нет данных"
+        logger.info(f"Загружено {len(df)} записей для {ticker}")
         df = df.reset_index()
         date_col = None
         for candidate in ["Datetime", "Date", "index"]:
@@ -191,57 +214,170 @@ def fetch_and_store_external_assets(
                 date_col = candidate
                 break
         if date_col is None:
-            print(f"Не найден столбец даты для {ticker}")
-            continue
-        for _, row in df.iterrows():
-            dt = row[date_col]
-            if pd.isnull(dt):
+            logger.warning(f"Не найден столбец даты для {ticker}")
+            return f"{ticker}: нет столбца даты"
+        logger.info(f"Получение существующих дат для {ticker}...")
+        existing_dates = set(
+            MarketData.objects.filter(cryptocurrency=name)
+            .values_list('date', flat=True)
+        )
+        logger.info(f"Найдено {len(existing_dates)} существующих записей для {ticker}.")
+        new_records = []
+        skipped = 0
+        for i, (_, row) in enumerate(df.iterrows()):
+            try:
+                dt = row[date_col]
+                if hasattr(dt, 'item'):
+                    dt = dt.item()
+            except Exception as e:
+                logger.error(f"Ошибка извлечения даты для {ticker} на строке {i}: {e}")
+                continue
+            if pd.isna(dt) or dt is None:
                 continue
             if not isinstance(dt, pd.Timestamp):
-                dt = pd.to_datetime(dt)
-            dt = dt.tz_localize(None)
+                try:
+                    dt = pd.to_datetime(dt)
+                except Exception as e:
+                    logger.error(f"Ошибка преобразования даты для {ticker} на строке {i}: {e}")
+                    continue
+            if pd.isna(dt):
+                continue
+            try:
+                if dt.tz is None:
+                    dt = dt.tz_localize('UTC')
+                elif str(dt.tz) != 'UTC':
+                    dt = dt.tz_convert('UTC')
+            except Exception as e:
+                logger.error(f"Ошибка локализации даты для {ticker} на строке {i}: {e}")
+                continue
+            if dt in existing_dates:
+                skipped += 1
+                continue
+            try:
+                open_price = row["Open"]
+                if hasattr(open_price, 'item'):
+                    open_price = open_price.item()
+                open_price = float(open_price)
+                high_price = row["High"]
+                if hasattr(high_price, 'item'):
+                    high_price = high_price.item()
+                high_price = float(high_price)
+                low_price = row["Low"]
+                if hasattr(low_price, 'item'):
+                    low_price = low_price.item()
+                low_price = float(low_price)
+                close_price = row["Close"]
+                if hasattr(close_price, 'item'):
+                    close_price = close_price.item()
+                close_price = float(close_price)
+                volume_value = row["Volume"]
+                if hasattr(volume_value, 'item'):
+                    volume_value = volume_value.item()
+                if pd.isna(volume_value):
+                    volume_value = 0.0
+                else:
+                    volume_value = float(volume_value)
+            except KeyError as e:
+                logger.error(f"KeyError для {ticker} на строке {i}: столбец {e} не найден.")
+                continue
+            except Exception as e:
+                logger.error(f"Ошибка обработки строки для {ticker} на строке {i}: {e}")
+                continue
+            new_records.append(MarketData(
+                cryptocurrency=name,
+                date=dt,
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
+                close_price=close_price,
+                volume=volume_value,
+            ))
+        if new_records:
+            MarketData.objects.bulk_create(new_records)
+            logger.info(f"Сохранено {len(new_records)} новых записей для {ticker}.")
+        logger.info(f"Пропущено {skipped} существующих записей для {ticker}.")
+        return f"{ticker}: сохранено {len(new_records)}, пропущено {skipped}"
+    except KeyError as e:
+        logger.error(f"Ошибка KeyError при обработке {ticker}: столбец {e} не найден.")
+        return f"{ticker}: KeyError"
+    except Exception as e:
+        logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {str(e)}")
+        return f"{ticker}: ошибка"
+
+def fetch_traditional_assets():
+    traditional_assets = get_traditional_assets()
+    if not traditional_assets:
+        logger.info(
+            "Традиционные активы не настроены в переменной окружения TRADITIONAL_ASSETS"
+        )
+        return
+    logger.info(f"Загрузка традиционных активов: {list(traditional_assets.keys())}")
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = [executor.submit(fetch_and_save_ticker_data, (ticker, name)) for ticker, name in traditional_assets.items()]
+        for future in as_completed(futures):
+            logger.info(future.result())
+    logger.info("Загрузка традиционных активов завершена")
+
+
+def fetch_fear_greed_index():
+    logger.info("Загрузка индекса страха и жадности...")
+    
+    try:
+        url = "https://api.alternative.me/fng/?limit=0&format=json"
+        resp = requests.get(url)
+        
+        if resp.status_code != 200:
+            logger.error(f"Ошибка загрузки F&G Index: {resp.status_code}")
+            return
+            
+        data = resp.json().get("data", [])
+        saved_count = 0
+        
+        for entry in data:
+            timestamp = int(entry["timestamp"])
+            dt = pd.to_datetime(timestamp, unit="s", utc=True)
+            value = float(entry["value"])
+            
             exists = MarketData.objects.filter(
-                cryptocurrency=name_map[ticker], date=dt
+                cryptocurrency="FEAR_GREED", date=dt
             ).exists()
+            
             if exists:
                 continue
+                
             MarketData.objects.create(
-                cryptocurrency=name_map[ticker],
+                cryptocurrency="FEAR_GREED",
                 date=dt,
-                open_price=row["Open"],
-                high_price=row["High"],
-                low_price=row["Low"],
-                close_price=row["Close"],
-                volume=row["Volume"] if not pd.isnull(row["Volume"]) else 0.0,
+                open_price=0.0,
+                high_price=0.0,
+                low_price=0.0,
+                close_price=value,
+                volume=0.0,
             )
-        print(f"Данные для {ticker} сохранены.")
+            saved_count += 1
+            
+        logger.info(f"Fear & Greed Index: загружено {saved_count} записей")
+        
+    except Exception as e:
+        logger.error(f"Ошибка при загрузке индекса страха и жадности: {str(e)}")
 
 
-def fetch_and_store_fear_greed_index():
-    from crypto_analysis.models import MarketData
+async def run_complete_data_fetch():
+    logger.info("Начинаем полную загрузку данных...")
+    
+    try:
+        await fetch_crypto_data()
+        
+        await asyncio.to_thread(fetch_traditional_assets)
+        
+        await asyncio.to_thread(fetch_fear_greed_index)
+        
+        logger.info("Полная загрузка данных завершена успешно!")
+        
+    except Exception as e:
+        logger.error(f"Ошибка при загрузке данных: {str(e)}")
+        raise
 
-    url = "https://api.alternative.me/fng/?limit=0&format=json"
-    resp = requests.get(url)
-    if resp.status_code != 200:
-        print(f"Ошибка загрузки F&G Index: {resp.status_code}")
-        return
-    data = resp.json().get("data", [])
-    for entry in data:
-        timestamp = int(entry["timestamp"])
-        dt = pd.to_datetime(timestamp, unit="s", utc=True).tz_localize(None)
-        value = float(entry["value"])
-        exists = MarketData.objects.filter(
-            cryptocurrency="FEAR_GREED", date=dt
-        ).exists()
-        if exists:
-            continue
-        MarketData.objects.create(
-            cryptocurrency="FEAR_GREED",
-            date=dt,
-            open_price=0.0,
-            high_price=0.0,
-            low_price=0.0,
-            close_price=value,
-            volume=0.0,
-        )
-    print(f"Fear & Greed Index: загружено {len(data)} записей.")
+
+def run_data_fetch_sync():
+    asyncio.run(run_complete_data_fetch())

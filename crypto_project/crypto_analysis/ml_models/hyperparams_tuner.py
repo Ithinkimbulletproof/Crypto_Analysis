@@ -7,6 +7,7 @@ import joblib
 import logging
 import numpy as np
 import pandas as pd
+import warnings
 import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
@@ -14,6 +15,9 @@ from sklearn.metrics import mean_squared_error
 from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
 from crypto_analysis.ml_models.n_beats import prepare_nbeats_data, train_nbeats_model
 from sklearn.model_selection import train_test_split
+
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

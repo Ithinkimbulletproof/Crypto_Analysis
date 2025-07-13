@@ -2,6 +2,7 @@ import os
 import json
 import numpy as np
 import pandas as pd
+import warnings
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
@@ -11,6 +12,9 @@ from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
 from sklearn.linear_model import LogisticRegression
+
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL_DIR = "models"

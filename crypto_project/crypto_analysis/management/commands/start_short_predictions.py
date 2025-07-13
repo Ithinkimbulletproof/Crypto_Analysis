@@ -2,7 +2,7 @@ import time
 import asyncio
 import logging
 from django.core.management.base import BaseCommand
-from crypto_analysis.fetching.data_fetcher import fetch_data
+from crypto_analysis.fetching.data_fetcher import run_complete_data_fetch
 from crypto_analysis.preprocess.data_preprocessing import (
     preprocess_data as indicator_preprocess,
 )
@@ -23,7 +23,7 @@ class Command(BaseCommand):
         try:
             self.stdout.write(self.style.SUCCESS("Запуск получения данных..."))
             start_time = time.time()
-            await fetch_data()
+            await run_complete_data_fetch()
             self.stdout.write(
                 self.style.SUCCESS(
                     f"Данные получены за {time.time() - start_time:.2f} сек"
