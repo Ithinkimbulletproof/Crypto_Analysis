@@ -11,6 +11,7 @@ from xgboost import DMatrix
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
+from crypto_analysis.ml_models.tft import TFTWrapper
 import matplotlib.pyplot as plt
 from sklearn.linear_model import LogisticRegression
 
@@ -61,6 +62,11 @@ def load_model(name, currency):
         model.load_state_dict(torch.load(model_path))
         model.to(device)
         model.eval()
+    elif model_type == "pytorch_forecasting":
+        # Для TFT нужно загружать всю модель, а не state_dict
+        model = torch.load(model_path.replace(".pkl", ".pt"))
+        model.to(device)
+        model.eval()
     elif model_type == "prophet":
         model = joblib.load(model_path)
     else:
@@ -83,6 +89,7 @@ def load_all_models(currency):
             f"catboost_{horizon}",
             f"gru_{horizon}",
             f"nbeats_{horizon}",
+            f"tft_{horizon}",
         ]
         stacking_name = f"stacking_{horizon}"
 
@@ -148,9 +155,19 @@ def predict_nbeats(model, X):
     return pred
 
 
-def predict_prophet(model, future_df):
-    forecast = model.predict(future_df)
-    return forecast["yhat"].values[0]
+def predict_tft(model, df):
+    # Готовим данные для TFT
+    df_prepared = df.copy()
+    if 'date' in df_prepared.columns:
+        df_prepared['time_idx'] = (df_prepared['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
+    else:
+        df_prepared['time_idx'] = np.arange(len(df_prepared))
+    df_prepared['series'] = df_prepared.get('series', 'BTC_USDT')  # Используем валюту из данных или по умолчанию
+    
+    # Для предсказания TFT нужны последние max_encoder_length записей
+    encoder_data = df_prepared.iloc[-model.max_encoder_length:]
+    pred = model.predict(encoder_data)
+    return pred[0] if isinstance(pred, (list, np.ndarray)) else pred
 
 
 def train_confidence_calibrator(currency, error_threshold=None):
@@ -253,10 +270,20 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         )[0]
         pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru_last[-1:]).flatten()[0]
         pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats_last[-1:]).flatten()[0]
-        pred_prophet = predict_prophet(base_models[f"prophet_{horizon}"], future_df)
+        
+        # Предсказание TFT
+        print("Предсказание с помощью TFT...")
+        tft_model = base_models[f"tft_{horizon}"]
+        # Готовим данные для TFT
+        new_data_prepared_tft = new_data_prepared.copy()
+        new_data_prepared_tft['time_idx'] = (new_data_prepared_tft['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
+        new_data_prepared_tft['series'] = currency.replace('/', '_')
+        
+        encoder_data = new_data_prepared_tft.iloc[-tft_model.max_encoder_length:]
+        pred_tft = tft_model.predict(encoder_data)[0]
 
         base_preds = np.array(
-            [pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_prophet]
+            [pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_tft]
         )
 
         stacking_pred = stacking_model.predict(base_preds.reshape(1, -1))[0]

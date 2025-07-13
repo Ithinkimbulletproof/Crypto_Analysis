@@ -29,6 +29,9 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24):
             else:
                 pred = model(torch.tensor(X_seq[-len(X):], dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
                 lengths.append(len(pred))
+        elif model_name == "tft":
+            pred = model.predict(df)
+            lengths.append(len(pred))
         predictions.append(pred)
 
     min_length = min(lengths)
@@ -69,6 +72,8 @@ def train_stacking_model(
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
+        elif model_name == "tft":
+            pred = model.predict(df_processed_train)
         predictions_list.append(pred)
 
     min_len = min([len(p) for p in predictions_list])
@@ -96,6 +101,8 @@ def train_stacking_model(
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
+        elif model_name == "tft":
+            pred = model.predict(df_processed_val)
         val_predictions_list.append(pred)
 
     min_len_val = min([len(p) for p in val_predictions_list])

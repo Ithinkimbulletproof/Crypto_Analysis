@@ -19,6 +19,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
 from crypto_analysis.ml_models.gru import train_gru_model, prepare_gru_data
 from crypto_analysis.ml_models.n_beats import train_nbeats_model, prepare_nbeats_data
 from crypto_analysis.ml_models.stacking import train_stacking_model
+from crypto_analysis.ml_models.tft import TFTWrapper
 import random
 import numpy as np
 import torch
@@ -203,6 +204,13 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
     print(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
 
     df_prepared = df_unified.copy()
+    # --- Для TFT: подготовка специальных колонок ---
+    if 'date' in df_prepared.columns:
+        df_prepared['time_idx'] = (df_prepared['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
+    else:
+        df_prepared['time_idx'] = np.arange(len(df_prepared))
+    df_prepared['series'] = currency.replace('/', '_')
+    # --- конец блока для TFT ---
     target = "close_price_1h" if horizon == "1h" else "close_price_24h"
     df_prepared[target] = df_prepared["close_price"].shift(
         -1 if horizon == "1h" else -24
@@ -235,7 +243,7 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
     print(f"Выделено {holdout_size} записей для финального holdout-набора.")
 
     tscv = TimeSeriesSplit(n_splits=5)
-    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": []}
+    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "tft": []}
     for fold, (train_index, val_index) in enumerate(tscv.split(X)):
         print(f"\n⏳ TimeSeriesSplit Fold {fold+1}")
         X_train, X_val = X.iloc[train_index], X.iloc[val_index]
@@ -292,6 +300,23 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
         print(f"Fold {fold+1} N-BEATS RMSE: {rmse_nbeats:.4f}")
         metrics["nbeats"].append(rmse_nbeats)
 
+        # Обучение TFT
+        print("Обучение TFT...")
+        model_tft = TFTWrapper(epochs=15)  # Уменьшите эпохи для скорости в CV
+        model_tft.fit(df_train, target_col=target, time_idx_col='time_idx', group_col='series')
+        
+        # Для предсказания TFT нужны последние max_encoder_length записей из трейна
+        encoder_data = df_train.iloc[-model_tft.max_encoder_length:]
+        prediction_data = pd.concat([encoder_data, df_val], ignore_index=True)
+        
+        preds_tft = model_tft.predict(prediction_data)
+        
+        # Убедимся, что y_val и preds_tft имеют одинаковую длину
+        y_val_tft = y_val[-len(preds_tft):] if len(preds_tft) < len(y_val) else y_val
+        rmse_tft = ((preds_tft - y_val_tft.values.flatten()) ** 2).mean() ** 0.5
+        print(f"Fold {fold+1} TFT RMSE: {rmse_tft:.4f}")
+        metrics["tft"].append(rmse_tft)
+
     for model_name, rmses in metrics.items():
         if rmses:
             print(f"Средний RMSE по фолдам ({model_name}): {sum(rmses)/len(rmses):.4f}")
@@ -307,12 +332,18 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
     model_gru_all = train_gru(df_processed_train, horizon, currency)
     model_nbeats_all = train_nbeats(df_processed_train, horizon, currency)
 
+    # Обучение финальной TFT модели
+    print("Обучение финальной TFT модели...")
+    model_tft_all = TFTWrapper(epochs=30)  # Можно больше эпох для финальной модели
+    model_tft_all.fit(df_train, target_col=target, time_idx_col='time_idx', group_col='series')
+
     base_models = {
         "xgb": model_xgb_all,
         "lgb": model_lgb_all,
         "catboost": model_cat_all,
         "gru": model_gru_all,
         "nbeats": model_nbeats_all,
+        "tft": model_tft_all,
     }
 
     print(f"6️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
@@ -366,6 +397,14 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
         currency=currency,
         data={"processed": df_processed},
         model_type="pytorch",
+    )
+    print(f"Сохранение TFT ({horizon})...")
+    save_model_with_metadata(
+        model_tft_all,
+        name=f"tft_{horizon}",
+        currency=currency,
+        data={"unified": df_unified},
+        model_type="pytorch_forecasting",
     )
     print(f"Сохранение стекинг-модели ({horizon})...")
     save_model_with_metadata(

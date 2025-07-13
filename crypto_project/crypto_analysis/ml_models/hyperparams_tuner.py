@@ -95,10 +95,15 @@ def select_features_per_target(
 def save_model_with_metadata(
     model, name, currency, data, metrics=None, model_type=None
 ):
-    model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
-    if model_type == "pytorch":
+    if model_type == "pytorch_forecasting":
+        # Для TFT сохраняем всю модель как .pt файл
+        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pt")
+        torch.save(model, model_path)
+    elif model_type == "pytorch":
+        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
         torch.save(model.state_dict(), model_path)
     else:
+        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
         joblib.dump(model, model_path)
 
     if "unified" in data:
@@ -145,6 +150,13 @@ def save_model_with_metadata(
                 arch_params["hidden_size"] = first_block.fc1.out_features
             arch_params["theta_size"] = model.theta_size
             arch_params["num_blocks"] = len(model.blocks)
+        elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
+            # Для TFT сохраняем основные параметры
+            arch_params["max_encoder_length"] = model.max_encoder_length
+            arch_params["max_prediction_length"] = model.max_prediction_length
+            arch_params["hidden_size"] = model.hidden_size
+            arch_params["attention_head_size"] = model.attention_head_size
+            arch_params["dropout"] = model.dropout
 
         metadata["arch_params"] = arch_params
     meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
