@@ -7,51 +7,114 @@ from catboost import CatBoostRegressor
 from sklearn.model_selection import train_test_split
 import matplotlib.pyplot as plt
 import seaborn as sns
+import joblib
 
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 
-def prepare_features(df, standardize=False):
-    df = df.copy()
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        df = df[df["date"].notna()]
-        df["hour"] = df["date"].dt.hour
-        df["day_of_week"] = df["date"].dt.dayofweek
-        df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
-        df.drop(columns=["date"], inplace=True)
+class DataTransformer:
+    def __init__(self, standardize=False, lookback=24, target_horizon="1h"):
+        self.standardize = standardize
+        self.lookback = lookback
+        self.target_horizon = target_horizon
+        self.scaler = None
+        self.feature_cols_ = None
 
-    df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
-
-    if "close_price" not in df.columns:
-        raise KeyError(
-            f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
-        )
-
-    df["current_price"] = df["close_price"]
-    df["lag_1h"] = df["close_price"].shift(1)
-    df["lag_24h"] = df["close_price"].shift(24)
-
-    if standardize:
-        from sklearn import preprocessing
-
-        numerical_cols = [
-            col
-            for col in df.columns
-            if df[col].dtype in ["float", "int"]
-            and col
-            not in [
-                "hour",
-                "day_of_week",
-                "date_numeric",
-                "news_hour_numeric",
-            ]
+    def fit(self, df):
+        df = self._base_features(df.copy())
+        self.feature_cols_ = [
+            col for col in df.select_dtypes(include=[np.number]).columns
+            if col not in [self._target_col(), "close_price_1h", "close_price_24h"]
         ]
-        scaler = preprocessing.StandardScaler()
-        df[numerical_cols] = scaler.fit_transform(df[numerical_cols])
+        if self.standardize:
+            from sklearn import preprocessing
+            self.scaler = preprocessing.StandardScaler()
+            self.scaler.fit(df[self.feature_cols_])
+        return self
 
-    return df
+    def transform(self, df):
+        df = self._base_features(df.copy())
+        if self.feature_cols_ is None:
+            raise ValueError("Call fit first!")
+        if self.standardize and self.scaler is not None:
+            df[self.feature_cols_] = self.scaler.transform(df[self.feature_cols_])
+        return df
+
+    def fit_transform(self, df):
+        return self.fit(df).transform(df)
+
+    def _base_features(self, df):
+        if "date" in df.columns:
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            df = df[df["date"].notna()]
+            df["hour"] = df["date"].dt.hour
+            df["day_of_week"] = df["date"].dt.dayofweek
+            df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
+            df.drop(columns=["date"], inplace=True)
+        df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
+        if "close_price" not in df.columns:
+            raise KeyError(
+                f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
+            )
+        df["current_price"] = df["close_price"]
+        df["lag_1h"] = df["close_price"].shift(1)
+        df["lag_24h"] = df["close_price"].shift(24)
+        return df
+
+    def _target_col(self):
+        return "close_price_1h" if self.target_horizon == "1h" else "close_price_24h"
+
+    def make_gru_data(self, df):
+        df = self.transform(df)
+        target_col = self._target_col()
+        if target_col not in df.columns:
+            raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+        features = df[self.feature_cols_].values
+        target = df[target_col].values.reshape(-1, 1)
+        X, y = [], []
+        for i in range(len(features) - self.lookback):
+            X.append(features[i : i + self.lookback])
+            y.append(target[i + self.lookback])
+        return np.array(X), np.array(y), self.feature_cols_
+
+    def make_nbeats_data(self, df):
+        df = self.transform(df)
+        target_col = self._target_col()
+        if target_col not in df.columns:
+            raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+        features = df[self.feature_cols_].values
+        target = df[target_col].values.reshape(-1, 1)
+        X, y = [], []
+        for i in range(len(features) - self.lookback):
+            X.append(features[i : i + self.lookback].flatten())
+            y.append(target[i + self.lookback])
+        return np.array(X), np.array(y), self.feature_cols_
+
+    def make_gru_pred_data(self, df):
+        df = self.transform(df)
+        features = df[self.feature_cols_].values
+        X = [features[i - self.lookback : i] for i in range(self.lookback, len(df))]
+        return np.array(X).reshape(-1, self.lookback, len(self.feature_cols_)), self.feature_cols_
+
+    def make_nbeats_pred_data(self, df):
+        df = self.transform(df)
+        features = df[self.feature_cols_].values
+        X = [features[i - self.lookback : i].flatten() for i in range(self.lookback, len(df))]
+        return np.array(X), self.feature_cols_
+
+    def save(self, path):
+        joblib.dump(self, path)
+
+    @staticmethod
+    def load(path):
+        return joblib.load(path)
+
+
+def prepare_features(df, standardize=False):
+    # Для обратной совместимости
+    transformer = DataTransformer(standardize=standardize)
+    return transformer.fit_transform(df)
 
 
 def train_model_on_fold(X, y, model_type, params, fold=None):

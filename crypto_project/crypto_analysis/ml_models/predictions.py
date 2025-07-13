@@ -10,7 +10,7 @@ import torch
 import joblib
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
-from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
+from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 from sklearn.linear_model import LogisticRegression
 
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
@@ -98,28 +98,6 @@ def load_all_models(currency):
 
         models[horizon] = {"base_models": base_models, "stacking_model": stacking_model}
     return models
-
-
-def prepare_gru_prediction_data(df, lookback=24):
-    feature_cols = [
-        col
-        for col in df.select_dtypes(include=[np.number]).columns
-        if col not in ["close_price_1h", "close_price_24h"]
-    ]
-    features = df[feature_cols].values
-    X = [features[i - lookback : i] for i in range(lookback, len(df))]
-    return np.array(X).reshape(-1, lookback, len(feature_cols)), feature_cols
-
-
-def prepare_nbeats_prediction_data(df, lookback=24):
-    feature_cols = [
-        col
-        for col in df.select_dtypes(include=[np.number]).columns
-        if col not in ["close_price_1h", "close_price_24h"]
-    ]
-    features = df[feature_cols].values
-    X = [features[i - lookback : i].flatten() for i in range(lookback, len(df))]
-    return np.array(X), feature_cols
 
 
 def predict_tree_model(model, X):
@@ -225,7 +203,8 @@ def make_predictions(currency, lookback=24, as_of_date=None):
     if len(new_data) < lookback:
         raise ValueError("Недостаточно данных для предсказания")
 
-    new_data_prepared = prepare_features(new_data.copy(), standardize=False)
+    transformer = DataTransformer(standardize=False)
+    new_data_prepared = transformer.fit_transform(new_data.copy())
 
     models = load_all_models(currency)
 
@@ -252,12 +231,10 @@ def make_predictions(currency, lookback=24, as_of_date=None):
             else:
                 X_tree_last[name] = X_tmp.iloc[[last_index]]
 
-        X_gru_last, feature_cols_gru = prepare_gru_prediction_data(
-            new_data_std, lookback
-        )
-        X_nbeats_last, feature_cols_nbeats = prepare_nbeats_prediction_data(
-            new_data_std, lookback
-        )
+        transformer_std = DataTransformer(lookback=lookback, standardize=True)
+        transformer_std.fit(new_data_std)
+        X_gru_last, feature_cols_gru = transformer_std.make_gru_pred_data(new_data_std)
+        X_nbeats_last, feature_cols_nbeats = transformer_std.make_nbeats_pred_data(new_data_std)
 
         future_dates = {
             "1h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=1),
@@ -334,6 +311,20 @@ def make_predictions(currency, lookback=24, as_of_date=None):
 
     os.makedirs("latest_predictions", exist_ok=True)
     df_results.to_csv(f"latest_predictions/prediction_{currency}.csv", index=False)
+
+    # После получения всех предсказаний (pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_tft, stacking_pred), если есть y_true (например, в new_data), считаем RMSE:
+    if 'close_price_1h' in new_data.columns or 'close_price_24h' in new_data.columns:
+        # Определяем целевой столбец по горизонту
+        target_col = 'close_price_1h' if 'close_price_1h' in new_data.columns else 'close_price_24h'
+        y_true = new_data[target_col].iloc[-1]
+        print(f"\n📈 Holdout-оценка на последней точке:")
+        print(f"XGBoost: {abs(pred_xgb - y_true):.4f}")
+        print(f"LightGBM: {abs(pred_lgb - y_true):.4f}")
+        print(f"CatBoost: {abs(pred_cat - y_true):.4f}")
+        print(f"GRU: {abs(pred_gru - y_true):.4f}")
+        print(f"NBEATS: {abs(pred_nbeats - y_true):.4f}")
+        print(f"TFT: {abs(pred_tft - y_true):.4f}")
+        print(f"Stacking: {abs(stacking_pred - y_true):.4f}")
 
     return results
 

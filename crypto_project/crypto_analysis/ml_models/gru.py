@@ -19,25 +19,6 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DEFAULT_EPOCHS = 2000
 
 
-def prepare_gru_data(df, lookback=24, target_horizon="1h"):
-    df = df.copy()
-    target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
-    if target_col not in df.columns:
-        raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
-    feature_cols = [
-        col
-        for col in df.select_dtypes(include=[np.number]).columns
-        if col not in [target_col, "close_price_1h", "close_price_24h"]
-    ]
-    features = df[feature_cols].values
-    target = df[target_col].values.reshape(-1, 1)
-    X, y = [], []
-    for i in range(len(features) - lookback):
-        X.append(features[i : i + lookback])
-        y.append(target[i + lookback])
-    return np.array(X), np.array(y), feature_cols
-
-
 class TimeSeriesDataset(Dataset):
     def __init__(self, X, y):
         self.X = torch.tensor(X, dtype=torch.float32).to(device)

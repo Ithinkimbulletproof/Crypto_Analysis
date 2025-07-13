@@ -52,27 +52,6 @@ class NBEATSModel(nn.Module):
         return forecast
 
 
-def prepare_nbeats_data(df, lookback=24, target_horizon="1h"):
-    df = df.copy()
-    target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
-    if target_col not in df.columns:
-        raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
-    feature_cols = [
-        col
-        for col in df.select_dtypes(include=[np.number]).columns
-        if col not in [target_col, "close_price_1h", "close_price_24h"]
-    ]
-    features = df[feature_cols].values
-    target = df[target_col].values.reshape(-1, 1)
-    X, y = [], []
-    for i in range(len(features) - lookback):
-        X.append(features[i : i + lookback].flatten())
-        y.append(target[i + lookback])
-    X = np.array(X)
-    y = np.array(y)
-    return X, y, feature_cols
-
-
 class TimeSeriesDataset(Dataset):
     def __init__(self, X, y):
         self.X = torch.tensor(X, dtype=torch.float32).to(device)

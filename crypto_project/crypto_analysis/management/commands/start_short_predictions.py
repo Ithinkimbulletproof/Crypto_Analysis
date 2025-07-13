@@ -7,7 +7,6 @@ from crypto_analysis.preprocess.data_preprocessing import (
     preprocess_data as indicator_preprocess,
 )
 from crypto_analysis.preprocess.data_aggregator import save_csv_files_by_currency
-from crypto_analysis.ml_models.predictions import run_predictions
 
 logger = logging.getLogger(__name__)
 
