@@ -25,7 +25,8 @@ def prepare_gru_data(df, lookback=24, target_horizon="1h"):
     if target_col not in df.columns:
         raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
     feature_cols = [
-        col for col in df.select_dtypes(include=[np.number]).columns
+        col
+        for col in df.select_dtypes(include=[np.number]).columns
         if col not in [target_col, "close_price_1h", "close_price_24h"]
     ]
     features = df[feature_cols].values
@@ -65,8 +66,16 @@ class Attention(nn.Module):
             return context, attn_weights.squeeze(-1)
         return context
 
+
 class GRUModel(nn.Module):
-    def __init__(self, input_size=1, hidden_size=64, num_layers=1, dropout=0.3, use_attention=True):
+    def __init__(
+        self,
+        input_size=1,
+        hidden_size=64,
+        num_layers=1,
+        dropout=0.3,
+        use_attention=True,
+    ):
         super(GRUModel, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers

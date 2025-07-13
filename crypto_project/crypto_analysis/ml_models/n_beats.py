@@ -37,7 +37,10 @@ class NBEATSModel(nn.Module):
     def __init__(self, input_size, hidden_size, theta_size, num_blocks):
         super(NBEATSModel, self).__init__()
         self.blocks = nn.ModuleList(
-            [NBEATSBlock(input_size, hidden_size, theta_size) for _ in range(num_blocks)]
+            [
+                NBEATSBlock(input_size, hidden_size, theta_size)
+                for _ in range(num_blocks)
+            ]
         )
         self.theta_size = theta_size
 
@@ -48,13 +51,15 @@ class NBEATSModel(nn.Module):
             forecast += theta[:, : self.theta_size]
         return forecast
 
+
 def prepare_nbeats_data(df, lookback=24, target_horizon="1h"):
     df = df.copy()
     target_col = "close_price_1h" if target_horizon == "1h" else "close_price_24h"
     if target_col not in df.columns:
         raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
     feature_cols = [
-        col for col in df.select_dtypes(include=[np.number]).columns
+        col
+        for col in df.select_dtypes(include=[np.number]).columns
         if col not in [target_col, "close_price_1h", "close_price_24h"]
     ]
     features = df[feature_cols].values

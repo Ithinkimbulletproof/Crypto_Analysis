@@ -96,7 +96,6 @@ def save_model_with_metadata(
     model, name, currency, data, metrics=None, model_type=None
 ):
     if model_type == "pytorch_forecasting":
-        # Для TFT сохраняем всю модель как .pt файл
         model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pt")
         torch.save(model, model_path)
     elif model_type == "pytorch":
@@ -151,7 +150,6 @@ def save_model_with_metadata(
             arch_params["theta_size"] = model.theta_size
             arch_params["num_blocks"] = len(model.blocks)
         elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
-            # Для TFT сохраняем основные параметры
             arch_params["max_encoder_length"] = model.max_encoder_length
             arch_params["max_prediction_length"] = model.max_prediction_length
             arch_params["hidden_size"] = model.hidden_size
@@ -441,26 +439,35 @@ def get_best_params_nbeats(
 def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
     def objective(trial):
         params = {
-            'max_depth': trial.suggest_int('max_depth', 3, 10),
-            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3, log=True),
-            'subsample': trial.suggest_float('subsample', 0.5, 1.0),
-            'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 1.0),
-            'n_estimators': trial.suggest_int('n_estimators', 50, 300),
-            'gamma': trial.suggest_float('gamma', 0, 5),
-            'reg_alpha': trial.suggest_float('reg_alpha', 0, 2),
-            'reg_lambda': trial.suggest_float('reg_lambda', 0, 2),
-            'tree_method': 'hist',
-            'objective': 'reg:squarederror',
-            'eval_metric': 'rmse',
+            "max_depth": trial.suggest_int("max_depth", 3, 10),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+            "gamma": trial.suggest_float("gamma", 0, 5),
+            "reg_alpha": trial.suggest_float("reg_alpha", 0, 2),
+            "reg_lambda": trial.suggest_float("reg_lambda", 0, 2),
+            "tree_method": "hist",
+            "objective": "reg:squarederror",
+            "eval_metric": "rmse",
         }
-        X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=test_size, random_state=random_state)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X, y, test_size=test_size, random_state=random_state
+        )
         model = xgb.XGBRegressor(**params, verbosity=0, n_jobs=1)
-        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], early_stopping_rounds=10, verbose=False)
+        model.fit(
+            X_train,
+            y_train,
+            eval_set=[(X_val, y_val)],
+            early_stopping_rounds=10,
+            verbose=False,
+        )
         preds = model.predict(X_val)
         score = mean_squared_error(y_val, preds, squared=False)  # RMSE
         return score
-    study = optuna.create_study(direction='minimize')
+
+    study = optuna.create_study(direction="minimize")
     study.optimize(objective, n_trials=n_trials)
-    print('Лучшие параметры:', study.best_params)
-    print('Лучший RMSE:', study.best_value)
+    print("Лучшие параметры:", study.best_params)
+    print("Лучший RMSE:", study.best_value)
     return study.best_params, study.best_value

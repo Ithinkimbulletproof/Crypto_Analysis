@@ -152,7 +152,9 @@ def train_gru(df, horizon, currency):
 def train_nbeats(df, horizon, currency):
     lookback = 24
     print(f"📊 Подготовка данных для N-BEATS ({horizon}) для {currency}...")
-    X, y, feature_cols = prepare_nbeats_data(df, lookback=lookback, target_horizon=horizon)
+    X, y, feature_cols = prepare_nbeats_data(
+        df, lookback=lookback, target_horizon=horizon
+    )
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=0.2, shuffle=False
     )
@@ -184,33 +186,19 @@ def train_nbeats(df, horizon, currency):
     return model
 
 
-def train_prophet(df, horizon, currency):
-    print(f"🔍 Подготовка данных для Prophet ({horizon}) для {currency}...")
-    additional_regressors = [
-        "vader_compound",
-        "bert_positive",
-        "combined_score",
-        "news_available",
-    ]
-    print(
-        f"Тип additional_regressors: {type(additional_regressors)}, значение: {additional_regressors}"
-    )
-    model, rmse = train_prophet_model(df, horizon, currency, additional_regressors)
-    print(f"✅ Prophet для {currency} ({horizon}) успешно обучен с RMSE: {rmse}")
-    return model
-
-
-def train_all_models(df_unified, df_processed, currency, horizon, ab_test_features=False):
+def train_all_models(
+    df_unified, df_processed, currency, horizon, ab_test_features=False
+):
     print(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
 
     df_prepared = df_unified.copy()
-    # --- Для TFT: подготовка специальных колонок ---
-    if 'date' in df_prepared.columns:
-        df_prepared['time_idx'] = (df_prepared['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
+    if "date" in df_prepared.columns:
+        df_prepared["time_idx"] = (df_prepared["date"].astype(int) // 10**9).rank(
+            method="dense"
+        ).astype(int) - 1
     else:
-        df_prepared['time_idx'] = np.arange(len(df_prepared))
-    df_prepared['series'] = currency.replace('/', '_')
-    # --- конец блока для TFT ---
+        df_prepared["time_idx"] = np.arange(len(df_prepared))
+    df_prepared["series"] = currency.replace("/", "_")
     target = "close_price_1h" if horizon == "1h" else "close_price_24h"
     df_prepared[target] = df_prepared["close_price"].shift(
         -1 if horizon == "1h" else -24
@@ -254,26 +242,34 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
         df_processed_train = df_processed.iloc[train_index].reset_index(drop=True)
         df_processed_val = df_processed.iloc[val_index].reset_index(drop=True)
 
-        model_xgb = train_xgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+        model_xgb = train_xgb(
+            X_train, y_train, currency, horizon, use_top_features=ab_test_features
+        )
         preds_xgb = model_xgb.predict(X_val)
         rmse_xgb = ((preds_xgb - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} XGBoost RMSE: {rmse_xgb:.4f}")
         metrics["xgb"].append(rmse_xgb)
 
-        model_lgb = train_lgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+        model_lgb = train_lgb(
+            X_train, y_train, currency, horizon, use_top_features=ab_test_features
+        )
         preds_lgb = model_lgb.predict(X_val)
         rmse_lgb = ((preds_lgb - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} LightGBM RMSE: {rmse_lgb:.4f}")
         metrics["lgb"].append(rmse_lgb)
 
-        model_cat = train_catboost(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+        model_cat = train_catboost(
+            X_train, y_train, currency, horizon, use_top_features=ab_test_features
+        )
         preds_cat = model_cat.predict(X_val)
         rmse_cat = ((preds_cat - y_val) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} CatBoost RMSE: {rmse_cat:.4f}")
         metrics["cat"].append(rmse_cat)
 
         model_gru = train_gru(df_processed_train, horizon, currency)
-        X_seq_val, _, feature_cols = prepare_gru_data(df_processed_val, lookback=24, target_horizon=horizon)
+        X_seq_val, _, feature_cols = prepare_gru_data(
+            df_processed_val, lookback=24, target_horizon=horizon
+        )
         import torch
 
         model_device = next(model_gru.parameters()).device
@@ -285,7 +281,9 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
         metrics["gru"].append(rmse_gru)
 
         model_nbeats = train_nbeats(df_processed_train, horizon, currency)
-        X_seq_val_nbeats, _, feature_cols_nbeats = prepare_nbeats_data(df_processed_val, lookback=24, target_horizon=horizon)
+        X_seq_val_nbeats, _, feature_cols_nbeats = prepare_nbeats_data(
+            df_processed_val, lookback=24, target_horizon=horizon
+        )
         model_device_nbeats = next(model_nbeats.parameters()).device
         X_tensor_val_nbeats = torch.tensor(X_seq_val_nbeats, dtype=torch.float32).to(
             model_device_nbeats
@@ -300,19 +298,18 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
         print(f"Fold {fold+1} N-BEATS RMSE: {rmse_nbeats:.4f}")
         metrics["nbeats"].append(rmse_nbeats)
 
-        # Обучение TFT
         print("Обучение TFT...")
-        model_tft = TFTWrapper(epochs=15)  # Уменьшите эпохи для скорости в CV
-        model_tft.fit(df_train, target_col=target, time_idx_col='time_idx', group_col='series')
-        
-        # Для предсказания TFT нужны последние max_encoder_length записей из трейна
-        encoder_data = df_train.iloc[-model_tft.max_encoder_length:]
+        model_tft = TFTWrapper(epochs=15)
+        model_tft.fit(
+            df_train, target_col=target, time_idx_col="time_idx", group_col="series"
+        )
+
+        encoder_data = df_train.iloc[-model_tft.max_encoder_length :]
         prediction_data = pd.concat([encoder_data, df_val], ignore_index=True)
-        
+
         preds_tft = model_tft.predict(prediction_data)
-        
-        # Убедимся, что y_val и preds_tft имеют одинаковую длину
-        y_val_tft = y_val[-len(preds_tft):] if len(preds_tft) < len(y_val) else y_val
+
+        y_val_tft = y_val[-len(preds_tft) :] if len(preds_tft) < len(y_val) else y_val
         rmse_tft = ((preds_tft - y_val_tft.values.flatten()) ** 2).mean() ** 0.5
         print(f"Fold {fold+1} TFT RMSE: {rmse_tft:.4f}")
         metrics["tft"].append(rmse_tft)
@@ -326,16 +323,23 @@ def train_all_models(df_unified, df_processed, currency, horizon, ab_test_featur
     df_train = df_prepared.iloc[: len(X_train)].reset_index(drop=True)
     df_processed_train = df_processed.iloc[: len(X_train)].reset_index(drop=True)
 
-    model_xgb_all = train_xgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
-    model_lgb_all = train_lgb(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
-    model_cat_all = train_catboost(X_train, y_train, currency, horizon, use_top_features=ab_test_features)
+    model_xgb_all = train_xgb(
+        X_train, y_train, currency, horizon, use_top_features=ab_test_features
+    )
+    model_lgb_all = train_lgb(
+        X_train, y_train, currency, horizon, use_top_features=ab_test_features
+    )
+    model_cat_all = train_catboost(
+        X_train, y_train, currency, horizon, use_top_features=ab_test_features
+    )
     model_gru_all = train_gru(df_processed_train, horizon, currency)
     model_nbeats_all = train_nbeats(df_processed_train, horizon, currency)
 
-    # Обучение финальной TFT модели
     print("Обучение финальной TFT модели...")
-    model_tft_all = TFTWrapper(epochs=30)  # Можно больше эпох для финальной модели
-    model_tft_all.fit(df_train, target_col=target, time_idx_col='time_idx', group_col='series')
+    model_tft_all = TFTWrapper(epochs=30)
+    model_tft_all.fit(
+        df_train, target_col=target, time_idx_col="time_idx", group_col="series"
+    )
 
     base_models = {
         "xgb": model_xgb_all,

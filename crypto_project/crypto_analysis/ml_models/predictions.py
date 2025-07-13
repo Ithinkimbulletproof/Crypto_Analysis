@@ -7,12 +7,9 @@ import lightgbm as lgb
 from catboost import CatBoostRegressor
 import torch
 import joblib
-from xgboost import DMatrix
 from crypto_analysis.ml_models.gru import GRUModel
 from crypto_analysis.ml_models.n_beats import NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import prepare_features
-from crypto_analysis.ml_models.tft import TFTWrapper
-import matplotlib.pyplot as plt
 from sklearn.linear_model import LogisticRegression
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -63,7 +60,6 @@ def load_model(name, currency):
         model.to(device)
         model.eval()
     elif model_type == "pytorch_forecasting":
-        # Для TFT нужно загружать всю модель, а не state_dict
         model = torch.load(model_path.replace(".pkl", ".pt"))
         model.to(device)
         model.eval()
@@ -102,7 +98,8 @@ def load_all_models(currency):
 
 def prepare_gru_prediction_data(df, lookback=24):
     feature_cols = [
-        col for col in df.select_dtypes(include=[np.number]).columns
+        col
+        for col in df.select_dtypes(include=[np.number]).columns
         if col not in ["close_price_1h", "close_price_24h"]
     ]
     features = df[feature_cols].values
@@ -112,7 +109,8 @@ def prepare_gru_prediction_data(df, lookback=24):
 
 def prepare_nbeats_prediction_data(df, lookback=24):
     feature_cols = [
-        col for col in df.select_dtypes(include=[np.number]).columns
+        col
+        for col in df.select_dtypes(include=[np.number]).columns
         if col not in ["close_price_1h", "close_price_24h"]
     ]
     features = df[feature_cols].values
@@ -156,16 +154,16 @@ def predict_nbeats(model, X):
 
 
 def predict_tft(model, df):
-    # Готовим данные для TFT
     df_prepared = df.copy()
-    if 'date' in df_prepared.columns:
-        df_prepared['time_idx'] = (df_prepared['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
+    if "date" in df_prepared.columns:
+        df_prepared["time_idx"] = (df_prepared["date"].astype(int) // 10**9).rank(
+            method="dense"
+        ).astype(int) - 1
     else:
-        df_prepared['time_idx'] = np.arange(len(df_prepared))
-    df_prepared['series'] = df_prepared.get('series', 'BTC_USDT')  # Используем валюту из данных или по умолчанию
-    
-    # Для предсказания TFT нужны последние max_encoder_length записей
-    encoder_data = df_prepared.iloc[-model.max_encoder_length:]
+        df_prepared["time_idx"] = np.arange(len(df_prepared))
+    df_prepared["series"] = df_prepared.get("series", "BTC_USDT")
+
+    encoder_data = df_prepared.iloc[-model.max_encoder_length :]
     pred = model.predict(encoder_data)
     return pred[0] if isinstance(pred, (list, np.ndarray)) else pred
 
@@ -250,8 +248,12 @@ def make_predictions(currency, lookback=24, as_of_date=None):
             else:
                 X_tree_last[name] = X_tmp.iloc[[last_index]]
 
-        X_gru_last, feature_cols_gru = prepare_gru_prediction_data(new_data_std, lookback)
-        X_nbeats_last, feature_cols_nbeats = prepare_nbeats_prediction_data(new_data_std, lookback)
+        X_gru_last, feature_cols_gru = prepare_gru_prediction_data(
+            new_data_std, lookback
+        )
+        X_nbeats_last, feature_cols_nbeats = prepare_nbeats_prediction_data(
+            new_data_std, lookback
+        )
 
         future_dates = {
             "1h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=1),
@@ -268,18 +270,22 @@ def make_predictions(currency, lookback=24, as_of_date=None):
         pred_cat = predict_tree_model(
             base_models[f"catboost_{horizon}"], X_tree_last["catboost"]
         )[0]
-        pred_gru = predict_gru(base_models[f"gru_{horizon}"], X_gru_last[-1:]).flatten()[0]
-        pred_nbeats = predict_nbeats(base_models[f"nbeats_{horizon}"], X_nbeats_last[-1:]).flatten()[0]
-        
-        # Предсказание TFT
+        pred_gru = predict_gru(
+            base_models[f"gru_{horizon}"], X_gru_last[-1:]
+        ).flatten()[0]
+        pred_nbeats = predict_nbeats(
+            base_models[f"nbeats_{horizon}"], X_nbeats_last[-1:]
+        ).flatten()[0]
+
         print("Предсказание с помощью TFT...")
         tft_model = base_models[f"tft_{horizon}"]
-        # Готовим данные для TFT
         new_data_prepared_tft = new_data_prepared.copy()
-        new_data_prepared_tft['time_idx'] = (new_data_prepared_tft['date'].astype(int) // 10**9).rank(method='dense').astype(int) - 1
-        new_data_prepared_tft['series'] = currency.replace('/', '_')
-        
-        encoder_data = new_data_prepared_tft.iloc[-tft_model.max_encoder_length:]
+        new_data_prepared_tft["time_idx"] = (
+            new_data_prepared_tft["date"].astype(int) // 10**9
+        ).rank(method="dense").astype(int) - 1
+        new_data_prepared_tft["series"] = currency.replace("/", "_")
+
+        encoder_data = new_data_prepared_tft.iloc[-tft_model.max_encoder_length :]
         pred_tft = tft_model.predict(encoder_data)[0]
 
         base_preds = np.array(

@@ -97,13 +97,19 @@ def preprocess_data():
 
 def calculate_indicators(data):
     indicators = pd.DataFrame()
-    indicators["RSI 14"] = ta.momentum.RSIIndicator(data["close_price"], window=14).rsi()
+    indicators["RSI 14"] = ta.momentum.RSIIndicator(
+        data["close_price"], window=14
+    ).rsi()
     macd_indicator = ta.trend.MACD(data["close_price"])
     indicators["MACD"] = macd_indicator.macd()
     indicators["MACD Signal"] = macd_indicator.macd_signal()
     indicators["MACD Hist"] = macd_indicator.macd_diff()
-    indicators["SMA 20"] = ta.trend.SMAIndicator(data["close_price"], window=20).sma_indicator()
-    indicators["EMA 50"] = ta.trend.EMAIndicator(data["close_price"], window=50).ema_indicator()
+    indicators["SMA 20"] = ta.trend.SMAIndicator(
+        data["close_price"], window=20
+    ).sma_indicator()
+    indicators["EMA 50"] = ta.trend.EMAIndicator(
+        data["close_price"], window=50
+    ).ema_indicator()
     bb_indicator = ta.volatility.BollingerBands(data["close_price"], window=20)
     indicators["BBANDS Upper"] = bb_indicator.bollinger_hband()
     indicators["BBANDS Middle"] = bb_indicator.bollinger_mavg()
@@ -118,28 +124,54 @@ def calculate_indicators(data):
     indicators["STOCH SlowD"] = stoch_indicator.stoch_signal()
     indicators["VWAP"] = calculate_vwap(data)
 
-    indicators["Momentum 10"] = ta.momentum.MomentumIndicator(data["close_price"], window=10).momentum()
-    indicators["ROC 10"] = ta.momentum.ROCIndicator(data["close_price"], window=10).roc()
-    indicators["CCI 20"] = ta.trend.CCIIndicator(data["high_price"], data["low_price"], data["close_price"], window=20).cci()
-    indicators["Williams %R 14"] = ta.momentum.WilliamsRIndicator(data["high_price"], data["low_price"], data["close_price"], lbp=14).williams_r()
-    indicators["Parabolic SAR"] = ta.trend.PSARIndicator(data["high_price"], data["low_price"], data["close_price"]).psar()
-    indicators["ADX 14"] = ta.trend.ADXIndicator(data["high_price"], data["low_price"], data["close_price"], window=14).adx()
+    indicators["Momentum 10"] = ta.momentum.MomentumIndicator(
+        data["close_price"], window=10
+    ).momentum()
+    indicators["ROC 10"] = ta.momentum.ROCIndicator(
+        data["close_price"], window=10
+    ).roc()
+    indicators["CCI 20"] = ta.trend.CCIIndicator(
+        data["high_price"], data["low_price"], data["close_price"], window=20
+    ).cci()
+    indicators["Williams %R 14"] = ta.momentum.WilliamsRIndicator(
+        data["high_price"], data["low_price"], data["close_price"], lbp=14
+    ).williams_r()
+    indicators["Parabolic SAR"] = ta.trend.PSARIndicator(
+        data["high_price"], data["low_price"], data["close_price"]
+    ).psar()
+    indicators["ADX 14"] = ta.trend.ADXIndicator(
+        data["high_price"], data["low_price"], data["close_price"], window=14
+    ).adx()
     indicators["Volatility 20"] = data["close_price"].rolling(window=20).std()
     indicators["Rolling Min 20"] = data["close_price"].rolling(window=20).min()
     indicators["Rolling Max 20"] = data["close_price"].rolling(window=20).max()
-    indicators["Z-Score 20"] = (data["close_price"] - data["close_price"].rolling(window=20).mean()) / data["close_price"].rolling(window=20).std()
-    indicators["SMA 5"] = ta.trend.SMAIndicator(data["close_price"], window=5).sma_indicator()
-    indicators["SMA 50"] = ta.trend.SMAIndicator(data["close_price"], window=50).sma_indicator()
-    indicators["SMA 100"] = ta.trend.SMAIndicator(data["close_price"], window=100).sma_indicator()
-    indicators["EMA 10"] = ta.trend.EMAIndicator(data["close_price"], window=10).ema_indicator()
-    indicators["EMA 100"] = ta.trend.EMAIndicator(data["close_price"], window=100).ema_indicator()
+    indicators["Z-Score 20"] = (
+        data["close_price"] - data["close_price"].rolling(window=20).mean()
+    ) / data["close_price"].rolling(window=20).std()
+    indicators["SMA 5"] = ta.trend.SMAIndicator(
+        data["close_price"], window=5
+    ).sma_indicator()
+    indicators["SMA 50"] = ta.trend.SMAIndicator(
+        data["close_price"], window=50
+    ).sma_indicator()
+    indicators["SMA 100"] = ta.trend.SMAIndicator(
+        data["close_price"], window=100
+    ).sma_indicator()
+    indicators["EMA 10"] = ta.trend.EMAIndicator(
+        data["close_price"], window=10
+    ).ema_indicator()
+    indicators["EMA 100"] = ta.trend.EMAIndicator(
+        data["close_price"], window=100
+    ).ema_indicator()
 
     indicators["Close Diff 1"] = data["close_price"].diff(1)
     indicators["Close Pct Change 1"] = data["close_price"].pct_change(1)
     indicators["Volume Diff 1"] = data["volume"].diff(1)
     indicators["Volume Pct Change 1"] = data["volume"].pct_change(1)
 
-    indicators_long = indicators.reset_index().melt(id_vars=["index"], var_name="indicator", value_name="value")
+    indicators_long = indicators.reset_index().melt(
+        id_vars=["index"], var_name="indicator", value_name="value"
+    )
     indicators_long = indicators_long.rename(columns={"index": "date"})
     return indicators_long
 

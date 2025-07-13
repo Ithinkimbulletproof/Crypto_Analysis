@@ -36,7 +36,8 @@ def prepare_features(df, standardize=False):
             col
             for col in df.columns
             if df[col].dtype in ["float", "int"]
-            and col not in [
+            and col
+            not in [
                 "hour",
                 "day_of_week",
                 "date_numeric",
@@ -155,12 +156,14 @@ def predict_base_models(models, X):
     }
 
 
-def plot_feature_importance(model, feature_names, model_type="xgb", top_n=20, save_path=None):
+def plot_feature_importance(
+    model, feature_names, model_type="xgb", top_n=20, save_path=None
+):
     if model_type == "xgb":
-        if hasattr(model, 'get_score'):
-            importance_dict = model.get_score(importance_type='weight')
+        if hasattr(model, "get_score"):
+            importance_dict = model.get_score(importance_type="weight")
             importances = np.array([importance_dict.get(f, 0) for f in feature_names])
-        elif hasattr(model, 'feature_importances_'):
+        elif hasattr(model, "feature_importances_"):
             importances = model.feature_importances_
         else:
             raise ValueError("Неизвестный тип XGBoost модели")
@@ -176,7 +179,7 @@ def plot_feature_importance(model, feature_names, model_type="xgb", top_n=20, sa
     top_importances = importances[indices]
 
     plt.figure(figsize=(10, max(4, top_n // 2)))
-    sns.barplot(x=top_importances, y=top_features, orient='h')
+    sns.barplot(x=top_importances, y=top_features, orient="h")
     plt.title(f"Топ-{top_n} важнейших признаков для {model_type.upper()}")
     plt.xlabel("Важность")
     plt.ylabel("Признак")

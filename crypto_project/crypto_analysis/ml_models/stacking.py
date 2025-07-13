@@ -11,7 +11,9 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24):
 
     for model_name, model in base_models.items():
         if model_name in ["xgb", "lgb", "catboost"]:
-            feature_cols = getattr(model, 'top_features', None) or getattr(model, 'feature_columns', None)
+            feature_cols = getattr(model, "top_features", None) or getattr(
+                model, "feature_columns", None
+            )
             if feature_cols is not None:
                 pred = model.predict(X[feature_cols])
             else:
@@ -19,15 +21,44 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24):
             lengths.append(len(pred))
         elif model_name in ["gru", "gru_attention"]:
             X_seq, *_ = prepare_gru_data(df, lookback=lookback, target_horizon=horizon)
-            pred = model(torch.tensor(X_seq, dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
+            pred = (
+                model(
+                    torch.tensor(X_seq, dtype=torch.float32).to(
+                        next(model.parameters()).device
+                    )
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
             lengths.append(len(pred))
         elif model_name == "nbeats":
-            X_seq, *_ = prepare_nbeats_data(df, lookback=lookback, target_horizon=horizon)
+            X_seq, *_ = prepare_nbeats_data(
+                df, lookback=lookback, target_horizon=horizon
+            )
             if len(X_seq) < len(X):
-                pred = model(torch.tensor(X_seq, dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
+                pred = (
+                    model(
+                        torch.tensor(X_seq, dtype=torch.float32).to(
+                            next(model.parameters()).device
+                        )
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
                 lengths.append(len(pred))
             else:
-                pred = model(torch.tensor(X_seq[-len(X):], dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
+                pred = (
+                    model(
+                        torch.tensor(X_seq[-len(X) :], dtype=torch.float32).to(
+                            next(model.parameters()).device
+                        )
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
                 lengths.append(len(pred))
         elif model_name == "tft":
             pred = model.predict(df)
@@ -54,21 +85,28 @@ def train_stacking_model(
 ):
     from sklearn.linear_model import LinearRegression
     from sklearn.metrics import mean_squared_error
+
     predictions_list = []
     for model_name, model in base_models.items():
         if model_name in ["xgb", "lgb", "catboost"]:
-            feature_cols = getattr(model, 'top_features', None) or getattr(model, 'feature_columns', None)
+            feature_cols = getattr(model, "top_features", None) or getattr(
+                model, "feature_columns", None
+            )
             if feature_cols is not None:
                 pred = model.predict(X_train[feature_cols])
             else:
                 pred = model.predict(X_train)
         elif model_name in ["gru", "gru_attention"]:
-            X_seq, *_ = prepare_gru_data(df_processed_train, lookback=lookback, target_horizon=horizon)
+            X_seq, *_ = prepare_gru_data(
+                df_processed_train, lookback=lookback, target_horizon=horizon
+            )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "nbeats":
-            X_seq, *_ = prepare_nbeats_data(df_processed_train, lookback=lookback, target_horizon=horizon)
+            X_seq, *_ = prepare_nbeats_data(
+                df_processed_train, lookback=lookback, target_horizon=horizon
+            )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
@@ -86,18 +124,24 @@ def train_stacking_model(
     val_predictions_list = []
     for model_name, model in base_models.items():
         if model_name in ["xgb", "lgb", "catboost"]:
-            feature_cols = getattr(model, 'top_features', None) or getattr(model, 'feature_columns', None)
+            feature_cols = getattr(model, "top_features", None) or getattr(
+                model, "feature_columns", None
+            )
             if feature_cols is not None:
                 pred = model.predict(X_val[feature_cols])
             else:
                 pred = model.predict(X_val)
         elif model_name in ["gru", "gru_attention"]:
-            X_seq, *_ = prepare_gru_data(df_processed_val, lookback=lookback, target_horizon=horizon)
+            X_seq, *_ = prepare_gru_data(
+                df_processed_val, lookback=lookback, target_horizon=horizon
+            )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()
         elif model_name == "nbeats":
-            X_seq, *_ = prepare_nbeats_data(df_processed_val, lookback=lookback, target_horizon=horizon)
+            X_seq, *_ = prepare_nbeats_data(
+                df_processed_val, lookback=lookback, target_horizon=horizon
+            )
             model_device = next(model.parameters()).device
             X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(model_device)
             pred = model(X_tensor).detach().cpu().numpy()

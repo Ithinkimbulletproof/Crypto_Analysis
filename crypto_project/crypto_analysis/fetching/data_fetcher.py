@@ -172,7 +172,9 @@ def store_data_bulk(all_data):
         logger.info("Нет новых данных для сохранения")
 
 
-def fetch_and_store_external_assets(tickers, name_map=None, interval="1h", period="max"):
+def fetch_and_store_external_assets(
+    tickers, name_map=None, interval="1h", period="max"
+):
     if name_map is None:
         name_map = {t: t for t in tickers}
 
@@ -198,23 +200,26 @@ def fetch_and_store_external_assets(tickers, name_map=None, interval="1h", perio
             if not isinstance(dt, pd.Timestamp):
                 dt = pd.to_datetime(dt)
             dt = dt.tz_localize(None)
-            exists = MarketData.objects.filter(cryptocurrency=name_map[ticker], date=dt).exists()
+            exists = MarketData.objects.filter(
+                cryptocurrency=name_map[ticker], date=dt
+            ).exists()
             if exists:
                 continue
             MarketData.objects.create(
                 cryptocurrency=name_map[ticker],
                 date=dt,
-                open_price=row['Open'],
-                high_price=row['High'],
-                low_price=row['Low'],
-                close_price=row['Close'],
-                volume=row['Volume'] if not pd.isnull(row['Volume']) else 0.0,
+                open_price=row["Open"],
+                high_price=row["High"],
+                low_price=row["Low"],
+                close_price=row["Close"],
+                volume=row["Volume"] if not pd.isnull(row["Volume"]) else 0.0,
             )
         print(f"Данные для {ticker} сохранены.")
 
 
 def fetch_and_store_fear_greed_index():
     from crypto_analysis.models import MarketData
+
     url = "https://api.alternative.me/fng/?limit=0&format=json"
     resp = requests.get(url)
     if resp.status_code != 200:
@@ -225,7 +230,9 @@ def fetch_and_store_fear_greed_index():
         timestamp = int(entry["timestamp"])
         dt = pd.to_datetime(timestamp, unit="s", utc=True).tz_localize(None)
         value = float(entry["value"])
-        exists = MarketData.objects.filter(cryptocurrency="FEAR_GREED", date=dt).exists()
+        exists = MarketData.objects.filter(
+            cryptocurrency="FEAR_GREED", date=dt
+        ).exists()
         if exists:
             continue
         MarketData.objects.create(

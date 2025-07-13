@@ -79,7 +79,10 @@ def build_unified_dataframe(as_of_date=None):
             df_merged[col] = pd.to_datetime(df_merged[col], unit="s", utc=True)
 
     from crypto_analysis.models import MarketData
-    fg_qs = MarketData.objects.filter(cryptocurrency="FEAR_GREED").values("date", "close_price")
+
+    fg_qs = MarketData.objects.filter(cryptocurrency="FEAR_GREED").values(
+        "date", "close_price"
+    )
     df_fg = pd.DataFrame.from_records(fg_qs)
     if not df_fg.empty:
         df_fg = df_fg.rename(columns={"close_price": "fear_greed_index"})
@@ -89,9 +92,11 @@ def build_unified_dataframe(as_of_date=None):
             df_merged.sort_values("date"),
             df_fg[["date", "fear_greed_index"]].sort_values("date"),
             on="date",
-            direction="backward"
+            direction="backward",
         )
-        df_merged["fear_greed_index"] = df_merged["fear_greed_index"].interpolate(method="nearest")
+        df_merged["fear_greed_index"] = df_merged["fear_greed_index"].interpolate(
+            method="nearest"
+        )
 
     indicator_cols = [
         c
@@ -125,20 +130,21 @@ def build_unified_dataframe(as_of_date=None):
     if main_symbol is None:
         main_symbol = df_merged["cryptocurrency"].unique()[0]
 
-    external_assets = [
-        "ETH/USDT", "ETHUSDT", "ETH",
-        "SPX", "GOLD", "DXY", "NASDAQ"
-    ]
+    external_assets = ["ETH/USDT", "ETHUSDT", "ETH", "SPX", "GOLD", "DXY", "NASDAQ"]
     windows = [7, 14, 30]
 
-    df_main = df_merged[df_merged["cryptocurrency"] == main_symbol][["date", "close_price"]].copy()
+    df_main = df_merged[df_merged["cryptocurrency"] == main_symbol][
+        ["date", "close_price"]
+    ].copy()
     df_main = df_main.rename(columns={"close_price": f"close_{main_symbol}"})
     df_main = df_main.set_index("date")
 
     for asset in external_assets:
         if asset not in df_merged["cryptocurrency"].unique():
             continue
-        df_ext = df_merged[df_merged["cryptocurrency"] == asset][["date", "close_price"]].copy()
+        df_ext = df_merged[df_merged["cryptocurrency"] == asset][
+            ["date", "close_price"]
+        ].copy()
         df_ext = df_ext.rename(columns={"close_price": f"close_{asset}"})
         df_ext = df_ext.set_index("date")
         df_corr = df_main.join(df_ext, how="inner")
@@ -146,7 +152,9 @@ def build_unified_dataframe(as_of_date=None):
             win_h = win * 24
             col_name = f"corr_{main_symbol.lower()}_{asset.lower()}_{win}d"
             df_corr[col_name] = (
-                df_corr[f"close_{main_symbol}"].rolling(window=win_h, min_periods=12).corr(df_corr[f"close_{asset}"])
+                df_corr[f"close_{main_symbol}"]
+                .rolling(window=win_h, min_periods=12)
+                .corr(df_corr[f"close_{asset}"])
             )
             df_merged = pd.merge(
                 df_merged,
@@ -210,7 +218,9 @@ def preprocessing_data(df):
     if "close_price_24h" in features_to_scale:
         features_to_scale.remove("close_price_24h")
 
-    df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(drop=True)
+    df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(
+        drop=True
+    )
     split_idx = int(len(df_train_full) * 0.8)
     df_train = df_train_full.iloc[:split_idx].copy().reset_index(drop=True)
     df_test = df_train_full.iloc[split_idx:].copy().reset_index(drop=True)
