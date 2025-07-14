@@ -3,7 +3,6 @@ import numpy as np
 import os
 import warnings
 from sklearn.preprocessing import StandardScaler
-from crypto_analysis.models import MarketData, IndicatorData
 from concurrent.futures import ProcessPoolExecutor
 from django.conf import settings
 
@@ -12,6 +11,7 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 
 
 def get_market_data_df(as_of_date=None):
+    from crypto_analysis.models import MarketData
     qs = MarketData.objects.all().values(
         "cryptocurrency",
         "date",
@@ -38,6 +38,7 @@ def get_market_data_df(as_of_date=None):
 
 
 def get_indicators_df(as_of_date=None):
+    from crypto_analysis.models import IndicatorData
     qs = IndicatorData.objects.all().values(
         "cryptocurrency", "date", "indicator_name", "value"
     )
@@ -290,6 +291,7 @@ def process_and_save_currency(currency_df_tuple):
     return f"Saved files for {currency}"
 
 def save_csv_files_by_currency(as_of_date=None):
+    from crypto_analysis.models import MarketData
     df = build_unified_dataframe(as_of_date)
     if df.empty:
         raise ValueError("Объединённый DataFrame пуст!")

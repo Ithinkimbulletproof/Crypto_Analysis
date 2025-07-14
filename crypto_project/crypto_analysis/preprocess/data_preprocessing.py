@@ -2,20 +2,25 @@ import ta
 import logging
 import pandas as pd
 import numpy as np
-from django.db import transaction
+import os
+import django
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
 from django.utils.timezone import make_aware
-from crypto_analysis.models import MarketData, IndicatorData
-from concurrent.futures import ProcessPoolExecutor
+from django.db import transaction
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def process_crypto_group(args):
-    crypto, data, overlap_period, calc_start_date = args
-    from crypto_analysis.models import IndicatorData
+def initialize_django():
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'crypto_project.settings')
+    django.setup()
 
+
+def process_crypto_group(args):
+    from crypto_analysis.models import IndicatorData
+    crypto, data, overlap_period, calc_start_date = args
     last_indicator = (
         IndicatorData.objects.filter(cryptocurrency=crypto)
         .order_by("-date")
@@ -49,7 +54,9 @@ def process_crypto_group(args):
             )
     return new_entries
 
+
 def preprocess_data():
+    from crypto_analysis.models import MarketData, IndicatorData
     start_date = make_aware(datetime.now() - timedelta(days=2000))
     market_data = MarketData.objects.filter(date__gte=start_date).order_by(
         "cryptocurrency", "date"
@@ -74,7 +81,7 @@ def preprocess_data():
     grouped = list(df.groupby("cryptocurrency"))
     overlap_period = timedelta(days=60)
     all_new_entries = []
-    with ProcessPoolExecutor(max_workers=4) as executor:
+    with ProcessPoolExecutor(max_workers=4, initializer=initialize_django) as executor:
         args = [(crypto, data, overlap_period, calc_start_date) for crypto, data in grouped]
         results = executor.map(process_crypto_group, args)
         for new_entries_for_crypto in results:

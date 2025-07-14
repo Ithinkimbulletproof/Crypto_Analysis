@@ -4,6 +4,9 @@ import platform
 import logging
 from datetime import datetime, timezone, timedelta
 
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="yfinance")
+
 if platform.system() == "Windows":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
@@ -197,15 +200,42 @@ async def fetch_crypto_data():
     
     logger.info("Загрузка криптовалютных данных завершена")
 
+def get_scalar(val, colname, ticker, i, logger):
+    if isinstance(val, (list, tuple)):
+        logger.error(f"{ticker} строка {i}: {colname} — список/кортеж: {val}")
+        return None
+    if hasattr(val, 'shape') and hasattr(val, '__getitem__') and getattr(val, 'shape', None) and val.shape != ():
+        logger.error(f"{ticker} строка {i}: {colname} — массив: {val}")
+        return None
+    if hasattr(val, 'item'):
+        try:
+            val = val.item()
+        except Exception as e:
+            logger.error(f"{ticker} строка {i}: {colname} — ошибка .item(): {e}, значение: {val}")
+            return None
+    try:
+        return float(val)
+    except Exception as e:
+        logger.error(f"{ticker} строка {i}: {colname} — не удалось привести к float: {e}, значение: {val}")
+        return None
 
 def fetch_and_save_ticker_data(args):
     ticker, name = args
     try:
         logger.info(f"Загрузка данных для {ticker} ({name})...")
-        df = yf.download(ticker, interval="1h", period="max", auto_adjust=True)
-        if df.empty:
-            logger.warning(f"Нет данных для {ticker}")
-            return f"{ticker}: нет данных"
+        df = yf.download(ticker, interval="1h", period="max", auto_adjust=True, repair=True)
+        if df is None or getattr(df, 'empty', True):
+            logger.warning(f"Нет часовых данных для {ticker}, пробую дневные...")
+            df = yf.download(ticker, interval="1d", period="max", auto_adjust=True, repair=True)
+            if df is None or getattr(df, 'empty', True):
+                logger.warning(f"Нет данных для {ticker} даже на дневном интервале.")
+                return f"{ticker}: нет данных"
+        if isinstance(df.columns, pd.MultiIndex):
+            try:
+                df.columns = df.columns.droplevel(1)
+            except Exception as e:
+                logger.error(f"{ticker}: не удалось сплющить MultiIndex: {e}")
+                return f"{ticker}: ошибка MultiIndex - {e}"
         logger.info(f"Загружено {len(df)} записей для {ticker}")
         df = df.reset_index()
         date_col = None
@@ -253,36 +283,15 @@ def fetch_and_save_ticker_data(args):
             if dt in existing_dates:
                 skipped += 1
                 continue
-            try:
-                open_price = row["Open"]
-                if hasattr(open_price, 'item'):
-                    open_price = open_price.item()
-                open_price = float(open_price)
-                high_price = row["High"]
-                if hasattr(high_price, 'item'):
-                    high_price = high_price.item()
-                high_price = float(high_price)
-                low_price = row["Low"]
-                if hasattr(low_price, 'item'):
-                    low_price = low_price.item()
-                low_price = float(low_price)
-                close_price = row["Close"]
-                if hasattr(close_price, 'item'):
-                    close_price = close_price.item()
-                close_price = float(close_price)
-                volume_value = row["Volume"]
-                if hasattr(volume_value, 'item'):
-                    volume_value = volume_value.item()
-                if pd.isna(volume_value):
-                    volume_value = 0.0
-                else:
-                    volume_value = float(volume_value)
-            except KeyError as e:
-                logger.error(f"KeyError для {ticker} на строке {i}: столбец {e} не найден.")
+            open_price = get_scalar(row["Open"], "Open", ticker, i, logger)
+            high_price = get_scalar(row["High"], "High", ticker, i, logger)
+            low_price = get_scalar(row["Low"], "Low", ticker, i, logger)
+            close_price = get_scalar(row["Close"], "Close", ticker, i, logger)
+            volume_value = get_scalar(row["Volume"], "Volume", ticker, i, logger)
+            if None in (open_price, high_price, low_price, close_price, volume_value):
                 continue
-            except Exception as e:
-                logger.error(f"Ошибка обработки строки для {ticker} на строке {i}: {e}")
-                continue
+            if pd.isna(volume_value):
+                volume_value = 0.0
             new_records.append(MarketData(
                 cryptocurrency=name,
                 date=dt,
@@ -297,12 +306,9 @@ def fetch_and_save_ticker_data(args):
             logger.info(f"Сохранено {len(new_records)} новых записей для {ticker}.")
         logger.info(f"Пропущено {skipped} существующих записей для {ticker}.")
         return f"{ticker}: сохранено {len(new_records)}, пропущено {skipped}"
-    except KeyError as e:
-        logger.error(f"Ошибка KeyError при обработке {ticker}: столбец {e} не найден.")
-        return f"{ticker}: KeyError"
     except Exception as e:
         logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {str(e)}")
-        return f"{ticker}: ошибка"
+        return f"{ticker}: ошибка - {str(e)}"
 
 def fetch_traditional_assets():
     traditional_assets = get_traditional_assets()

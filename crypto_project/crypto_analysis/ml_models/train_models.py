@@ -229,7 +229,6 @@ def train_all_models(
     tscv = TimeSeriesSplit(n_splits=5)
     metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "tft": []}
 
-    # OOF-контейнеры для стекинга
     oof_preds = {name: np.full(len(X), np.nan) for name in ["xgb", "lgb", "catboost", "gru", "nbeats", "tft"]}
     oof_y = np.full(len(X), np.nan)
 
@@ -238,7 +237,6 @@ def train_all_models(
         X_train, X_val = X.iloc[train_index], X.iloc[val_index]
         y_train, y_val = y.iloc[train_index], y.iloc[val_index]
 
-        # Отбор признаков только на обучающей части фолда
         selected_features = select_features_per_target(X_train, y_train, target)
         print(f"Fold {fold+1} - выбранные признаки: {selected_features}")
         X_train_sel = X_train[selected_features]
@@ -249,7 +247,6 @@ def train_all_models(
         df_processed_train = df_processed.iloc[train_index].reset_index(drop=True)
         df_processed_val = df_processed.iloc[val_index].reset_index(drop=True)
 
-        # XGB
         model_xgb = train_xgb(
             X_train_sel, y_train, currency, horizon, use_top_features=ab_test_features
         )
@@ -259,7 +256,6 @@ def train_all_models(
         print(f"Fold {fold+1} XGBoost RMSE: {rmse_xgb:.4f}")
         metrics["xgb"].append(rmse_xgb)
 
-        # LGB
         model_lgb = train_lgb(
             X_train_sel, y_train, currency, horizon, use_top_features=ab_test_features
         )
@@ -269,7 +265,6 @@ def train_all_models(
         print(f"Fold {fold+1} LightGBM RMSE: {rmse_lgb:.4f}")
         metrics["lgb"].append(rmse_lgb)
 
-        # CatBoost
         model_cat = train_catboost(
             X_train_sel, y_train, currency, horizon, use_top_features=ab_test_features
         )
@@ -279,7 +274,6 @@ def train_all_models(
         print(f"Fold {fold+1} CatBoost RMSE: {rmse_cat:.4f}")
         metrics["cat"].append(rmse_cat)
 
-        # GRU
         model_gru = train_gru(df_processed_train, horizon, currency)
         transformer_gru = DataTransformer(lookback=24, target_horizon=horizon)
         transformer_gru.fit(df_processed_train)
@@ -288,7 +282,6 @@ def train_all_models(
         model_device = next(model_gru.parameters()).device
         X_tensor_val = torch.tensor(X_seq_val, dtype=torch.float32).to(model_device)
         preds_gru = model_gru(X_tensor_val).detach().cpu().numpy().flatten()
-        # Для GRU длина preds_gru может быть меньше, чем y_val, если prepare_gru_data режет хвост
         if len(preds_gru) == len(val_index):
             oof_preds["gru"][val_index] = preds_gru
         else:
@@ -298,7 +291,6 @@ def train_all_models(
         print(f"Fold {fold+1} GRU RMSE: {rmse_gru:.4f}")
         metrics["gru"].append(rmse_gru)
 
-        # NBEATS
         model_nbeats = train_nbeats(df_processed_train, horizon, currency)
         transformer_nbeats = DataTransformer(lookback=24, target_horizon=horizon)
         transformer_nbeats.fit(df_processed_train)
@@ -339,14 +331,12 @@ def train_all_models(
         print(f"Fold {fold+1} TFT RMSE: {rmse_tft:.4f}")
         metrics["tft"].append(rmse_tft)
 
-        # Сохраняем таргет для OOF
         oof_y[val_index] = y_val
 
     for model_name, rmses in metrics.items():
         if rmses:
             print(f"Средний RMSE по фолдам ({model_name}): {sum(rmses)/len(rmses):.4f}")
 
-    # OOF stacking: обучаем мета-модель на OOF-признаках
     oof_mask = ~np.isnan(oof_y)
     oof_features = np.column_stack([oof_preds[name][oof_mask] for name in oof_preds])
     oof_targets = oof_y[oof_mask]
@@ -387,10 +377,10 @@ def train_all_models(
     meta_model = train_stacking_model(
         base_models,
         oof_features,
-        None,  # X_val не нужен
+        None,
         oof_targets,
-        None,  # y_val не нужен
-        None, None, None, None,  # df_train, df_val, df_processed_train, df_processed_val не нужны
+        None,
+        None, None, None, None,
         horizon,
     )
 
@@ -450,7 +440,6 @@ def train_all_models(
 
     print(f"✅ Обучение и сохранение моделей для {horizon} и {currency} завершено!")
 
-    # --- Holdout evaluation ---
     print(f"\n📈 Финальная оценка моделей на holdout-наборе ({holdout_size} записей):")
     X_holdout_sel = X_holdout[selected_features_final]
 
@@ -466,7 +455,6 @@ def train_all_models(
     rmse_cat = ((preds_cat - y_holdout) ** 2).mean() ** 0.5
     print(f"Holdout CatBoost RMSE: {rmse_cat:.4f}")
 
-    # GRU holdout
     transformer_gru = DataTransformer(lookback=24, target_horizon=horizon)
     transformer_gru.fit(df_processed_train)
     X_gru_holdout, _, _ = transformer_gru.make_gru_data(df_processed.iloc[-holdout_size:])
@@ -478,7 +466,6 @@ def train_all_models(
     rmse_gru = ((preds_gru - y_gru_holdout) ** 2).mean() ** 0.5
     print(f"Holdout GRU RMSE: {rmse_gru:.4f}")
 
-    # NBEATS holdout
     transformer_nbeats = DataTransformer(lookback=24, target_horizon=horizon)
     transformer_nbeats.fit(df_processed_train)
     X_nbeats_holdout, _, _ = transformer_nbeats.make_nbeats_data(df_processed.iloc[-holdout_size:])
@@ -489,7 +476,6 @@ def train_all_models(
     rmse_nbeats = ((preds_nbeats - y_nbeats_holdout) ** 2).mean() ** 0.5
     print(f"Holdout N-BEATS RMSE: {rmse_nbeats:.4f}")
 
-    # TFT holdout
     df_holdout = df_prepared.iloc[-holdout_size:].reset_index(drop=True)
     encoder_data = df_train.iloc[-model_tft_all.max_encoder_length :]
     prediction_data = pd.concat([encoder_data, df_holdout], ignore_index=True)
@@ -498,7 +484,6 @@ def train_all_models(
     rmse_tft = ((preds_tft - y_tft_holdout.values.flatten()) ** 2).mean() ** 0.5
     print(f"Holdout TFT RMSE: {rmse_tft:.4f}")
 
-    # Stacking holdout
     base_holdout_preds = np.column_stack([
         preds_xgb,
         preds_lgb,
