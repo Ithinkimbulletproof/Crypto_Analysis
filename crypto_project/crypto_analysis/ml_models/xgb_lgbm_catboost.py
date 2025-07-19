@@ -52,14 +52,21 @@ class DataTransformer:
             df["day_of_week"] = df["date"].dt.dayofweek
             df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
             df.drop(columns=["date"], inplace=True)
+
         df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
+
         if "close_price" not in df.columns:
             raise KeyError(
                 f"Колонка 'close_price' отсутствует в DataFrame. Доступные колонки: {df.columns.tolist()}"
             )
+
         df["current_price"] = df["close_price"]
         df["lag_1h"] = df["close_price"].shift(1)
         df["lag_24h"] = df["close_price"].shift(24)
+
+        cols_to_drop = ['cryptocurrency', 'news_hour']
+        df.drop(columns=cols_to_drop, inplace=True, errors='ignore')
+
         return df
 
     def _target_col(self):
@@ -103,6 +110,18 @@ class DataTransformer:
         X = [features[i - self.lookback : i].flatten() for i in range(self.lookback, len(df))]
         return np.array(X), self.feature_cols_
 
+    def make_single_gru_pred_sequence(self, df):
+        df_transformed = self.transform(df.tail(self.lookback))
+        features = df_transformed[self.feature_cols_].values
+        X_gru = features.reshape(1, self.lookback, len(self.feature_cols_))
+        return X_gru, self.feature_cols_
+
+    def make_single_nbeats_pred_sequence(self, df):
+        df_transformed = self.transform(df.tail(self.lookback))
+        features = df_transformed[self.feature_cols_].values
+        X_nbeats = features.flatten().reshape(1, -1)
+        return X_nbeats, self.feature_cols_
+
     def save(self, path):
         joblib.dump(self, path)
 
@@ -112,7 +131,6 @@ class DataTransformer:
 
 
 def prepare_features(df, standardize=False):
-    # Для обратной совместимости
     transformer = DataTransformer(standardize=standardize)
     return transformer.fit_transform(df)
 
@@ -135,8 +153,15 @@ def train_model_on_fold(X, y, model_type, params, fold=None):
 
         params_gpu.pop("n_estimators", None)
 
-        dtrain = xgb.DMatrix(X_train, label=y_train)
-        dval = xgb.DMatrix(X_val, label=y_val)
+        for col in X_train.columns:
+            if X_train[col].dtype == 'object':
+                X_train[col] = X_train[col].astype('category')
+        for col in X_val.columns:
+            if X_val[col].dtype == 'object':
+                X_val[col] = X_val[col].astype('category')
+
+        dtrain = xgb.DMatrix(X_train, label=y_train, enable_categorical=True)
+        dval = xgb.DMatrix(X_val, label=y_val, enable_categorical=True)
 
         model = xgb.train(
             params=params_gpu,
@@ -150,6 +175,7 @@ def train_model_on_fold(X, y, model_type, params, fold=None):
         return model
 
     elif model_type.lower() == "lgb":
+        params["device"] = "gpu"
         train_data = lgb.Dataset(X_train, label=y_train)
         val_data = lgb.Dataset(X_val, label=y_val, reference=train_data)
         params["verbose"] = -1
@@ -163,6 +189,9 @@ def train_model_on_fold(X, y, model_type, params, fold=None):
         return model
 
     elif model_type.lower() == "catboost":
+        params = params.copy()
+        for key in ["task_type", "devices", "verbose"]:
+            params.pop(key, None)
         model = CatBoostRegressor(**params, task_type="GPU", devices="0", verbose=False)
         model.fit(
             X_train,
@@ -210,7 +239,11 @@ def train_base_models(df, params_xgb, params_lgb, params_cat, target):
 def predict_base_models(models, X):
     X_prepared = prepare_features(X, standardize=False)
 
-    dmatrix = xgb.DMatrix(X_prepared, feature_names=X_prepared.columns.tolist())
+    for col in X_prepared.columns:
+        if X_prepared[col].dtype == 'object':
+            X_prepared[col] = X_prepared[col].astype('category')
+
+    dmatrix = xgb.DMatrix(X_prepared, feature_names=X_prepared.columns.tolist(), enable_categorical=True)
     pred_xgb = models["xgb"].predict(dmatrix)
 
     pred_lgb = models["lgb"].predict(X_prepared)

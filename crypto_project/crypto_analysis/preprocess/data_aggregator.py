@@ -138,7 +138,7 @@ def build_unified_dataframe(as_of_date=None):
     if main_symbol is None:
         main_symbol = df_merged["cryptocurrency"].unique()[0]
 
-    external_assets = getattr(settings, "EXTERNAL_ASSETS", ["ETH/USDT", "ETHUSDT", "ETH", "SPX", "GOLD", "DXY", "NASDAQ"])
+    external_assets = set(getattr(settings, "EXTERNAL_ASSETS", []))
     windows = getattr(settings, "MARKET_WINDOWS", [7, 14, 30])
 
     df_main = df_merged[df_merged["cryptocurrency"] == main_symbol][
@@ -290,8 +290,16 @@ def process_and_save_currency(currency_df_tuple):
     processed_data["df_full_std"].to_csv(processed_full_std_file, index=False)
     return f"Saved files for {currency}"
 
+def get_traditional_assets_env():
+    traditional_assets_str = os.getenv("TRADITIONAL_ASSETS", "")
+    assets = {}
+    for asset in traditional_assets_str.split(","):
+        if ":" in asset:
+            ticker, name = asset.split(":", 1)
+            assets[ticker.strip()] = name.strip()
+    return assets
+
 def save_csv_files_by_currency(as_of_date=None):
-    from crypto_analysis.models import MarketData
     df = build_unified_dataframe(as_of_date)
     if df.empty:
         raise ValueError("Объединённый DataFrame пуст!")
@@ -301,7 +309,13 @@ def save_csv_files_by_currency(as_of_date=None):
         df[col] = df[col].fillna(df[col].median())
     save_path = os.path.join(os.getcwd(), "data_exports")
     os.makedirs(save_path, exist_ok=True)
-    currencies = df["cryptocurrency"].unique()
+    traditional_assets = get_traditional_assets_env()
+    traditional_asset_tickers = set(traditional_assets.keys())
+    traditional_asset_names = set(traditional_assets.values())
+    external_assets_env = os.getenv("EXTERNAL_ASSETS", "")
+    external_assets = set([x.strip() for x in external_assets_env.split(",") if x.strip()])
+    exclude_assets = traditional_asset_tickers | traditional_asset_names | external_assets | {"FEAR_GREED"}
+    currencies = [c for c in df["cryptocurrency"].unique() if c not in exclude_assets]
     currency_dfs = [(currency, df[df["cryptocurrency"] == currency].copy()) for currency in currencies]
     with ProcessPoolExecutor(max_workers=4) as executor:
         results = executor.map(process_and_save_currency, currency_dfs)

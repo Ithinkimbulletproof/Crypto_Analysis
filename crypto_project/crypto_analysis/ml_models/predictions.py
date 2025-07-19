@@ -203,38 +203,46 @@ def make_predictions(currency, lookback=24, as_of_date=None):
     if len(new_data) < lookback:
         raise ValueError("Недостаточно данных для предсказания")
 
-    transformer = DataTransformer(standardize=False)
-    new_data_prepared = transformer.fit_transform(new_data.copy())
-
     models = load_all_models(currency)
 
     last_index = len(new_data) - 1
-    last_date = new_data["date"].iloc[last_index]
-    current_price = new_data["close_price"].iloc[last_index]
+    last_date = new_data["date"][last_index]
+    current_price = new_data["close_price"][last_index]
 
     results = {}
     for horizon in ["1h", "24h"]:
+        transformer_seq = DataTransformer.load(f"models/transformer_seq_{currency}_{horizon}.joblib")
+        X_gru_last, feature_cols_gru = transformer_seq.make_gru_pred_data(new_data_std)
+        X_nbeats_last, feature_cols_nbeats = transformer_seq.make_nbeats_pred_data(new_data_std)
         base_models = models[horizon]["base_models"]
         stacking_model = models[horizon]["stacking_model"]
 
-        X_tree_last = {}
-        for name in ["xgb", "lgb", "catboost"]:
-            feature_cols = getattr(
-                base_models[f"{name}_{horizon}"], "feature_columns", None
-            )
-            X_tmp = new_data_prepared.copy()
-            if feature_cols is not None:
-                for col in feature_cols:
-                    if col not in X_tmp.columns:
-                        X_tmp[col] = 0
-                X_tree_last[name] = X_tmp[feature_cols].iloc[[last_index]]
-            else:
-                X_tree_last[name] = X_tmp.iloc[[last_index]]
+        transformer_xgb = DataTransformer.load(f"models/transformer_xgb_{currency}_{horizon}.joblib")
+        transformer_lgb = DataTransformer.load(f"models/transformer_lgb_{currency}_{horizon}.joblib")
+        transformer_cat = DataTransformer.load(f"models/transformer_catboost_{currency}_{horizon}.joblib")
 
-        transformer_std = DataTransformer(lookback=lookback, standardize=True)
-        transformer_std.fit(new_data_std)
-        X_gru_last, feature_cols_gru = transformer_std.make_gru_pred_data(new_data_std)
-        X_nbeats_last, feature_cols_nbeats = transformer_std.make_nbeats_pred_data(new_data_std)
+        X_tree_last = {}
+        if isinstance(new_data, pd.DataFrame):
+            last_idx = new_data.index[-1]
+            default_index = new_data.index
+        else:
+            last_idx = len(new_data) - 1
+            default_index = pd.RangeIndex(len(new_data))
+        for name, transformer in zip(["xgb", "lgb", "catboost"], [transformer_xgb, transformer_lgb, transformer_cat]):
+            X_tmp = transformer.transform(new_data.copy())
+            if not isinstance(X_tmp, pd.DataFrame):
+                if hasattr(X_tmp, 'toarray'):
+                    X_tmp = pd.DataFrame(X_tmp.toarray(), columns=transformer.feature_cols_, index=default_index)
+                else:
+                    X_tmp = pd.DataFrame(X_tmp, columns=transformer.feature_cols_, index=default_index)
+            for col in transformer.feature_cols_:
+                if col not in X_tmp.columns:
+                    X_tmp[col] = 0
+            X_tmp = X_tmp[transformer.feature_cols_]
+            if last_idx in X_tmp.index:
+                X_tree_last[name] = X_tmp.loc[[last_idx]]
+            else:
+                X_tree_last[name] = X_tmp.iloc[[-1]]
 
         future_dates = {
             "1h": pd.to_datetime(last_date, unit="s") + pd.Timedelta(hours=1),
@@ -260,13 +268,10 @@ def make_predictions(currency, lookback=24, as_of_date=None):
 
         print("Предсказание с помощью TFT...")
         tft_model = base_models[f"tft_{horizon}"]
-        new_data_prepared_tft = new_data_prepared.copy()
-        new_data_prepared_tft["time_idx"] = (
-            new_data_prepared_tft["date"].astype(int) // 10**9
-        ).rank(method="dense").astype(int) - 1
-        new_data_prepared_tft["series"] = currency.replace("/", "_")
-
-        encoder_data = new_data_prepared_tft.iloc[-tft_model.max_encoder_length :]
+        new_data_tft = new_data.copy()
+        new_data_tft["time_idx"] = (pd.to_datetime(new_data_tft["date"], unit='s').astype(int) // 10**9).rank(method="dense").astype(int) - 1
+        new_data_tft["series"] = currency.replace("/", "_")
+        encoder_data = new_data_tft.iloc[-tft_model.max_encoder_length:]
         pred_tft = tft_model.predict(encoder_data)[0]
 
         base_preds = np.array(
@@ -312,11 +317,9 @@ def make_predictions(currency, lookback=24, as_of_date=None):
     os.makedirs("latest_predictions", exist_ok=True)
     df_results.to_csv(f"latest_predictions/prediction_{currency}.csv", index=False)
 
-    # После получения всех предсказаний (pred_xgb, pred_lgb, pred_cat, pred_gru, pred_nbeats, pred_tft, stacking_pred), если есть y_true (например, в new_data), считаем RMSE:
     if 'close_price_1h' in new_data.columns or 'close_price_24h' in new_data.columns:
-        # Определяем целевой столбец по горизонту
         target_col = 'close_price_1h' if 'close_price_1h' in new_data.columns else 'close_price_24h'
-        y_true = new_data[target_col].iloc[-1]
+        y_true = new_data[target_col][-1]
         print(f"\n📈 Holdout-оценка на последней точке:")
         print(f"XGBoost: {abs(pred_xgb - y_true):.4f}")
         print(f"LightGBM: {abs(pred_lgb - y_true):.4f}")

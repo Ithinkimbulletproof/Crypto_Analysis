@@ -304,7 +304,6 @@ def fetch_and_save_ticker_data(args):
         if new_records:
             MarketData.objects.bulk_create(new_records)
             logger.info(f"Сохранено {len(new_records)} новых записей для {ticker}.")
-        logger.info(f"Пропущено {skipped} существующих записей для {ticker}.")
         return f"{ticker}: сохранено {len(new_records)}, пропущено {skipped}"
     except Exception as e:
         logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {str(e)}")

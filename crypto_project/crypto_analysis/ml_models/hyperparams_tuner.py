@@ -12,9 +12,10 @@ import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import mean_squared_error
-from crypto_analysis.ml_models.gru import prepare_gru_data, train_gru_model
-from crypto_analysis.ml_models.n_beats import prepare_nbeats_data, train_nbeats_model
+from crypto_analysis.ml_models.gru import train_gru_model
+from crypto_analysis.ml_models.n_beats import train_nbeats_model
 from sklearn.model_selection import train_test_split
+from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
@@ -59,7 +60,10 @@ def load_and_preprocess_data_by_currency():
             unified_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
             if os.path.exists(unified_file):
                 df_unified = pd.read_csv(unified_file, low_memory=False)
-                df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
+                if np.issubdtype(df_unified["date"].dtype, np.number):
+                    df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
+                else:
+                    df_unified["date"] = pd.to_datetime(df_unified["date"])
                 df_unified.sort_values("date", inplace=True)
                 if currency in data_by_currency:
                     data_by_currency[currency]["unified"] = df_unified
@@ -245,7 +249,7 @@ def get_best_params(
         if "xgb" in model_desc:
             params.update(
                 {
-                    "tree_method": "hist",
+                    "tree_method": "gpu_hist",
                     "device": "cuda",
                     "objective": "reg:squarederror",
                     "eval_metric": "rmse",
@@ -254,12 +258,12 @@ def get_best_params(
         elif "lgb" in model_desc:
             params.update({"device": "gpu", "objective": "regression"})
         elif "catboost" in model_desc:
-            pass
+            params.update({"task_type": "GPU", "devices": "0"})
 
         tscv = TimeSeriesSplit(n_splits=cv)
         mse_scores = []
 
-        for train_idx, val_idx in tscv.split(X):
+        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
             y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
 
@@ -268,7 +272,11 @@ def get_best_params(
             )
 
             if "xgb" in model_desc:
-                y_pred = model.predict(xgb.DMatrix(X_val))
+                X_val = X_val.copy()
+                object_cols = X_val.select_dtypes(include='object').columns
+                if len(object_cols) > 0:
+                    X_val.loc[:, object_cols] = X_val[object_cols].astype('category')
+                y_pred = model.predict(xgb.DMatrix(X_val, enable_categorical=True))
             elif "lgb" in model_desc:
                 y_pred = model.predict(X_val.values)
             elif "catboost" in model_desc:
@@ -276,6 +284,10 @@ def get_best_params(
 
             mse = mean_squared_error(y_val, y_pred)
             mse_scores.append(mse)
+
+            trial.report(mse, i)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
 
             del model
             gc.collect()
@@ -300,9 +312,9 @@ def get_best_params_gru(
     target_horizon,
     currency,
     model_desc,
-    n_iter=20,
+    n_iter=25,
     random_state=42,
-    cv=5,
+    cv=2,
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -323,11 +335,15 @@ def get_best_params_gru(
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
-        X, y = prepare_gru_data(df, lookback=lookback, target_horizon=target_horizon)
+        transformer = DataTransformer(lookback=lookback, target_horizon=target_horizon, standardize=True)
+        transformer.fit(df)
+        X, y, _ = transformer.make_gru_data(df)
+        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         mse_scores = []
 
-        for train_idx, val_idx in tscv.split(X):
+        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
 
@@ -341,7 +357,7 @@ def get_best_params_gru(
                 num_layers=num_layers,
                 dropout=dropout,
                 learning_rate=learning_rate,
-                epochs=2000,
+                epochs=20,
             )
             model.eval()
             with torch.no_grad():
@@ -350,14 +366,20 @@ def get_best_params_gru(
                 mse = mean_squared_error(y_val, y_pred)
                 mse_scores.append(mse)
 
+            trial.report(mse, i)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
             del model
             torch.cuda.empty_cache()
 
         return np.mean(mse_scores) if mse_scores else float("inf")
 
+    pruner = optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=2, interval_steps=1)
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
+        pruner=pruner,
     )
     study.optimize(objective, n_trials=n_iter)
 
@@ -373,9 +395,9 @@ def get_best_params_nbeats(
     target_horizon,
     currency,
     model_desc,
-    n_iter=20,
+    n_iter=25,
     random_state=42,
-    cv=5,
+    cv=2,
 ):
     currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
@@ -396,11 +418,15 @@ def get_best_params_nbeats(
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
-        X, y = prepare_nbeats_data(df, lookback=lookback, target_horizon=target_horizon)
+        transformer = DataTransformer(lookback=lookback, target_horizon=target_horizon, standardize=True)
+        transformer.fit(df)
+        X, y, _ = transformer.make_nbeats_data(df)
+        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         mse_scores = []
 
-        for train_idx, val_idx in tscv.split(X):
+        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
 
@@ -414,7 +440,7 @@ def get_best_params_nbeats(
                 theta_size=theta_size,
                 num_blocks=num_blocks,
                 learning_rate=learning_rate,
-                epochs=2000,
+                epochs=20,
             )
             model.eval()
             with torch.no_grad():
@@ -423,14 +449,20 @@ def get_best_params_nbeats(
                 mse = mean_squared_error(y_val, y_pred)
                 mse_scores.append(mse)
 
+            trial.report(mse, i)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
             del model
             torch.cuda.empty_cache()
 
         return np.mean(mse_scores) if mse_scores else float("inf")
 
+    pruner = optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=2, interval_steps=1)
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
+        pruner=pruner,
     )
     study.optimize(objective, n_trials=n_iter)
 
@@ -451,7 +483,7 @@ def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
             "gamma": trial.suggest_float("gamma", 0, 5),
             "reg_alpha": trial.suggest_float("reg_alpha", 0, 2),
             "reg_lambda": trial.suggest_float("reg_lambda", 0, 2),
-            "tree_method": "hist",
+            "tree_method": "gpu_hist",
             "objective": "reg:squarederror",
             "eval_metric": "rmse",
         }
@@ -467,7 +499,10 @@ def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
             verbose=False,
         )
         preds = model.predict(X_val)
-        score = mean_squared_error(y_val, preds, squared=False)  # RMSE
+        score = mean_squared_error(y_val, preds, squared=False)
+        trial.report(score, 0)
+        if trial.should_prune():
+            raise optuna.TrialPruned()
         return score
 
     study = optuna.create_study(direction="minimize")

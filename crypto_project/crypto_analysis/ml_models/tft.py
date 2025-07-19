@@ -1,6 +1,7 @@
 import pandas as pd
 import torch
-from pytorch_forecasting import TemporalFusionTransformer, TimeSeriesDataSet, Trainer
+from pytorch_forecasting import TemporalFusionTransformer, TimeSeriesDataSet
+from pytorch_lightning import Trainer
 from pytorch_forecasting.data import GroupNormalizer
 from pytorch_lightning import seed_everything
 

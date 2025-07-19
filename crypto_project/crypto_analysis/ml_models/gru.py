@@ -40,7 +40,7 @@ class Attention(nn.Module):
 
     def forward(self, encoder_outputs, return_weights=False):
         energy = torch.tanh(self.attn(encoder_outputs))
-        energy = energy @ self.v  # (batch, seq_len)
+        energy = energy @ self.v
         attn_weights = torch.softmax(energy, dim=1).unsqueeze(2)
         context = torch.sum(encoder_outputs * attn_weights, dim=1)
         if return_weights:
@@ -136,6 +136,7 @@ def train_gru_model(
             output = model(X_batch)
             loss = criterion(output, y_batch)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             train_loss += loss.item()
 
