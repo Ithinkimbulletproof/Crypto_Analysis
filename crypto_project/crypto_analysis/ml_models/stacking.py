@@ -4,7 +4,9 @@ import torch
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 
 
-def stacking_predictions(base_models, X, df, horizon, lookback=24, transformer_dict=None):
+def stacking_predictions(
+    base_models, X, df, horizon, lookback=24, transformer_dict=None
+):
     predictions = []
     lengths = []
 
@@ -19,7 +21,11 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24, transformer_d
                 pred = model.predict(X)
             lengths.append(len(pred))
         elif model_name in ["gru", "gru_attention"]:
-            transformer = transformer_dict[model_name] if transformer_dict and model_name in transformer_dict else DataTransformer(lookback=lookback, target_horizon=horizon)
+            transformer = (
+                transformer_dict[model_name]
+                if transformer_dict and model_name in transformer_dict
+                else DataTransformer(lookback=lookback, target_horizon=horizon)
+            )
             transformer.fit(df)
             X_seq, *_ = transformer.make_gru_data(df)
             pred = (
@@ -34,7 +40,11 @@ def stacking_predictions(base_models, X, df, horizon, lookback=24, transformer_d
             )
             lengths.append(len(pred))
         elif model_name == "nbeats":
-            transformer = transformer_dict[model_name] if transformer_dict and model_name in transformer_dict else DataTransformer(lookback=lookback, target_horizon=horizon)
+            transformer = (
+                transformer_dict[model_name]
+                if transformer_dict and model_name in transformer_dict
+                else DataTransformer(lookback=lookback, target_horizon=horizon)
+            )
             transformer.fit(df)
             X_seq, *_ = transformer.make_nbeats_data(df)
             if len(X_seq) < len(X):

@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 
 import warnings
+
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="yfinance")
 
 if platform.system() == "Windows":
@@ -38,13 +39,13 @@ def get_traditional_assets():
     traditional_assets_str = os.getenv("TRADITIONAL_ASSETS", "")
     if not traditional_assets_str:
         return {}
-    
+
     assets = {}
     for asset in traditional_assets_str.split(","):
         if ":" in asset:
             ticker, name = asset.split(":", 1)
             assets[ticker.strip()] = name.strip()
-    
+
     return assets
 
 
@@ -134,19 +135,19 @@ def store_data_bulk(all_data):
 
 async def fetch_and_store_data(exchange, symbol, since, timeframe):
     retries, all_data = 3, []
-    
+
     while retries > 0:
         try:
             data = await exchange.fetch_ohlcv(symbol, timeframe, since=since)
             if not data:
                 logger.info(f"Нет новых данных для {symbol}")
                 break
-                
+
             logger.info(f"Получено {len(data)} записей для {symbol}")
             all_data.extend([(symbol, exchange.id, *record) for record in data])
             since = data[-1][0] + 1
             retries = 3
-            
+
         except ccxt.NetworkError as e:
             retries -= 1
             logger.warning(f"Ошибка сети: {e}. Попыток: {retries}")
@@ -154,16 +155,16 @@ async def fetch_and_store_data(exchange, symbol, since, timeframe):
         except Exception as e:
             logger.error(f"Ошибка: {e}")
             break
-            
+
     await store_data_bulk(all_data)
 
 
 async def process_exchange(exchange, symbols, default_start_date, timeframe):
     logger.info(f"Обработка биржи: {exchange.id}")
-    
+
     try:
         await exchange.load_markets()
-        
+
         tasks = [
             fetch_and_store_data(
                 exchange,
@@ -174,9 +175,9 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe):
             for symbol in symbols
             if symbol in exchange.markets
         ]
-        
+
         await asyncio.gather(*tasks)
-        
+
     except Exception as e:
         logger.error(f"Ошибка на бирже {exchange.id}: {str(e)}")
     finally:
@@ -190,44 +191,59 @@ async def fetch_crypto_data():
     default_start_date = get_default_start_date()
 
     logger.info(f"Загрузка криптовалютных данных для пар: {symbols}")
-    
+
     await asyncio.gather(
         *[
             process_exchange(exchange, symbols, default_start_date, timeframe)
             for exchange in exchanges
         ]
     )
-    
+
     logger.info("Загрузка криптовалютных данных завершена")
+
 
 def get_scalar(val, colname, ticker, i, logger):
     if isinstance(val, (list, tuple)):
         logger.error(f"{ticker} строка {i}: {colname} — список/кортеж: {val}")
         return None
-    if hasattr(val, 'shape') and hasattr(val, '__getitem__') and getattr(val, 'shape', None) and val.shape != ():
+    if (
+        hasattr(val, "shape")
+        and hasattr(val, "__getitem__")
+        and getattr(val, "shape", None)
+        and val.shape != ()
+    ):
         logger.error(f"{ticker} строка {i}: {colname} — массив: {val}")
         return None
-    if hasattr(val, 'item'):
+    if hasattr(val, "item"):
         try:
             val = val.item()
         except Exception as e:
-            logger.error(f"{ticker} строка {i}: {colname} — ошибка .item(): {e}, значение: {val}")
+            logger.error(
+                f"{ticker} строка {i}: {colname} — ошибка .item(): {e}, значение: {val}"
+            )
             return None
     try:
         return float(val)
     except Exception as e:
-        logger.error(f"{ticker} строка {i}: {colname} — не удалось привести к float: {e}, значение: {val}")
+        logger.error(
+            f"{ticker} строка {i}: {colname} — не удалось привести к float: {e}, значение: {val}"
+        )
         return None
+
 
 def fetch_and_save_ticker_data(args):
     ticker, name = args
     try:
         logger.info(f"Загрузка данных для {ticker} ({name})...")
-        df = yf.download(ticker, interval="1h", period="max", auto_adjust=True, repair=True)
-        if df is None or getattr(df, 'empty', True):
+        df = yf.download(
+            ticker, interval="1h", period="max", auto_adjust=True, repair=True
+        )
+        if df is None or getattr(df, "empty", True):
             logger.warning(f"Нет часовых данных для {ticker}, пробую дневные...")
-            df = yf.download(ticker, interval="1d", period="max", auto_adjust=True, repair=True)
-            if df is None or getattr(df, 'empty', True):
+            df = yf.download(
+                ticker, interval="1d", period="max", auto_adjust=True, repair=True
+            )
+            if df is None or getattr(df, "empty", True):
                 logger.warning(f"Нет данных для {ticker} даже на дневном интервале.")
                 return f"{ticker}: нет данных"
         if isinstance(df.columns, pd.MultiIndex):
@@ -248,8 +264,9 @@ def fetch_and_save_ticker_data(args):
             return f"{ticker}: нет столбца даты"
         logger.info(f"Получение существующих дат для {ticker}...")
         existing_dates = set(
-            MarketData.objects.filter(cryptocurrency=name)
-            .values_list('date', flat=True)
+            MarketData.objects.filter(cryptocurrency=name).values_list(
+                "date", flat=True
+            )
         )
         logger.info(f"Найдено {len(existing_dates)} существующих записей для {ticker}.")
         new_records = []
@@ -257,7 +274,7 @@ def fetch_and_save_ticker_data(args):
         for i, (_, row) in enumerate(df.iterrows()):
             try:
                 dt = row[date_col]
-                if hasattr(dt, 'item'):
+                if hasattr(dt, "item"):
                     dt = dt.item()
             except Exception as e:
                 logger.error(f"Ошибка извлечения даты для {ticker} на строке {i}: {e}")
@@ -268,15 +285,17 @@ def fetch_and_save_ticker_data(args):
                 try:
                     dt = pd.to_datetime(dt)
                 except Exception as e:
-                    logger.error(f"Ошибка преобразования даты для {ticker} на строке {i}: {e}")
+                    logger.error(
+                        f"Ошибка преобразования даты для {ticker} на строке {i}: {e}"
+                    )
                     continue
             if pd.isna(dt):
                 continue
             try:
                 if dt.tz is None:
-                    dt = dt.tz_localize('UTC')
-                elif str(dt.tz) != 'UTC':
-                    dt = dt.tz_convert('UTC')
+                    dt = dt.tz_localize("UTC")
+                elif str(dt.tz) != "UTC":
+                    dt = dt.tz_convert("UTC")
             except Exception as e:
                 logger.error(f"Ошибка локализации даты для {ticker} на строке {i}: {e}")
                 continue
@@ -292,15 +311,17 @@ def fetch_and_save_ticker_data(args):
                 continue
             if pd.isna(volume_value):
                 volume_value = 0.0
-            new_records.append(MarketData(
-                cryptocurrency=name,
-                date=dt,
-                open_price=open_price,
-                high_price=high_price,
-                low_price=low_price,
-                close_price=close_price,
-                volume=volume_value,
-            ))
+            new_records.append(
+                MarketData(
+                    cryptocurrency=name,
+                    date=dt,
+                    open_price=open_price,
+                    high_price=high_price,
+                    low_price=low_price,
+                    close_price=close_price,
+                    volume=volume_value,
+                )
+            )
         if new_records:
             MarketData.objects.bulk_create(new_records)
             logger.info(f"Сохранено {len(new_records)} новых записей для {ticker}.")
@@ -308,6 +329,7 @@ def fetch_and_save_ticker_data(args):
     except Exception as e:
         logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {str(e)}")
         return f"{ticker}: ошибка - {str(e)}"
+
 
 def fetch_traditional_assets():
     traditional_assets = get_traditional_assets()
@@ -318,7 +340,10 @@ def fetch_traditional_assets():
         return
     logger.info(f"Загрузка традиционных активов: {list(traditional_assets.keys())}")
     with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [executor.submit(fetch_and_save_ticker_data, (ticker, name)) for ticker, name in traditional_assets.items()]
+        futures = [
+            executor.submit(fetch_and_save_ticker_data, (ticker, name))
+            for ticker, name in traditional_assets.items()
+        ]
         for future in as_completed(futures):
             logger.info(future.result())
     logger.info("Загрузка традиционных активов завершена")
@@ -326,30 +351,30 @@ def fetch_traditional_assets():
 
 def fetch_fear_greed_index():
     logger.info("Загрузка индекса страха и жадности...")
-    
+
     try:
         url = "https://api.alternative.me/fng/?limit=0&format=json"
         resp = requests.get(url)
-        
+
         if resp.status_code != 200:
             logger.error(f"Ошибка загрузки F&G Index: {resp.status_code}")
             return
-            
+
         data = resp.json().get("data", [])
         saved_count = 0
-        
+
         for entry in data:
             timestamp = int(entry["timestamp"])
             dt = pd.to_datetime(timestamp, unit="s", utc=True)
             value = float(entry["value"])
-            
+
             exists = MarketData.objects.filter(
                 cryptocurrency="FEAR_GREED", date=dt
             ).exists()
-            
+
             if exists:
                 continue
-                
+
             MarketData.objects.create(
                 cryptocurrency="FEAR_GREED",
                 date=dt,
@@ -360,25 +385,25 @@ def fetch_fear_greed_index():
                 volume=0.0,
             )
             saved_count += 1
-            
+
         logger.info(f"Fear & Greed Index: загружено {saved_count} записей")
-        
+
     except Exception as e:
         logger.error(f"Ошибка при загрузке индекса страха и жадности: {str(e)}")
 
 
 async def run_complete_data_fetch():
     logger.info("Начинаем полную загрузку данных...")
-    
+
     try:
         await fetch_crypto_data()
-        
+
         await asyncio.to_thread(fetch_traditional_assets)
-        
+
         await asyncio.to_thread(fetch_fear_greed_index)
-        
+
         logger.info("Полная загрузка данных завершена успешно!")
-        
+
     except Exception as e:
         logger.error(f"Ошибка при загрузке данных: {str(e)}")
         raise

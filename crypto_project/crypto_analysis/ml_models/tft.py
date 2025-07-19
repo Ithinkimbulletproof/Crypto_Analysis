@@ -60,8 +60,8 @@ class TFTWrapper:
             attention_head_size=1,
             dropout=0.1,
             hidden_continuous_size=8,
-            output_size=1,
-            loss=torch.nn.MSELoss(),
+            output_size=3,
+            loss=torch.nn.CrossEntropyLoss(),
             log_interval=10,
             reduce_on_plateau_patience=4,
         )

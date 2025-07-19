@@ -9,8 +9,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import joblib
 
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 
 
 class DataTransformer:
@@ -24,11 +24,13 @@ class DataTransformer:
     def fit(self, df):
         df = self._base_features(df.copy())
         self.feature_cols_ = [
-            col for col in df.select_dtypes(include=[np.number]).columns
+            col
+            for col in df.select_dtypes(include=[np.number]).columns
             if col not in [self._target_col(), "close_price_1h", "close_price_24h"]
         ]
         if self.standardize:
             from sklearn import preprocessing
+
             self.scaler = preprocessing.StandardScaler()
             self.scaler.fit(df[self.feature_cols_])
         return self
@@ -64,8 +66,8 @@ class DataTransformer:
         df["lag_1h"] = df["close_price"].shift(1)
         df["lag_24h"] = df["close_price"].shift(24)
 
-        cols_to_drop = ['cryptocurrency', 'news_hour']
-        df.drop(columns=cols_to_drop, inplace=True, errors='ignore')
+        cols_to_drop = ["cryptocurrency", "news_hour"]
+        df.drop(columns=cols_to_drop, inplace=True, errors="ignore")
 
         return df
 
@@ -102,12 +104,18 @@ class DataTransformer:
         df = self.transform(df)
         features = df[self.feature_cols_].values
         X = [features[i - self.lookback : i] for i in range(self.lookback, len(df))]
-        return np.array(X).reshape(-1, self.lookback, len(self.feature_cols_)), self.feature_cols_
+        return (
+            np.array(X).reshape(-1, self.lookback, len(self.feature_cols_)),
+            self.feature_cols_,
+        )
 
     def make_nbeats_pred_data(self, df):
         df = self.transform(df)
         features = df[self.feature_cols_].values
-        X = [features[i - self.lookback : i].flatten() for i in range(self.lookback, len(df))]
+        X = [
+            features[i - self.lookback : i].flatten()
+            for i in range(self.lookback, len(df))
+        ]
         return np.array(X), self.feature_cols_
 
     def make_single_gru_pred_sequence(self, df):
@@ -154,11 +162,11 @@ def train_model_on_fold(X, y, model_type, params, fold=None):
         params_gpu.pop("n_estimators", None)
 
         for col in X_train.columns:
-            if X_train[col].dtype == 'object':
-                X_train[col] = X_train[col].astype('category')
+            if X_train[col].dtype == "object":
+                X_train[col] = X_train[col].astype("category")
         for col in X_val.columns:
-            if X_val[col].dtype == 'object':
-                X_val[col] = X_val[col].astype('category')
+            if X_val[col].dtype == "object":
+                X_val[col] = X_val[col].astype("category")
 
         dtrain = xgb.DMatrix(X_train, label=y_train, enable_categorical=True)
         dval = xgb.DMatrix(X_val, label=y_val, enable_categorical=True)
@@ -240,10 +248,12 @@ def predict_base_models(models, X):
     X_prepared = prepare_features(X, standardize=False)
 
     for col in X_prepared.columns:
-        if X_prepared[col].dtype == 'object':
-            X_prepared[col] = X_prepared[col].astype('category')
+        if X_prepared[col].dtype == "object":
+            X_prepared[col] = X_prepared[col].astype("category")
 
-    dmatrix = xgb.DMatrix(X_prepared, feature_names=X_prepared.columns.tolist(), enable_categorical=True)
+    dmatrix = xgb.DMatrix(
+        X_prepared, feature_names=X_prepared.columns.tolist(), enable_categorical=True
+    )
     pred_xgb = models["xgb"].predict(dmatrix)
 
     pred_lgb = models["lgb"].predict(X_prepared)

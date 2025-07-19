@@ -6,12 +6,13 @@ from sklearn.preprocessing import StandardScaler
 from concurrent.futures import ProcessPoolExecutor
 from django.conf import settings
 
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 
 
 def get_market_data_df(as_of_date=None):
     from crypto_analysis.models import MarketData
+
     qs = MarketData.objects.all().values(
         "cryptocurrency",
         "date",
@@ -25,10 +26,7 @@ def get_market_data_df(as_of_date=None):
         qs = qs.filter(date__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
-        df["date"] = (
-            pd.to_datetime(df["date"])
-            .apply(lambda x: x.timestamp())
-        )
+        df["date"] = pd.to_datetime(df["date"]).apply(lambda x: x.timestamp())
         df["news_hour"] = (
             pd.to_datetime(df["date"], unit="s")
             .dt.floor("h")
@@ -39,6 +37,7 @@ def get_market_data_df(as_of_date=None):
 
 def get_indicators_df(as_of_date=None):
     from crypto_analysis.models import IndicatorData
+
     qs = IndicatorData.objects.all().values(
         "cryptocurrency", "date", "indicator_name", "value"
     )
@@ -46,10 +45,7 @@ def get_indicators_df(as_of_date=None):
         qs = qs.filter(date__lte=pd.to_datetime(as_of_date, unit="s"))
     df = pd.DataFrame.from_records(qs)
     if not df.empty:
-        df["date"] = (
-            pd.to_datetime(df["date"])
-            .apply(lambda x: x.timestamp())
-        )
+        df["date"] = pd.to_datetime(df["date"]).apply(lambda x: x.timestamp())
         df["news_hour"] = (
             pd.to_datetime(df["date"], unit="s")
             .dt.floor("h")
@@ -273,8 +269,10 @@ def preprocessing_data(df):
 
 def process_and_save_currency(currency_df_tuple):
     import os
+
     currency, df_currency = currency_df_tuple
     from .data_aggregator import preprocessing_data
+
     save_path = os.path.join(os.getcwd(), "data_exports")
     safe_currency = str(currency).strip().replace("/", "_").replace("\\", "_")
     processed_data, features_to_scale = preprocessing_data(df_currency)
@@ -290,6 +288,7 @@ def process_and_save_currency(currency_df_tuple):
     processed_data["df_full_std"].to_csv(processed_full_std_file, index=False)
     return f"Saved files for {currency}"
 
+
 def get_traditional_assets_env():
     traditional_assets_str = os.getenv("TRADITIONAL_ASSETS", "")
     assets = {}
@@ -298,6 +297,7 @@ def get_traditional_assets_env():
             ticker, name = asset.split(":", 1)
             assets[ticker.strip()] = name.strip()
     return assets
+
 
 def save_csv_files_by_currency(as_of_date=None):
     df = build_unified_dataframe(as_of_date)
@@ -313,10 +313,20 @@ def save_csv_files_by_currency(as_of_date=None):
     traditional_asset_tickers = set(traditional_assets.keys())
     traditional_asset_names = set(traditional_assets.values())
     external_assets_env = os.getenv("EXTERNAL_ASSETS", "")
-    external_assets = set([x.strip() for x in external_assets_env.split(",") if x.strip()])
-    exclude_assets = traditional_asset_tickers | traditional_asset_names | external_assets | {"FEAR_GREED"}
+    external_assets = set(
+        [x.strip() for x in external_assets_env.split(",") if x.strip()]
+    )
+    exclude_assets = (
+        traditional_asset_tickers
+        | traditional_asset_names
+        | external_assets
+        | {"FEAR_GREED"}
+    )
     currencies = [c for c in df["cryptocurrency"].unique() if c not in exclude_assets]
-    currency_dfs = [(currency, df[df["cryptocurrency"] == currency].copy()) for currency in currencies]
+    currency_dfs = [
+        (currency, df[df["cryptocurrency"] == currency].copy())
+        for currency in currencies
+    ]
     with ProcessPoolExecutor(max_workers=4) as executor:
         results = executor.map(process_and_save_currency, currency_dfs)
         for result in results:

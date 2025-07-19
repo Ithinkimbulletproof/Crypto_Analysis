@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import matplotlib.pyplot as plt
 import seaborn as sns
+from sklearn.metrics import f1_score
 
 
 def permutation_importance_pytorch(
@@ -18,14 +19,19 @@ def permutation_importance_pytorch(
             X_batch = torch.tensor(X_val[i : i + batch_size], dtype=torch.float32).to(
                 device
             )
-            preds = model(X_batch).cpu().numpy().flatten()
+            logits = model(X_batch).cpu().numpy()
+            if logits.ndim > 1:
+                preds = np.argmax(logits, axis=1)
+            else:
+                preds = logits.astype(int)
             base_preds.append(preds)
     base_preds = np.concatenate(base_preds)
-    base_mse = np.mean((base_preds - y_val.flatten()) ** 2)
-
+    base_f1 = f1_score(
+        y_val.flatten().astype(int), base_preds.astype(int), average="weighted"
+    )
     importances = []
     for i, feat in enumerate(feature_names):
-        mses = []
+        f1s = []
         for _ in range(n_repeats):
             X_shuffled = X_val.copy()
             np.random.shuffle(X_shuffled[:, i])
@@ -35,22 +41,26 @@ def permutation_importance_pytorch(
                     X_batch = torch.tensor(
                         X_shuffled[j : j + batch_size], dtype=torch.float32
                     ).to(device)
-                    pred = model(X_batch).cpu().numpy().flatten()
+                    logits = model(X_batch).cpu().numpy()
+                    if logits.ndim > 1:
+                        pred = np.argmax(logits, axis=1)
+                    else:
+                        pred = logits.astype(int)
                     preds.append(pred)
             preds = np.concatenate(preds)
-            mse = np.mean((preds - y_val.flatten()) ** 2)
-            mses.append(mse)
-        importances.append(np.mean(mses) - base_mse)
-
+            f1 = f1_score(
+                y_val.flatten().astype(int), preds.astype(int), average="weighted"
+            )
+            f1s.append(f1)
+        importances.append(base_f1 - np.mean(f1s))
     importances = np.array(importances)
     indices = np.argsort(importances)[::-1]
     top_features = [feature_names[i] for i in indices]
     top_importances = importances[indices]
-
     plt.figure(figsize=(10, max(4, len(feature_names) // 2)))
     sns.barplot(x=top_importances, y=top_features, orient="h")
-    plt.title("Permutation Importance (PyTorch model)")
-    plt.xlabel("Increase in MSE after shuffling")
+    plt.title("Permutation Importance (PyTorch model, F1-score drop)")
+    plt.xlabel("Decrease in F1-score after shuffling")
     plt.ylabel("Feature")
     plt.tight_layout()
     plt.show()

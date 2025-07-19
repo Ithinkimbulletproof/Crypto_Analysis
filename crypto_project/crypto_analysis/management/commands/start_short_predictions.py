@@ -1,12 +1,14 @@
 import time
 import asyncio
 import logging
+import os
 from django.core.management.base import BaseCommand
 from crypto_analysis.fetching.data_fetcher import run_complete_data_fetch
 from crypto_analysis.preprocess.data_preprocessing import (
     preprocess_data as indicator_preprocess,
 )
 from crypto_analysis.preprocess.data_aggregator import save_csv_files_by_currency
+from crypto_analysis.ml_models.predictions import make_predictions
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,48 @@ class Command(BaseCommand):
                     f"Данные сохранены за {time.time() - start_time:.2f} сек"
                 )
             )
+
+            self.stdout.write(
+                self.style.SUCCESS("Запуск предсказаний по всем валютам...")
+            )
+            unified_files = [
+                f
+                for f in os.listdir("data_exports")
+                if f.startswith("unified_data_") and f.endswith(".csv")
+            ]
+            currencies = sorted(
+                set(
+                    f.replace("unified_data_", "").replace(".csv", "")
+                    for f in unified_files
+                )
+            )
+            for currency in currencies:
+                try:
+                    self.stdout.write(
+                        self.style.SUCCESS(f"\nПредсказания для {currency}...")
+                    )
+                    results = make_predictions(currency)
+                    for horizon, res in results.items():
+                        self.stdout.write(
+                            self.style.SUCCESS(
+                                f"{currency} {horizon}: SIGNAL={res['signal']} CONF={res['confidence']:.2f} PROBS={res['probabilities']}"
+                            )
+                        )
+                    import pandas as pd
+
+                    df = pd.DataFrame(
+                        [
+                            {"currency": currency, "horizon": h, **res}
+                            for h, res in results.items()
+                        ]
+                    )
+                    df.to_csv(
+                        f"latest_predictions/predictions_{currency}.csv", index=False
+                    )
+                except Exception as e:
+                    self.stdout.write(
+                        self.style.ERROR(f"Ошибка предсказания для {currency}: {e}")
+                    )
 
             self.stdout.write(self.style.SUCCESS("Готово!"))
         except Exception as e:

@@ -56,6 +56,7 @@ class GRUModel(nn.Module):
         num_layers=1,
         dropout=0.3,
         use_attention=True,
+        num_classes=3,
     ):
         super(GRUModel, self).__init__()
         self.hidden_size = hidden_size
@@ -67,9 +68,9 @@ class GRUModel(nn.Module):
         self.dropout = nn.Dropout(dropout)
         if use_attention:
             self.attention = Attention(hidden_size)
-            self.fc = nn.Linear(hidden_size, 1)
+            self.fc = nn.Linear(hidden_size, num_classes)
         else:
-            self.fc = nn.Linear(hidden_size, 1)
+            self.fc = nn.Linear(hidden_size, num_classes)
 
     def forward(self, x):
         out, hn = self.rnn(x)
@@ -105,6 +106,7 @@ def train_gru_model(
     patience=5,
     min_delta=0.001,
     use_attention=True,
+    num_classes=3,
 ):
     input_size = X_train.shape[2]
     model = GRUModel(
@@ -113,8 +115,9 @@ def train_gru_model(
         num_layers=num_layers,
         dropout=dropout,
         use_attention=use_attention,
+        num_classes=num_classes,
     ).to(device)
-    criterion = nn.MSELoss()
+    criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
     train_dataset = TimeSeriesDataset(X_train, y_train)
@@ -134,6 +137,9 @@ def train_gru_model(
         for X_batch, y_batch in train_loader:
             optimizer.zero_grad()
             output = model(X_batch)
+            if y_batch.dtype != torch.long:
+                y_batch = y_batch.long()
+            output = output.squeeze()
             loss = criterion(output, y_batch)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -147,6 +153,9 @@ def train_gru_model(
         with torch.no_grad():
             for X_batch, y_batch in val_loader:
                 output = model(X_batch)
+                if y_batch.dtype != torch.long:
+                    y_batch = y_batch.long()
+                output = output.squeeze()
                 loss = criterion(output, y_batch)
                 val_loss += loss.item()
 

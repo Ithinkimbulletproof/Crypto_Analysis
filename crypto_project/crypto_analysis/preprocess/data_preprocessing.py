@@ -14,17 +14,16 @@ logger = logging.getLogger(__name__)
 
 
 def initialize_django():
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'crypto_project.settings')
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "crypto_project.settings")
     django.setup()
 
 
 def process_crypto_group(args):
     from crypto_analysis.models import IndicatorData
+
     crypto, data, overlap_period, calc_start_date = args
     last_indicator = (
-        IndicatorData.objects.filter(cryptocurrency=crypto)
-        .order_by("-date")
-        .first()
+        IndicatorData.objects.filter(cryptocurrency=crypto).order_by("-date").first()
     )
     if last_indicator:
         last_date = last_indicator.date
@@ -57,6 +56,7 @@ def process_crypto_group(args):
 
 def preprocess_data():
     from crypto_analysis.models import MarketData, IndicatorData
+
     start_date = make_aware(datetime.now() - timedelta(days=2000))
     market_data = MarketData.objects.filter(date__gte=start_date).order_by(
         "cryptocurrency", "date"
@@ -82,7 +82,9 @@ def preprocess_data():
     overlap_period = timedelta(days=60)
     all_new_entries = []
     with ProcessPoolExecutor(max_workers=4, initializer=initialize_django) as executor:
-        args = [(crypto, data, overlap_period, calc_start_date) for crypto, data in grouped]
+        args = [
+            (crypto, data, overlap_period, calc_start_date) for crypto, data in grouped
+        ]
         results = executor.map(process_crypto_group, args)
         for new_entries_for_crypto in results:
             all_new_entries.extend(new_entries_for_crypto)
@@ -173,10 +175,12 @@ def calculate_indicators(data):
 
     indicators_long["date"] = pd.to_datetime(indicators_long["date"])
     if indicators_long["date"].dt.tz is None:
-        indicators_long["date"] = indicators_long["date"].dt.tz_localize('UTC')
+        indicators_long["date"] = indicators_long["date"].dt.tz_localize("UTC")
 
-    indicators_long["value"] = indicators_long["value"].replace([np.inf, -np.inf], np.nan)
-    
+    indicators_long["value"] = indicators_long["value"].replace(
+        [np.inf, -np.inf], np.nan
+    )
+
     return indicators_long
 
 

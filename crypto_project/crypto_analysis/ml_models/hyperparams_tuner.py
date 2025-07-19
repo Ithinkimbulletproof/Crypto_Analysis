@@ -17,8 +17,8 @@ from crypto_analysis.ml_models.n_beats import train_nbeats_model
 from sklearn.model_selection import train_test_split
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
-warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -251,14 +251,30 @@ def get_best_params(
                 {
                     "tree_method": "gpu_hist",
                     "device": "cuda",
-                    "objective": "reg:squarederror",
-                    "eval_metric": "rmse",
+                    "objective": "multi:softprob",
+                    "eval_metric": "mlogloss",
+                    "num_class": 3,
                 }
             )
         elif "lgb" in model_desc:
-            params.update({"device": "gpu", "objective": "regression"})
+            params.update(
+                {
+                    "device": "gpu",
+                    "objective": "multiclass",
+                    "num_class": 3,
+                    "metric": "multi_logloss",
+                }
+            )
         elif "catboost" in model_desc:
-            params.update({"task_type": "GPU", "devices": "0"})
+            params.update(
+                {
+                    "task_type": "GPU",
+                    "devices": "0",
+                    "loss_function": "MultiClass",
+                    "eval_metric": "MultiClass",
+                    "classes_count": 3,
+                }
+            )
 
         tscv = TimeSeriesSplit(n_splits=cv)
         mse_scores = []
@@ -273,9 +289,9 @@ def get_best_params(
 
             if "xgb" in model_desc:
                 X_val = X_val.copy()
-                object_cols = X_val.select_dtypes(include='object').columns
+                object_cols = X_val.select_dtypes(include="object").columns
                 if len(object_cols) > 0:
-                    X_val.loc[:, object_cols] = X_val[object_cols].astype('category')
+                    X_val.loc[:, object_cols] = X_val[object_cols].astype("category")
                 y_pred = model.predict(xgb.DMatrix(X_val, enable_categorical=True))
             elif "lgb" in model_desc:
                 y_pred = model.predict(X_val.values)
@@ -335,18 +351,18 @@ def get_best_params_gru(
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
-        transformer = DataTransformer(lookback=lookback, target_horizon=target_horizon, standardize=True)
+        transformer = DataTransformer(
+            lookback=lookback, target_horizon=target_horizon, standardize=True
+        )
         transformer.fit(df)
         X, y, _ = transformer.make_gru_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
-        mse_scores = []
-
+        ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
-
             model, _ = train_gru_model(
                 X_train,
                 X_val,
@@ -362,20 +378,23 @@ def get_best_params_gru(
             model.eval()
             with torch.no_grad():
                 X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-                y_pred = model(X_val_tensor).cpu().numpy()
-                mse = mean_squared_error(y_val, y_pred)
-                mse_scores.append(mse)
-
-            trial.report(mse, i)
+                y_val_tensor = (
+                    torch.tensor(y_val, dtype=torch.long).to(device).squeeze()
+                )
+                y_pred_logits = model(X_val_tensor)
+                criterion = torch.nn.CrossEntropyLoss()
+                loss = criterion(y_pred_logits, y_val_tensor)
+                ce_scores.append(loss.item())
+            trial.report(loss.item(), i)
             if trial.should_prune():
                 raise optuna.TrialPruned()
-
             del model
             torch.cuda.empty_cache()
+        return np.mean(ce_scores) if ce_scores else float("inf")
 
-        return np.mean(mse_scores) if mse_scores else float("inf")
-
-    pruner = optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=2, interval_steps=1)
+    pruner = optuna.pruners.MedianPruner(
+        n_startup_trials=10, n_warmup_steps=2, interval_steps=1
+    )
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
@@ -418,18 +437,18 @@ def get_best_params_nbeats(
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
-        transformer = DataTransformer(lookback=lookback, target_horizon=target_horizon, standardize=True)
+        transformer = DataTransformer(
+            lookback=lookback, target_horizon=target_horizon, standardize=True
+        )
         transformer.fit(df)
         X, y, _ = transformer.make_nbeats_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
-        mse_scores = []
-
+        ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
-
             model = train_nbeats_model(
                 X_train,
                 X_val,
@@ -445,20 +464,23 @@ def get_best_params_nbeats(
             model.eval()
             with torch.no_grad():
                 X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-                y_pred = model(X_val_tensor).cpu().numpy()
-                mse = mean_squared_error(y_val, y_pred)
-                mse_scores.append(mse)
-
-            trial.report(mse, i)
+                y_val_tensor = (
+                    torch.tensor(y_val, dtype=torch.long).to(device).squeeze()
+                )
+                y_pred_logits = model(X_val_tensor)
+                criterion = torch.nn.CrossEntropyLoss()
+                loss = criterion(y_pred_logits, y_val_tensor)
+                ce_scores.append(loss.item())
+            trial.report(loss.item(), i)
             if trial.should_prune():
                 raise optuna.TrialPruned()
-
             del model
             torch.cuda.empty_cache()
+        return np.mean(ce_scores) if ce_scores else float("inf")
 
-        return np.mean(mse_scores) if mse_scores else float("inf")
-
-    pruner = optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=2, interval_steps=1)
+    pruner = optuna.pruners.MedianPruner(
+        n_startup_trials=10, n_warmup_steps=2, interval_steps=1
+    )
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
