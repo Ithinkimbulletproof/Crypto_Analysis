@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 from crypto_analysis.ml_models.predictions import make_predictions
+import os
 
 COMMISSION = 0.001
 SLIPPAGE = 0.0005
@@ -19,12 +20,35 @@ trades = []
 
 RETRAIN_INTERVAL = 1000
 
+# --- Walk-Forward retrain utility ---
+def retrain_models_for_backtest(history_slice, currency="BTC_USDT", horizon="1h"):
+    from crypto_analysis.ml_models.train_models import train_all_models
+    from crypto_analysis.preprocess.data_aggregator import build_unified_dataframe, preprocessing_data
+
+    print("    (Backtest) Building unified dataframe for retraining...")
+    # 1. Строим объединенный датафрейм на срезе
+    df_unified_slice = build_unified_dataframe(history_slice)
+
+    print("    (Backtest) Preprocessing data for retraining...")
+    # 2. Делаем предобработку, чтобы получить стандартизированный датафрейм
+    processed_data_slice, _ = preprocessing_data(df_unified_slice)
+    df_processed_slice = processed_data_slice['df_full_std']
+
+    print("    (Backtest) Starting train_all_models...")
+    # 3. Теперь передаем оба датафрейма в функцию обучения
+    train_all_models(df_unified_slice, df_processed_slice, currency, horizon)
+
+    print("    (Backtest) Retraining complete.")
+    return None
+# --- END Walk-Forward retrain utility ---
+
 for i in range(LOOKBACK, len(history) - 1):
     window = history.iloc[i - LOOKBACK : i + 1].copy()
     current_price = window["close_price"].iloc[-1]
     date = window["date"].iloc[-1]
     if i % RETRAIN_INTERVAL == 0 and i > LOOKBACK:
         print(f"Retraining models at step {i} (date={date})...")
+        retrain_models_for_backtest(history.iloc[:i+1], currency="BTC_USDT", horizon=HORIZON)
     results = make_predictions(window, lookback=LOOKBACK)
     signal = results[HORIZON]["signal"]
     confidence = results[HORIZON]["confidence"]
@@ -71,7 +95,8 @@ for i in range(LOOKBACK, len(history) - 1):
                 else (entry_price - exit_price) / entry_price
             )
             pnl -= 2 * COMMISSION
-            balance *= 1 + pnl * entry_position_size
+            equity_to_risk = balance * entry_position_size
+            balance += pnl * equity_to_risk
             trades[-1].update(
                 {
                     "exit_time": date,
@@ -94,7 +119,8 @@ if position is not None:
         else (entry_price - exit_price) / entry_price
     )
     pnl -= 2 * COMMISSION
-    balance *= 1 + pnl
+    equity_to_risk = balance * entry_position_size
+    balance += pnl * equity_to_risk
     trades[-1].update(
         {
             "exit_time": history["date"].iloc[-1],
@@ -120,5 +146,6 @@ print(f"Max drawdown: {max_drawdown*100:.2f}%")
 print(f"Number of trades: {num_trades}")
 print(f"Win rate: {win_rate*100:.2f}%")
 
-trades_df.to_csv("backtest_trades.csv", index=False)
-equity_df.to_csv("backtest_equity.csv", index=False)
+os.makedirs("backtest_results", exist_ok=True)
+trades_df.to_csv("backtest_results/backtest_trades.csv", index=False)
+equity_df.to_csv("backtest_results/backtest_equity.csv", index=False)

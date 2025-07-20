@@ -203,24 +203,20 @@ def make_predictions(window, lookback=24, as_of_date=None):
     current_price = new_data["close_price"][last_index]
     results = {}
     for horizon in ["1h", "24h"]:
-        transformer_seq = DataTransformer.load(
-            f"models/transformer_seq_{new_data['series'].iloc[0]}_{horizon}.joblib"
-        )
+        # --- НАЧАЛО ИЗМЕНЕНИЙ ---
+        # Создаем и обучаем трансформеры на текущем окне window
+        transformer_seq = DataTransformer(lookback=lookback, target_horizon=horizon, standardize=True)
+        transformer_seq.fit(window)
         X_gru_last, feature_cols_gru = transformer_seq.make_gru_pred_data(new_data_std)
-        X_nbeats_last, feature_cols_nbeats = transformer_seq.make_nbeats_pred_data(
-            new_data_std
-        )
-        base_models = models[horizon]["base_models"]
-        stacking_model = models[horizon]["stacking_model"]
-        transformer_xgb = DataTransformer.load(
-            f"models/transformer_xgb_{new_data['series'].iloc[0]}_{horizon}.joblib"
-        )
-        transformer_lgb = DataTransformer.load(
-            f"models/transformer_lgb_{new_data['series'].iloc[0]}_{horizon}.joblib"
-        )
-        transformer_cat = DataTransformer.load(
-            f"models/transformer_catboost_{new_data['series'].iloc[0]}_{horizon}.joblib"
-        )
+        X_nbeats_last, feature_cols_nbeats = transformer_seq.make_nbeats_pred_data(new_data_std)
+        # Для деревьев - без стандартизации
+        transformer_xgb = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
+        transformer_xgb.fit(window)
+        transformer_lgb = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
+        transformer_lgb.fit(window)
+        transformer_cat = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
+        transformer_cat.fit(window)
+        # --- КОНЕЦ ИЗМЕНЕНИЙ ---
         X_tree_last = {}
         if isinstance(new_data, pd.DataFrame):
             last_idx = new_data.index[-1]

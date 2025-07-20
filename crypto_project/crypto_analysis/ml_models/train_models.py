@@ -9,7 +9,6 @@ from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 from crypto_analysis.ml_models.hyperparams_tuner import (
-    load_and_preprocess_data_by_currency,
     get_best_params,
     get_param_grid,
     save_model_with_metadata,
@@ -315,7 +314,7 @@ def train_all_models(
     metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "tft": []}
 
     oof_preds = {
-        name: np.full(len(X_all), np.nan)
+        name: np.full((len(X_all), 3), np.nan)
         for name in ["xgb", "lgb", "catboost", "gru", "nbeats", "tft"]
     }
     oof_y = np.full(len(X_all), np.nan)
@@ -360,110 +359,123 @@ def train_all_models(
         val_indices = df_processed_fold_val.index[transformer_proc_fold.lookback :]
         import torch
 
+        # --- REFAC: UNIVERSAL TRAIN/EVAL FOLD FUNCTIONS ---
+        def train_and_evaluate_tree_fold(model_name, model_class, params, X_train, y_train, X_val, y_val):
+            model = model_class(**params)
+            model.fit(X_train, y_train)
+            proba = model.predict_proba(X_val)
+            preds = np.argmax(proba, axis=1)
+            f1 = f1_score(y_val, preds, average="weighted")
+            precision = precision_score(y_val, preds, average="weighted")
+            print(f"Fold results for {model_name}: F1={f1:.4f}, Precision={precision:.4f}")
+            print("Confusion Matrix for", model_name)
+            print(confusion_matrix(y_val, preds))
+            return proba, f1
+
+        def train_and_evaluate_gru_fold(model, X_val, y_val):
+            import torch
+            logits = model(torch.tensor(X_val, dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
+            proba = torch.softmax(torch.tensor(logits), dim=1).numpy()
+            preds = np.argmax(proba, axis=1)
+            f1 = f1_score(y_val, preds, average="weighted")
+            precision = precision_score(y_val, preds, average="weighted")
+            print(f"Fold results for GRU: F1={f1:.4f}, Precision={precision:.4f}")
+            print("Confusion Matrix for GRU")
+            print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
+            return proba, f1
+
+        def train_and_evaluate_nbeats_fold(model, X_val, y_val):
+            import torch
+            logits = model(torch.tensor(X_val, dtype=torch.float32).to(next(model.parameters()).device)).detach().cpu().numpy()
+            proba = torch.softmax(torch.tensor(logits), dim=1).numpy()
+            preds = np.argmax(proba, axis=1)
+            f1 = f1_score(y_val, preds, average="weighted")
+            precision = precision_score(y_val, preds, average="weighted")
+            print(f"Fold results for N-BEATS: F1={f1:.4f}, Precision={precision:.4f}")
+            print("Confusion Matrix for N-BEATS")
+            print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
+            return proba, f1
+
+        def train_and_evaluate_tft_fold(tft_model, df_val, y_val):
+            import torch
+            preds_tft = tft_model.predict(df_val)
+            if preds_tft.ndim == 1 or (hasattr(preds_tft, 'shape') and preds_tft.shape[1] == 1):
+                proba = torch.softmax(torch.tensor(preds_tft), dim=-1).numpy()
+            else:
+                proba = preds_tft
+            preds = np.argmax(proba, axis=1)
+            f1 = f1_score(y_val, preds, average="weighted")
+            precision = precision_score(y_val, preds, average="weighted")
+            print(f"Fold results for TFT: F1={f1:.4f}, Precision={precision:.4f}")
+            print("Confusion Matrix for TFT")
+            print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
+            return proba, f1
+        # --- END REFAC ---
+
+        # XGB
+        proba_xgb, f1_xgb = train_and_evaluate_tree_fold(
+            "XGB", XGBClassifier, best_params_xgb, X_train_sel, y_train[target], X_val_sel, y_val[target])
+        oof_preds["xgb"][val_index, :] = proba_xgb
+        metrics["xgb"].append(f1_xgb)
+        # LGB
+        proba_lgb, f1_lgb = train_and_evaluate_tree_fold(
+            "LGB", LGBMClassifier, best_params_lgb, X_train_sel, y_train[target], X_val_sel, y_val[target])
+        oof_preds["lgb"][val_index, :] = proba_lgb
+        metrics["lgb"].append(f1_lgb)
+        # CatBoost
+        proba_cat, f1_cat = train_and_evaluate_tree_fold(
+            "CatBoost", CatBoostClassifier, best_params_cat, X_train_sel, y_train[target], X_val_sel, y_val[target])
+        oof_preds["catboost"][val_index, :] = proba_cat
+        metrics["cat"].append(f1_cat)
+        # GRU
         model_gru = train_gru(
             df_processed_fold_train, horizon, currency, best_params=best_params_gru
         )
-        model_device = next(model_gru.parameters()).device
-        X_tensor_val = torch.tensor(X_seq_val, dtype=torch.float32).to(model_device)
-
-        logits_gru = model_gru(X_tensor_val).detach().cpu().numpy()
-        preds_gru_classes = np.argmax(logits_gru, axis=1)
-        preds_gru_df = pd.DataFrame({"pred": preds_gru_classes}, index=val_indices)
-        y_gru_df = pd.DataFrame({"target": y_seq_val.flatten()}, index=val_indices)
-        preds_gru_aligned, y_gru_aligned = preds_gru_df.align(
-            y_gru_df, join="inner", axis=0
-        )
-        if len(preds_gru_aligned) == len(val_index):
-            oof_preds["gru"][val_index] = preds_gru_aligned["pred"].values
+        proba_gru, f1_gru = train_and_evaluate_gru_fold(
+            model_gru, X_seq_val, y_seq_val.flatten())
+        if proba_gru.shape[0] == len(val_index):
+            oof_preds["gru"][val_index, :] = proba_gru
         else:
-            oof_preds["gru"][val_index[-len(preds_gru_aligned) :]] = preds_gru_aligned[
-                "pred"
-            ].values
-
-        preds_gru_arr = preds_gru_aligned["pred"].values
-        y_gru_arr = y_gru_aligned["target"].values
-        f1_gru = f1_score(
-            y_gru_arr.astype(int), preds_gru_arr.astype(int), average="weighted"
-        )
-        precision_gru = precision_score(
-            y_gru_arr.astype(int), preds_gru_arr.astype(int), average="weighted"
-        )
-        print(
-            f"Fold {fold+1} GRU F1-score: {f1_gru:.4f}, Precision: {precision_gru:.4f}"
-        )
-        print("Confusion Matrix for GRU:")
-        print(confusion_matrix(y_gru_arr.astype(int), preds_gru_arr.astype(int)))
+            min_len = min(proba_gru.shape[0], len(val_index))
+            oof_preds["gru"][val_index[-min_len:], :] = proba_gru[-min_len:]
         metrics["gru"].append(f1_gru)
-
-        logits_nbeats = model_nbeats(X_tensor_val_nbeats).detach().cpu().numpy()
-        preds_nbeats_classes = np.argmax(logits_nbeats, axis=1)
-        preds_nbeats_df = pd.DataFrame(
-            {"pred": preds_nbeats_classes}, index=val_indices_nbeats
+        # N-BEATS
+        X_seq_nbeats, y_seq_nbeats, _ = transformer_proc_fold.make_nbeats_data(df_processed_fold_val)
+        model_nbeats = train_nbeats(
+            df_processed_fold_train, horizon, currency, best_params=best_params_nbeats
         )
-        y_nbeats_df = pd.DataFrame(
-            {"target": y_seq_val_nbeats.flatten()}, index=val_indices_nbeats
-        )
-        preds_nbeats_aligned, y_nbeats_aligned = preds_nbeats_df.align(
-            y_nbeats_df, join="inner", axis=0
-        )
-        if len(preds_nbeats_aligned) == len(val_index):
-            oof_preds["nbeats"][val_index] = preds_nbeats_aligned["pred"].values
+        proba_nbeats, f1_nbeats = train_and_evaluate_nbeats_fold(
+            model_nbeats, X_seq_nbeats, y_seq_nbeats.flatten())
+        if proba_nbeats.shape[0] == len(val_index):
+            oof_preds["nbeats"][val_index, :] = proba_nbeats
         else:
-            oof_preds["nbeats"][val_index[-len(preds_nbeats_aligned) :]] = (
-                preds_nbeats_aligned["pred"].values
-            )
-
-        preds_nbeats_arr = preds_nbeats_aligned["pred"].values
-        y_nbeats_arr = y_nbeats_aligned["target"].values
-        f1_nbeats = f1_score(
-            y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int), average="weighted"
-        )
-        precision_nbeats = precision_score(
-            y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int), average="weighted"
-        )
-        print(
-            f"Fold {fold+1} N-BEATS F1-score: {f1_nbeats:.4f}, Precision: {precision_nbeats:.4f}"
-        )
-        print("Confusion Matrix for N-BEATS:")
-        print(confusion_matrix(y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int)))
+            min_len = min(proba_nbeats.shape[0], len(val_index))
+            oof_preds["nbeats"][val_index[-min_len:], :] = proba_nbeats[-min_len:]
         metrics["nbeats"].append(f1_nbeats)
-        model_xgb = XGBClassifier(**best_params_xgb)
-        model_xgb.fit(X_train_sel, y_train[target])
-        preds_xgb = model_xgb.predict(X_val_sel)
-        oof_preds["xgb"][val_index] = preds_xgb
-        f1_xgb = f1_score(y_val[target], preds_xgb, average="weighted")
-        precision_xgb = precision_score(y_val[target], preds_xgb, average="weighted")
-        print(
-            f"Fold {fold+1} XGBoost F1-score: {f1_xgb:.4f}, Precision: {precision_xgb:.4f}"
+        # TFT
+        df_fold_train_tft = df_fold_train.copy()
+        df_fold_val_tft = df_fold_val.copy()
+        df_fold_train_tft["series"] = currency.replace("/", "_")
+        df_fold_val_tft["series"] = currency.replace("/", "_")
+        if "time_idx" not in df_fold_train_tft.columns:
+            df_fold_train_tft["time_idx"] = np.arange(len(df_fold_train_tft))
+        if "time_idx" not in df_fold_val_tft.columns:
+            df_fold_val_tft["time_idx"] = np.arange(len(df_fold_val_tft))
+        tft_model = TFTWrapper(epochs=10)
+        tft_model.fit(
+            df_fold_train_tft,
+            target_col=target,
+            time_idx_col="time_idx",
+            group_col="series",
         )
-        print("Confusion Matrix for XGBoost:")
-        print(confusion_matrix(y_val[target], preds_xgb))
-        metrics["xgb"].append(f1_xgb)
-        model_lgb = LGBMClassifier(**best_params_lgb)
-        model_lgb.fit(X_train_sel, y_train[target])
-        preds_lgb = model_lgb.predict(X_val_sel)
-        oof_preds["lgb"][val_index] = preds_lgb
-        f1_lgb = f1_score(y_val[target], preds_lgb, average="weighted")
-        precision_lgb = precision_score(y_val[target], preds_lgb, average="weighted")
-        print(
-            f"Fold {fold+1} LightGBM F1-score: {f1_lgb:.4f}, Precision: {precision_lgb:.4f}"
-        )
-        print("Confusion Matrix for LightGBM:")
-        print(confusion_matrix(y_val[target], preds_lgb))
-        metrics["lgb"].append(f1_lgb)
-        model_cat = CatBoostClassifier(**best_params_cat)
-        model_cat.fit(X_train_sel, y_train[target])
-        preds_cat = model_cat.predict(X_val_sel)
-        oof_preds["catboost"][val_index] = preds_cat
-        f1_cat = f1_score(y_val[target], preds_cat, average="weighted")
-        precision_cat = precision_score(y_val[target], preds_cat, average="weighted")
-        print(
-            f"Fold {fold+1} CatBoost F1-score: {f1_cat:.4f}, Precision: {precision_cat:.4f}"
-        )
-        print("Confusion Matrix for CatBoost:")
-        print(confusion_matrix(y_val[target], preds_cat))
-        metrics["cat"].append(f1_cat)
-
+        proba_tft, f1_tft = train_and_evaluate_tft_fold(
+            tft_model, df_fold_val_tft, y_val[target].values)
+        if proba_tft.shape[0] == len(val_index):
+            oof_preds["tft"][val_index, :] = proba_tft
+        else:
+            min_len = min(proba_tft.shape[0], len(val_index))
+            oof_preds["tft"][val_index[-min_len:], :] = proba_tft[-min_len:]
+        metrics["tft"].append(f1_tft)
         oof_y[val_index] = y_val[target].values.ravel()
 
     for model_name, f1s in metrics.items():
@@ -471,12 +483,13 @@ def train_all_models(
             print(f"Средний F1-score по фолдам ({model_name}): {sum(f1s)/len(f1s):.4f}")
 
     oof_mask = ~np.isnan(oof_y)
-    oof_features_list = [
-        oof_preds[name][oof_mask]
-        for name in oof_preds
-        if isinstance(oof_preds[name], np.ndarray)
-    ]
-    oof_features = np.column_stack(oof_features_list)
+    # oof_features: stacking on probabilities
+    oof_features_list = []
+    for name in oof_preds:
+        if isinstance(oof_preds[name], np.ndarray):
+            # shape (N, C) for each model
+            oof_features_list.append(oof_preds[name][oof_mask, :])
+    oof_features = np.hstack(oof_features_list)
     oof_targets = oof_y[oof_mask].ravel()
 
     print(f"\nОбучение финальных моделей на всех данных до holdout...")

@@ -23,14 +23,11 @@
 - `crypto_analysis/fetching/` — загрузка рыночных и внешних данных (ccxt, yfinance, Fear & Greed Index)
 - `crypto_analysis/preprocess/` — агрегация, расчёт rolling-корреляций, подготовка признаков
 - `crypto_analysis/ml_models/` — модели, обучение, stacking, гиперпараметры, анализ важности
-  - `tft.py` — Temporal Fusion Transformer wrapper
-  - `gru.py` — GRU с attention механизмом
-  - `n_beats.py` — N-BEATS архитектура
-  - `xgb_lgbm_catboost.py` — градиентные бустинги
-  - `stacking.py` — ансамблевые методы
-  - `hyperparams_tuner.py` — автоматический подбор гиперпараметров
-  - `predictions.py` — система прогнозирования
-- `crypto_analysis/models.py` — Django-модели для хранения данных
+- `crypto_analysis/management/commands/` — Django management-команды для пайплайна
+- `data_exports/` — подготовленные агрегированные данные (unified_data_*.csv)
+- `models/` — сохранённые обученные модели
+- `predictions/` — предсказания для всех валют и горизонтов (predictions_*.csv)
+- `backtest_results/` — результаты бэктеста (equity, trades, метрики)
 - `requirements.txt` — зависимости
 - `manage.py` — запуск Django-команд
 
@@ -54,25 +51,31 @@
    ```
    CRYPTOPAIRS=BTC/USDT,ETH/USDT
    ```
-3. **Соберите данные**
-   - Криптовалюты: через команды Django или напрямую через data_fetcher.py
-   - Внешние активы: используйте функцию fetch_and_store_external_assets
-   - Fear & Greed Index: используйте fetch_and_store_fear_greed_index
-4. **Рассчитайте индикаторы**
-   ```bash
-   python manage.py calculate_indicators
-   ```
-5. **Постройте unified dataframe**
-   - Используйте build_unified_dataframe из data_aggregator.py
-   - Автоматически создаются специальные колонки для TFT (time_idx, series)
-6. **Обучите модели**
-   - Через train_models.py или management command
-   - Поддерживаются XGBoost, LightGBM, CatBoost, GRU (attention), N-BEATS, TFT, stacking
-   - TFT обучается в cross-validation с меньшим количеством эпох, затем финальная модель с большим количеством
-7. **Подберите гиперпараметры (опционально)**
-   - Используйте optuna_xgb_tune и аналоги для других моделей
-8. **Анализируйте важность признаков**
-   - plot_feature_importance, permutation_importance_pytorch, plot_attention_weights, plot_stacking_meta_weights
+
+3. **Полный пайплайн (3 шага):**
+   
+   1. **Подготовка данных**
+      ```bash
+      python manage.py prepare_data
+      ```
+      - Сырые данные скачиваются, рассчитываются индикаторы, агрегируются в `data_exports/unified_data_*.csv`.
+   2. **Обучение моделей**
+      ```bash
+      python manage.py train_models
+      ```
+      - Модели обучаются на подготовленных данных, сохраняются в папку `models/`.
+   3. **Создание предсказаний**
+      ```bash
+      python manage.py make_predictions
+      ```
+      - Для каждой валюты и горизонта создаются файлы с предсказаниями в папке `predictions/`.
+
+4. **Бэктест (walk-forward анализ)**
+   - Запустите скрипт `backtest.py`:
+     ```bash
+     python crypto_analysis/ml_models/backtest.py
+     ```
+   - Результаты (equity curve, сделки) сохраняются в папку `backtest_results/`.
 
 ---
 
@@ -95,6 +98,14 @@
 - Комбинирует все модели для улучшения точности
 - Автоматический подбор весов мета-модели
 - Анализ вклада каждой модели
+
+---
+
+## Структура хранения результатов
+- **data_exports/** — подготовленные агрегированные данные (unified_data_*.csv)
+- **models/** — обученные модели
+- **predictions/** — предсказания для всех валют и горизонтов (predictions_*.csv)
+- **backtest_results/** — результаты бэктеста (equity, trades, метрики)
 
 ---
 

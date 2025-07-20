@@ -12,6 +12,7 @@ import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import mean_squared_error
+from sklearn.metrics import log_loss
 from crypto_analysis.ml_models.gru import train_gru_model
 from crypto_analysis.ml_models.n_beats import train_nbeats_model
 from sklearn.model_selection import train_test_split
@@ -277,7 +278,7 @@ def get_best_params(
             )
 
         tscv = TimeSeriesSplit(n_splits=cv)
-        mse_scores = []
+        loss_scores = []
 
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
@@ -292,23 +293,24 @@ def get_best_params(
                 object_cols = X_val.select_dtypes(include="object").columns
                 if len(object_cols) > 0:
                     X_val.loc[:, object_cols] = X_val[object_cols].astype("category")
-                y_pred = model.predict(xgb.DMatrix(X_val, enable_categorical=True))
+                y_pred_proba = model.predict(xgb.DMatrix(X_val, enable_categorical=True))
             elif "lgb" in model_desc:
-                y_pred = model.predict(X_val.values)
+                y_pred_proba = model.predict(X_val.values)
             elif "catboost" in model_desc:
-                y_pred = model.predict(X_val)
+                y_pred_proba = model.predict_proba(X_val)
 
-            mse = mean_squared_error(y_val, y_pred)
-            mse_scores.append(mse)
-
-            trial.report(mse, i)
+            # Для классификации считаем log_loss
+            # y_val должен быть 1D с integer метками классов
+            loss = log_loss(y_val, y_pred_proba)
+            loss_scores.append(loss)
+            trial.report(loss, i)
             if trial.should_prune():
                 raise optuna.TrialPruned()
 
             del model
             gc.collect()
 
-        return np.mean(mse_scores) if mse_scores else float("inf")
+        return np.mean(loss_scores) if loss_scores else float("inf")
 
     study = optuna.create_study(
         direction="minimize",

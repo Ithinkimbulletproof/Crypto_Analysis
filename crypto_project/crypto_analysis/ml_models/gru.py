@@ -139,7 +139,6 @@ def train_gru_model(
             output = model(X_batch)
             if y_batch.dtype != torch.long:
                 y_batch = y_batch.long()
-            output = output.squeeze()
             loss = criterion(output, y_batch)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -155,7 +154,6 @@ def train_gru_model(
                 output = model(X_batch)
                 if y_batch.dtype != torch.long:
                     y_batch = y_batch.long()
-                output = output.squeeze()
                 loss = criterion(output, y_batch)
                 val_loss += loss.item()
 
