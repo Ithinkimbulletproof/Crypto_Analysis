@@ -9,8 +9,7 @@ from catboost import CatBoostRegressor
 import torch
 import torch.nn.functional as F
 import joblib
-from crypto_analysis.ml_models.gru import GRUModel
-from crypto_analysis.ml_models.n_beats import NBEATSModel
+from crypto_analysis.ml_models.gru_nbeats_tft import GRUModel, NBEATSModel
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 from sklearn.linear_model import LogisticRegression
 
@@ -80,8 +79,9 @@ def load_model(name, currency):
     return model
 
 
-def load_all_models(currency):
-    horizons = ["1h", "24h"]
+def load_all_models(currency, horizons=None):
+    if horizons is None:
+        horizons = ["1h", "24h"]
     models = {}
     for horizon in horizons:
         base_model_names = [
@@ -93,10 +93,8 @@ def load_all_models(currency):
             f"tft_{horizon}",
         ]
         stacking_name = f"stacking_{horizon}"
-
         base_models = {name: load_model(name, currency) for name in base_model_names}
         stacking_model = load_model(stacking_name, currency)
-
         models[horizon] = {"base_models": base_models, "stacking_model": stacking_model}
     return models
 
@@ -136,7 +134,7 @@ def predict_nbeats(model, X):
     return pred
 
 
-def predict_tft(model, df):
+def predict_tft(model, df, currency):
     df_prepared = df.copy()
     if "date" in df_prepared.columns:
         df_prepared["time_idx"] = (df_prepared["date"].astype(int) // 10**9).rank(
@@ -144,14 +142,14 @@ def predict_tft(model, df):
         ).astype(int) - 1
     else:
         df_prepared["time_idx"] = np.arange(len(df_prepared))
-    df_prepared["series"] = df_prepared.get("series", "BTC_USDT")
+    df_prepared["series"] = df_prepared.get("series", currency)
 
     encoder_data = df_prepared.iloc[-model.max_encoder_length :]
     pred = model.predict(encoder_data)
     return pred[0] if isinstance(pred, (list, np.ndarray)) else pred
 
 
-def train_confidence_calibrator(currency, error_threshold=None):
+def train_confidence_calibrator(currency, percentile=0.75):
     hist_path = os.path.join("latest_predictions", f"history_{currency}.csv")
     if not os.path.exists(hist_path):
         print(f"Нет истории для калибровки confidence по {currency}")
@@ -166,10 +164,9 @@ def train_confidence_calibrator(currency, error_threshold=None):
             df[std_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
         df[range_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
         df[f"error_{horizon}"] = abs(df[pred_col] - df[true_col])
-        if error_threshold is None:
-            threshold = df[f"error_{horizon}"].median()
-        else:
-            threshold = error_threshold
+        
+        threshold = df[f"error_{horizon}"].quantile(percentile)
+        
         df[f"big_error_{horizon}"] = (df[f"error_{horizon}"] > threshold).astype(int)
         X = df[[std_col, range_col]].values
         y = df[f"big_error_{horizon}"]
@@ -192,53 +189,57 @@ def calibrated_confidence(currency, horizon, std, range_):
     return 1 - proba
 
 
-def make_predictions(window, lookback=24, as_of_date=None):
+def load_transformer(currency, horizon, model_type):
+    path = os.path.join(MODEL_DIR, f"transformer_{model_type}_{currency}_{horizon}.joblib")
+    if not os.path.exists(path):
+        path = os.path.join(MODEL_DIR, f"transformer_seq_{currency}_{horizon}.joblib")
+    return DataTransformer.load(path)
+
+
+def make_predictions(window, lookback=24, as_of_date=None, horizons=None, currency=None):
     new_data = window.copy()
-    new_data_std = window.copy()
     if len(new_data) < lookback:
         raise ValueError("Недостаточно данных для предсказания")
-    models = load_all_models(new_data["series"].iloc[0].replace("/", "_"))
+    if currency is None:
+        currency = new_data["series"].iloc[0].replace("/", "_")
+    models = load_all_models(currency, horizons)
     last_index = len(new_data) - 1
     last_date = new_data["date"][last_index]
     current_price = new_data["close_price"][last_index]
+    if horizons is None:
+        horizons = ["1h", "24h"]
     results = {}
-    for horizon in ["1h", "24h"]:
-        # --- НАЧАЛО ИЗМЕНЕНИЙ ---
-        # Создаем и обучаем трансформеры на текущем окне window
-        transformer_seq = DataTransformer(lookback=lookback, target_horizon=horizon, standardize=True)
-        transformer_seq.fit(window)
-        X_gru_last, feature_cols_gru = transformer_seq.make_gru_pred_data(new_data_std)
-        X_nbeats_last, feature_cols_nbeats = transformer_seq.make_nbeats_pred_data(new_data_std)
-        # Для деревьев - без стандартизации
-        transformer_xgb = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
-        transformer_xgb.fit(window)
-        transformer_lgb = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
-        transformer_lgb.fit(window)
-        transformer_cat = DataTransformer(standardize=False, lookback=lookback, target_horizon=horizon)
-        transformer_cat.fit(window)
-        # --- КОНЕЦ ИЗМЕНЕНИЙ ---
+    for horizon in horizons:
+        transformer_seq = load_transformer(currency, horizon, "seq")
+        transformer_xgb = load_transformer(currency, horizon, "xgb")
+        transformer_lgb = load_transformer(currency, horizon, "lgb")
+        transformer_cat = load_transformer(currency, horizon, "catboost")
+
+        new_data_std = transformer_seq.transform(new_data.copy())
+
+        X_tree_data = new_data
+
+        X_gru_last, _ = transformer_seq.make_gru_pred_data(new_data_std)
+        X_nbeats_last, _ = transformer_seq.make_nbeats_pred_data(new_data_std)
         X_tree_last = {}
-        if isinstance(new_data, pd.DataFrame):
-            last_idx = new_data.index[-1]
-            default_index = new_data.index
-        else:
-            last_idx = len(new_data) - 1
-            default_index = pd.RangeIndex(len(new_data))
+        
+        last_idx = X_tree_data.index[-1]
+
         for name, transformer in zip(
             ["xgb", "lgb", "catboost"],
             [transformer_xgb, transformer_lgb, transformer_cat],
         ):
-            X_tmp = transformer.transform(new_data.copy())
+            X_tmp = transformer.transform(X_tree_data.copy())
             if not isinstance(X_tmp, pd.DataFrame):
                 if hasattr(X_tmp, "toarray"):
                     X_tmp = pd.DataFrame(
                         X_tmp.toarray(),
                         columns=transformer.feature_cols_,
-                        index=default_index,
+                        index=X_tree_data.index,
                     )
                 else:
                     X_tmp = pd.DataFrame(
-                        X_tmp, columns=transformer.feature_cols_, index=default_index
+                        X_tmp, columns=transformer.feature_cols_, index=X_tree_data.index
                     )
             for col in transformer.feature_cols_:
                 if col not in X_tmp.columns:
@@ -249,30 +250,33 @@ def make_predictions(window, lookback=24, as_of_date=None):
             else:
                 X_tree_last[name] = X_tmp.iloc[[-1]]
         base_preds_proba = []
-        pred_xgb_proba = base_models[f"xgb_{horizon}"].predict_proba(X_tree_last["xgb"])
+        pred_xgb_proba = models[horizon]["base_models"][f"xgb_{horizon}"].predict_proba(X_tree_last["xgb"])
         base_preds_proba.append(pred_xgb_proba[0])
-        pred_lgb_proba = base_models[f"lgb_{horizon}"].predict_proba(X_tree_last["lgb"])
+        pred_lgb_proba = models[horizon]["base_models"][f"lgb_{horizon}"].predict_proba(X_tree_last["lgb"])
         base_preds_proba.append(pred_lgb_proba[0])
-        pred_cat_proba = base_models[f"catboost_{horizon}"].predict_proba(
+        pred_cat_proba = models[horizon]["base_models"][f"catboost_{horizon}"].predict_proba(
             X_tree_last["catboost"]
         )
         base_preds_proba.append(pred_cat_proba[0])
+
         X_gru_tensor = torch.tensor(X_gru_last[-1:], dtype=torch.float32)
-        model_gru = base_models[f"gru_{horizon}"]
+        model_gru = models[horizon]["base_models"][f"gru_{horizon}"]
         model_gru.eval()
         with torch.no_grad():
             out_gru = model_gru(X_gru_tensor)
             proba_gru = F.softmax(torch.tensor(out_gru), dim=-1).cpu().numpy()[0]
         base_preds_proba.append(proba_gru)
+
         X_nbeats_tensor = torch.tensor(X_nbeats_last[-1:], dtype=torch.float32)
-        model_nbeats = base_models[f"nbeats_{horizon}"]
+        model_nbeats = models[horizon]["base_models"][f"nbeats_{horizon}"]
         model_nbeats.eval()
         with torch.no_grad():
             out_nbeats = model_nbeats(X_nbeats_tensor)
             proba_nbeats = F.softmax(torch.tensor(out_nbeats), dim=-1).cpu().numpy()[0]
         base_preds_proba.append(proba_nbeats)
-        tft_model = base_models[f"tft_{horizon}"]
-        new_data_tft = new_data.copy()
+
+        tft_model = models[horizon]["base_models"][f"tft_{horizon}"]
+        new_data_tft = new_data_std.copy()
         new_data_tft["time_idx"] = (
             pd.to_datetime(new_data_tft["date"], unit="s").astype(int) // 10**9
         ).rank(method="dense").astype(int) - 1
@@ -289,7 +293,7 @@ def make_predictions(window, lookback=24, as_of_date=None):
             )
         base_preds_proba.append(proba_tft)
         stacking_input = np.array(base_preds_proba).reshape(1, -1)
-        stacking_proba = stacking_model.predict_proba(stacking_input)[0]
+        stacking_proba = models[horizon]["stacking_model"].predict_proba(stacking_input)[0]
         avg_proba = stacking_proba
         confidence_threshold = 0.70
         signal = "HOLD"
@@ -330,7 +334,7 @@ def run_predictions(lookback=24):
             print(f"Запуск предсказаний для {currency}...")
             new_data = load_latest_data(currency, standardized=False, as_of_date=None)
             make_predictions(new_data, lookback)
-            train_confidence_calibrator(currency)
+            train_confidence_calibrator(currency, percentile=0.75)
         except Exception as e:
             print(f"Ошибка при обработке {currency}: {str(e)}")
 

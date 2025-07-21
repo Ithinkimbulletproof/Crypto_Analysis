@@ -1,7 +1,5 @@
-import os
 import pandas as pd
 import warnings
-from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
 from sklearn.model_selection import TimeSeriesSplit
 from xgboost import XGBClassifier
@@ -16,16 +14,12 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params_gru,
     get_best_params_nbeats,
 )
-from crypto_analysis.ml_models.gru import train_gru_model
-from crypto_analysis.ml_models.n_beats import train_nbeats_model
-from crypto_analysis.ml_models.tft import TFTWrapper
+from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model, train_nbeats_model, TFTWrapper
 import random
 import numpy as np
 import torch
-from sklearn.linear_model import LinearRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import mean_squared_error
-from sklearn.metrics import f1_score, precision_score, confusion_matrix
+from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
 from scipy.special import softmax
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -235,13 +229,21 @@ def train_all_models(
     df_processed_raw["target"] = np.select(conditions, choices, default=0)
     df_processed_raw = df_processed_raw.dropna(subset=["target"])
 
-    holdout_size = int(0.1 * len(df_raw))
-    if holdout_size < 1:
-        holdout_size = 1
+    holdout_size = max(int(0.15 * len(df_raw)), 200)
+    if holdout_size >= len(df_raw):
+        holdout_size = int(0.1 * len(df_raw))
+        print(f"Warning: Not enough data for holdout size. Falling back to 10% ({holdout_size} samples).")
+
     df_train_raw = df_raw.iloc[:-holdout_size]
     df_holdout_raw = df_raw.iloc[-holdout_size:]
     df_processed_train_raw = df_processed_raw.iloc[:-holdout_size]
     df_processed_holdout_raw = df_processed_raw.iloc[-holdout_size:]
+
+    MIN_DATA_POINTS_FOR_NN = 5000
+    train_nn_models = True
+    if len(df_train_raw) < MIN_DATA_POINTS_FOR_NN:
+        print(f"Предупреждение: для {currency} недостаточно данных ({len(df_train_raw)} записей). Нейросетевые модели будут пропущены.")
+        train_nn_models = False
 
     transformer = DataTransformer(standardize=False)
     df_train = transformer.fit_transform(df_train_raw.copy())
@@ -301,21 +303,32 @@ def train_all_models(
         currency,
         f"catboost_{horizon}",
     )
-    print(f"🔍 Подбор гиперпараметров для GRU...")
-    best_params_gru = get_best_params_gru(
-        df_processed_train_seq, 24, horizon, currency, f"gru_{horizon}"
-    )
-    print(f"🔍 Подбор гиперпараметров для N-BEATS...")
-    best_params_nbeats = get_best_params_nbeats(
-        df_processed_train_seq, 24, horizon, currency, f"nbeats_{horizon}"
-    )
+    if train_nn_models:
+        print(f"🔍 Подбор гиперпараметров для GRU...")
+        best_params_gru = get_best_params_gru(
+            df_processed_train_seq, 24, horizon, currency, f"gru_{horizon}"
+        )
+        print(f"🔍 Подбор гиперпараметров для N-BEATS...")
+        best_params_nbeats = get_best_params_nbeats(
+            df_processed_train_seq, 24, horizon, currency, f"nbeats_{horizon}"
+        )
+    else:
+        best_params_gru = None
+        best_params_nbeats = None
+
 
     tscv = TimeSeriesSplit(n_splits=5)
-    metrics = {"xgb": [], "lgb": [], "cat": [], "gru": [], "nbeats": [], "tft": []}
+    metrics = {"xgb": [], "lgb": [], "cat": []}
+    if train_nn_models:
+        metrics.update({"gru": [], "nbeats": [], "tft": []})
 
+
+    oof_preds_models = ["xgb", "lgb", "catboost"]
+    if train_nn_models:
+        oof_preds_models.extend(["gru", "nbeats", "tft"])
     oof_preds = {
         name: np.full((len(X_all), 3), np.nan)
-        for name in ["xgb", "lgb", "catboost", "gru", "nbeats", "tft"]
+        for name in oof_preds_models
     }
     oof_y = np.full(len(X_all), np.nan)
 
@@ -357,9 +370,7 @@ def train_all_models(
             df_processed_fold_val
         )
         val_indices = df_processed_fold_val.index[transformer_proc_fold.lookback :]
-        import torch
 
-        # --- REFAC: UNIVERSAL TRAIN/EVAL FOLD FUNCTIONS ---
         def train_and_evaluate_tree_fold(model_name, model_class, params, X_train, y_train, X_val, y_val):
             model = model_class(**params)
             model.fit(X_train, y_train)
@@ -367,7 +378,8 @@ def train_all_models(
             preds = np.argmax(proba, axis=1)
             f1 = f1_score(y_val, preds, average="weighted")
             precision = precision_score(y_val, preds, average="weighted")
-            print(f"Fold results for {model_name}: F1={f1:.4f}, Precision={precision:.4f}")
+            recall = recall_score(y_val, preds, average="weighted")
+            print(f"Fold results for {model_name}: F1={f1:.4f}, Precision={precision:.4f}, Recall={recall:.4f}")
             print("Confusion Matrix for", model_name)
             print(confusion_matrix(y_val, preds))
             return proba, f1
@@ -379,7 +391,8 @@ def train_all_models(
             preds = np.argmax(proba, axis=1)
             f1 = f1_score(y_val, preds, average="weighted")
             precision = precision_score(y_val, preds, average="weighted")
-            print(f"Fold results for GRU: F1={f1:.4f}, Precision={precision:.4f}")
+            recall = recall_score(y_val, preds, average="weighted")
+            print(f"Fold results for GRU: F1={f1:.4f}, Precision={precision:.4f}, Recall={recall:.4f}")
             print("Confusion Matrix for GRU")
             print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
             return proba, f1
@@ -391,7 +404,8 @@ def train_all_models(
             preds = np.argmax(proba, axis=1)
             f1 = f1_score(y_val, preds, average="weighted")
             precision = precision_score(y_val, preds, average="weighted")
-            print(f"Fold results for N-BEATS: F1={f1:.4f}, Precision={precision:.4f}")
+            recall = recall_score(y_val, preds, average="weighted")
+            print(f"Fold results for N-BEATS: F1={f1:.4f}, Precision={precision:.4f}, Recall={recall:.4f}")
             print("Confusion Matrix for N-BEATS")
             print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
             return proba, f1
@@ -406,11 +420,11 @@ def train_all_models(
             preds = np.argmax(proba, axis=1)
             f1 = f1_score(y_val, preds, average="weighted")
             precision = precision_score(y_val, preds, average="weighted")
-            print(f"Fold results for TFT: F1={f1:.4f}, Precision={precision:.4f}")
+            recall = recall_score(y_val, preds, average="weighted")
+            print(f"Fold results for TFT: F1={f1:.4f}, Precision={precision:.4f}, Recall={recall:.4f}")
             print("Confusion Matrix for TFT")
             print(confusion_matrix(y_val[:len(preds)].astype(int), preds.astype(int)))
             return proba, f1
-        # --- END REFAC ---
 
         # XGB
         proba_xgb, f1_xgb = train_and_evaluate_tree_fold(
@@ -427,55 +441,57 @@ def train_all_models(
             "CatBoost", CatBoostClassifier, best_params_cat, X_train_sel, y_train[target], X_val_sel, y_val[target])
         oof_preds["catboost"][val_index, :] = proba_cat
         metrics["cat"].append(f1_cat)
-        # GRU
-        model_gru = train_gru(
-            df_processed_fold_train, horizon, currency, best_params=best_params_gru
-        )
-        proba_gru, f1_gru = train_and_evaluate_gru_fold(
-            model_gru, X_seq_val, y_seq_val.flatten())
-        if proba_gru.shape[0] == len(val_index):
-            oof_preds["gru"][val_index, :] = proba_gru
-        else:
-            min_len = min(proba_gru.shape[0], len(val_index))
-            oof_preds["gru"][val_index[-min_len:], :] = proba_gru[-min_len:]
-        metrics["gru"].append(f1_gru)
-        # N-BEATS
-        X_seq_nbeats, y_seq_nbeats, _ = transformer_proc_fold.make_nbeats_data(df_processed_fold_val)
-        model_nbeats = train_nbeats(
-            df_processed_fold_train, horizon, currency, best_params=best_params_nbeats
-        )
-        proba_nbeats, f1_nbeats = train_and_evaluate_nbeats_fold(
-            model_nbeats, X_seq_nbeats, y_seq_nbeats.flatten())
-        if proba_nbeats.shape[0] == len(val_index):
-            oof_preds["nbeats"][val_index, :] = proba_nbeats
-        else:
-            min_len = min(proba_nbeats.shape[0], len(val_index))
-            oof_preds["nbeats"][val_index[-min_len:], :] = proba_nbeats[-min_len:]
-        metrics["nbeats"].append(f1_nbeats)
-        # TFT
-        df_fold_train_tft = df_fold_train.copy()
-        df_fold_val_tft = df_fold_val.copy()
-        df_fold_train_tft["series"] = currency.replace("/", "_")
-        df_fold_val_tft["series"] = currency.replace("/", "_")
-        if "time_idx" not in df_fold_train_tft.columns:
-            df_fold_train_tft["time_idx"] = np.arange(len(df_fold_train_tft))
-        if "time_idx" not in df_fold_val_tft.columns:
-            df_fold_val_tft["time_idx"] = np.arange(len(df_fold_val_tft))
-        tft_model = TFTWrapper(epochs=10)
-        tft_model.fit(
-            df_fold_train_tft,
-            target_col=target,
-            time_idx_col="time_idx",
-            group_col="series",
-        )
-        proba_tft, f1_tft = train_and_evaluate_tft_fold(
-            tft_model, df_fold_val_tft, y_val[target].values)
-        if proba_tft.shape[0] == len(val_index):
-            oof_preds["tft"][val_index, :] = proba_tft
-        else:
-            min_len = min(proba_tft.shape[0], len(val_index))
-            oof_preds["tft"][val_index[-min_len:], :] = proba_tft[-min_len:]
-        metrics["tft"].append(f1_tft)
+
+        if train_nn_models:
+            # GRU
+            model_gru = train_gru(
+                df_processed_fold_train, horizon, currency, best_params=best_params_gru
+            )
+            proba_gru, f1_gru = train_and_evaluate_gru_fold(
+                model_gru, X_seq_val, y_seq_val.flatten())
+            if proba_gru.shape[0] == len(val_index):
+                oof_preds["gru"][val_index, :] = proba_gru
+            else:
+                min_len = min(proba_gru.shape[0], len(val_index))
+                oof_preds["gru"][val_index[-min_len:], :] = proba_gru[-min_len:]
+            metrics["gru"].append(f1_gru)
+            # N-BEATS
+            X_seq_nbeats, y_seq_nbeats, _ = transformer_proc_fold.make_nbeats_data(df_processed_fold_val)
+            model_nbeats = train_nbeats(
+                df_processed_fold_train, horizon, currency, best_params=best_params_nbeats
+            )
+            proba_nbeats, f1_nbeats = train_and_evaluate_nbeats_fold(
+                model_nbeats, X_seq_nbeats, y_seq_nbeats.flatten())
+            if proba_nbeats.shape[0] == len(val_index):
+                oof_preds["nbeats"][val_index, :] = proba_nbeats
+            else:
+                min_len = min(proba_nbeats.shape[0], len(val_index))
+                oof_preds["nbeats"][val_index[-min_len:], :] = proba_nbeats[-min_len:]
+            metrics["nbeats"].append(f1_nbeats)
+            # TFT
+            df_fold_train_tft = df_fold_train.copy()
+            df_fold_val_tft = df_fold_val.copy()
+            df_fold_train_tft["series"] = currency.replace("/", "_")
+            df_fold_val_tft["series"] = currency.replace("/", "_")
+            if "time_idx" not in df_fold_train_tft.columns:
+                df_fold_train_tft["time_idx"] = np.arange(len(df_fold_train_tft))
+            if "time_idx" not in df_fold_val_tft.columns:
+                df_fold_val_tft["time_idx"] = np.arange(len(df_fold_val_tft))
+            tft_model = TFTWrapper(epochs=10)
+            tft_model.fit(
+                df_fold_train_tft,
+                target_col=target,
+                time_idx_col="time_idx",
+                group_col="series",
+            )
+            proba_tft, f1_tft = train_and_evaluate_tft_fold(
+                tft_model, df_fold_val_tft, y_val[target].values)
+            if proba_tft.shape[0] == len(val_index):
+                oof_preds["tft"][val_index, :] = proba_tft
+            else:
+                min_len = min(proba_tft.shape[0], len(val_index))
+                oof_preds["tft"][val_index[-min_len:], :] = proba_tft[-min_len:]
+            metrics["tft"].append(f1_tft)
         oof_y[val_index] = y_val[target].values.ravel()
 
     for model_name, f1s in metrics.items():
@@ -483,11 +499,9 @@ def train_all_models(
             print(f"Средний F1-score по фолдам ({model_name}): {sum(f1s)/len(f1s):.4f}")
 
     oof_mask = ~np.isnan(oof_y)
-    # oof_features: stacking on probabilities
     oof_features_list = []
     for name in oof_preds:
         if isinstance(oof_preds[name], np.ndarray):
-            # shape (N, C) for each model
             oof_features_list.append(oof_preds[name][oof_mask, :])
     oof_features = np.hstack(oof_features_list)
     oof_targets = oof_y[oof_mask].ravel()
@@ -508,30 +522,35 @@ def train_all_models(
     transformer.save(f"models/transformer_xgb_{currency}_{horizon}.joblib")
     transformer.save(f"models/transformer_lgb_{currency}_{horizon}.joblib")
     transformer.save(f"models/transformer_catboost_{currency}_{horizon}.joblib")
-    model_gru_all = train_gru(
-        df_processed_train_final, horizon, currency, best_params=best_params_gru
-    )
-    model_nbeats_all = train_nbeats(
-        df_processed_train_final, horizon, currency, best_params=best_params_nbeats
-    )
-    print("Обучение финальной TFT модели...")
-    df_train_final_tft = df_train_final.copy()
-    df_train_final_tft["series"] = currency.replace("/", "_")
-    model_tft_all = TFTWrapper(epochs=30)
-    model_tft_all.fit(
-        df_train_final_tft,
-        target_col=target,
-        time_idx_col="time_idx",
-        group_col="series",
-    )
+    
     base_models = {
         "xgb": model_xgb_all,
         "lgb": model_lgb_all,
         "catboost": model_cat_all,
-        "gru": model_gru_all,
-        "nbeats": model_nbeats_all,
-        "tft": model_tft_all,
     }
+    
+    if train_nn_models:
+        model_gru_all = train_gru(
+            df_processed_train_final, horizon, currency, best_params=best_params_gru
+        )
+        model_nbeats_all = train_nbeats(
+            df_processed_train_final, horizon, currency, best_params=best_params_nbeats
+        )
+        print("Обучение финальной TFT модели...")
+        df_train_final_tft = df_train_final.copy()
+        df_train_final_tft["series"] = currency.replace("/", "_")
+        model_tft_all = TFTWrapper(epochs=30)
+        model_tft_all.fit(
+            df_train_final_tft,
+            target_col=target,
+            time_idx_col="time_idx",
+            group_col="series",
+        )
+        base_models.update({
+            "gru": model_gru_all,
+            "nbeats": model_nbeats_all,
+            "tft": model_tft_all,
+        })
 
     print(f"6️⃣ Обучение стекинг-модели для {currency}, горизонт {horizon}...")
     meta_model = LogisticRegression(max_iter=1000)
@@ -560,30 +579,31 @@ def train_all_models(
         currency=currency,
         data={"unified": df_unified},
     )
-    print(f"Сохранение GRU ({horizon})...")
-    save_model_with_metadata(
-        model_gru_all,
-        name=f"gru_{horizon}",
-        currency=currency,
-        data={"processed": df_processed},
-        model_type="pytorch",
-    )
-    print(f"Сохранение N-BEATS ({horizon})...")
-    save_model_with_metadata(
-        model_nbeats_all,
-        name=f"nbeats_{horizon}",
-        currency=currency,
-        data={"processed": df_processed},
-        model_type="pytorch",
-    )
-    print(f"Сохранение TFT ({horizon})...")
-    save_model_with_metadata(
-        model_tft_all,
-        name=f"tft_{horizon}",
-        currency=currency,
-        data={"unified": df_unified},
-        model_type="pytorch_forecasting",
-    )
+    if train_nn_models:
+        print(f"Сохранение GRU ({horizon})...")
+        save_model_with_metadata(
+            model_gru_all,
+            name=f"gru_{horizon}",
+            currency=currency,
+            data={"processed": df_processed},
+            model_type="pytorch",
+        )
+        print(f"Сохранение N-BEATS ({horizon})...")
+        save_model_with_metadata(
+            model_nbeats_all,
+            name=f"nbeats_{horizon}",
+            currency=currency,
+            data={"processed": df_processed},
+            model_type="pytorch",
+        )
+        print(f"Сохранение TFT ({horizon})...")
+        save_model_with_metadata(
+            model_tft_all,
+            name=f"tft_{horizon}",
+            currency=currency,
+            data={"unified": df_unified},
+            model_type="pytorch_forecasting",
+        )
     print(f"Сохранение стекинг-модели ({horizon})...")
     save_model_with_metadata(
         meta_model,
@@ -597,110 +617,133 @@ def train_all_models(
     print(f"\n📈 Финальная оценка моделей на holdout-наборе ({holdout_size} записей):")
     X_holdout_sel = X_holdout[selected_features_final]
 
-    preds_xgb = model_xgb_all.predict(X_holdout_sel)
+    proba_xgb = model_xgb_all.predict_proba(X_holdout_sel)
+    preds_xgb = np.argmax(proba_xgb, axis=1)
     f1_xgb = f1_score(y_holdout[target], preds_xgb, average="weighted")
     precision_xgb = precision_score(y_holdout[target], preds_xgb, average="weighted")
-    print(f"Holdout XGBoost F1-score: {f1_xgb:.4f}, Precision: {precision_xgb:.4f}")
+    recall_xgb = recall_score(y_holdout[target], preds_xgb, average="weighted")
+    roc_auc_xgb = roc_auc_score(y_holdout[target], proba_xgb, multi_class='ovr', average='weighted')
+    print(f"Holdout XGBoost -> F1: {f1_xgb:.4f}, Precision: {precision_xgb:.4f}, Recall: {recall_xgb:.4f}, ROC-AUC: {roc_auc_xgb:.4f}")
     print("Confusion Matrix for XGBoost on holdout:")
     print(confusion_matrix(y_holdout[target], preds_xgb))
 
-    preds_lgb = model_lgb_all.predict(X_holdout_sel)
+    proba_lgb = model_lgb_all.predict_proba(X_holdout_sel)
+    preds_lgb = np.argmax(proba_lgb, axis=1)
     f1_lgb = f1_score(y_holdout[target], preds_lgb, average="weighted")
     precision_lgb = precision_score(y_holdout[target], preds_lgb, average="weighted")
-    print(f"Holdout LightGBM F1-score: {f1_lgb:.4f}, Precision: {precision_lgb:.4f}")
+    recall_lgb = recall_score(y_holdout[target], preds_lgb, average="weighted")
+    roc_auc_lgb = roc_auc_score(y_holdout[target], proba_lgb, multi_class='ovr', average='weighted')
+    print(f"Holdout LightGBM -> F1: {f1_lgb:.4f}, Precision: {precision_lgb:.4f}, Recall: {recall_lgb:.4f}, ROC-AUC: {roc_auc_lgb:.4f}")
     print("Confusion Matrix for LightGBM on holdout:")
     print(confusion_matrix(y_holdout[target], preds_lgb))
 
-    preds_cat = model_cat_all.predict(X_holdout_sel)
+    proba_cat = model_cat_all.predict_proba(X_holdout_sel)
+    preds_cat = np.argmax(proba_cat, axis=1)
     f1_cat = f1_score(y_holdout[target], preds_cat, average="weighted")
     precision_cat = precision_score(y_holdout[target], preds_cat, average="weighted")
-    print(f"Holdout CatBoost F1-score: {f1_cat:.4f}, Precision: {precision_cat:.4f}")
+    recall_cat = recall_score(y_holdout[target], preds_cat, average="weighted")
+    roc_auc_cat = roc_auc_score(y_holdout[target], proba_cat, multi_class='ovr', average='weighted')
+    print(f"Holdout CatBoost -> F1: {f1_cat:.4f}, Precision: {precision_cat:.4f}, Recall: {recall_cat:.4f}, ROC-AUC: {roc_auc_cat:.4f}")
     print("Confusion Matrix for CatBoost on holdout:")
     print(confusion_matrix(y_holdout[target], preds_cat))
 
-    X_gru_holdout, y_gru_holdout, _ = transformer_seq.make_gru_data(
-        df_processed_holdout_seq
-    )
-    holdout_indices = df_processed_holdout_seq.index[transformer_seq.lookback :]
-    import torch
+    if train_nn_models:
+        X_gru_holdout, y_gru_holdout, _ = transformer_seq.make_gru_data(
+            df_processed_holdout_seq
+        )
+        holdout_indices = df_processed_holdout_seq.index[transformer_seq.lookback :]
+        import torch
 
-    model_device = next(model_gru_all.parameters()).device
-    X_tensor_gru_holdout = torch.tensor(X_gru_holdout, dtype=torch.float32).to(
-        model_device
-    )
+        model_device = next(model_gru_all.parameters()).device
+        X_tensor_gru_holdout = torch.tensor(X_gru_holdout, dtype=torch.float32).to(
+            model_device
+        )
 
-    logits_gru = model_gru_all(X_tensor_gru_holdout).detach().cpu().numpy()
-    preds_gru_classes = np.argmax(logits_gru, axis=1)
-    preds_gru_df = pd.DataFrame({"pred": preds_gru_classes}, index=holdout_indices)
-    y_gru_df = pd.DataFrame({"target": y_gru_holdout.flatten()}, index=holdout_indices)
-    preds_gru_aligned, y_gru_aligned = preds_gru_df.align(
-        y_gru_df, join="inner", axis=0
-    )
+        logits_gru = model_gru_all(X_tensor_gru_holdout).detach().cpu().numpy()
+        proba_gru = softmax(logits_gru, axis=1)
+        preds_gru_classes = np.argmax(logits_gru, axis=1)
 
-    preds_gru_arr = preds_gru_aligned["pred"].values
-    y_gru_arr = y_gru_aligned["target"].values
-    f1_gru = f1_score(
-        y_gru_arr.astype(int), preds_gru_classes.astype(int), average="weighted"
-    )
-    precision_gru = precision_score(
-        y_gru_arr.astype(int), preds_gru_classes.astype(int), average="weighted"
-    )
-    print(f"Holdout GRU F1-score: {f1_gru:.4f}, Precision: {precision_gru:.4f}")
-    print("Confusion Matrix for GRU on holdout:")
-    print(confusion_matrix(y_gru_arr.astype(int), preds_gru_classes.astype(int)))
+        preds_gru_df = pd.DataFrame({"pred": preds_gru_classes}, index=holdout_indices)
+        proba_gru_df = pd.DataFrame(proba_gru, index=holdout_indices)
+        y_gru_df = pd.DataFrame({"target": y_gru_holdout.flatten()}, index=holdout_indices)
 
-    X_nbeats_holdout, y_nbeats_holdout, _ = transformer_seq.make_nbeats_data(
-        df_processed_holdout_seq
-    )
-    holdout_indices_nbeats = df_processed_holdout_seq.index[transformer_seq.lookback :]
-    model_device_nbeats = next(model_nbeats_all.parameters()).device
-    X_tensor_nbeats_holdout = torch.tensor(X_nbeats_holdout, dtype=torch.float32).to(
-        model_device_nbeats
-    )
+        aligned_df = pd.concat([preds_gru_df, proba_gru_df, y_gru_df], axis=1).dropna()
+        preds_gru_arr = aligned_df["pred"].values
+        y_gru_arr = aligned_df["target"].values
+        proba_gru_arr = aligned_df.drop(columns=["pred", "target"]).values
 
-    logits_nbeats = model_nbeats_all(X_tensor_nbeats_holdout).detach().cpu().numpy()
-    preds_nbeats_classes = np.argmax(logits_nbeats, axis=1)
-    preds_nbeats_df = pd.DataFrame(
-        {"pred": preds_nbeats_classes}, index=holdout_indices_nbeats
-    )
-    y_nbeats_df = pd.DataFrame(
-        {"target": y_nbeats_holdout.flatten()}, index=holdout_indices_nbeats
-    )
-    preds_nbeats_aligned, y_nbeats_aligned = preds_nbeats_df.align(
-        y_nbeats_df, join="inner", axis=0
-    )
+        f1_gru = f1_score(
+            y_gru_arr.astype(int), preds_gru_arr.astype(int), average="weighted"
+        )
+        precision_gru = precision_score(
+            y_gru_arr.astype(int), preds_gru_arr.astype(int), average="weighted"
+        )
+        recall_gru = recall_score(y_gru_arr.astype(int), preds_gru_arr.astype(int), average="weighted")
+        roc_auc_gru = roc_auc_score(y_gru_arr.astype(int), proba_gru_arr, multi_class='ovr', average='weighted')
+        print(f"Holdout GRU -> F1: {f1_gru:.4f}, Precision: {precision_gru:.4f}, Recall: {recall_gru:.4f}, ROC-AUC: {roc_auc_gru:.4f}")
+        print("Confusion Matrix for GRU on holdout:")
+        print(confusion_matrix(y_gru_arr.astype(int), preds_gru_arr.astype(int)))
 
-    preds_nbeats_arr = preds_nbeats_aligned["pred"].values
-    y_nbeats_arr = y_nbeats_aligned["target"].values
-    f1_nbeats = f1_score(
-        y_nbeats_arr.astype(int), preds_nbeats_classes.astype(int), average="weighted"
-    )
-    precision_nbeats = precision_score(
-        y_nbeats_arr.astype(int), preds_nbeats_classes.astype(int), average="weighted"
-    )
-    print(
-        f"Holdout N-BEATS F1-score: {f1_nbeats:.4f}, Precision: {precision_nbeats:.4f}"
-    )
-    print("Confusion Matrix for N-BEATS on holdout:")
-    print(confusion_matrix(y_nbeats_arr.astype(int), preds_nbeats_classes.astype(int)))
+        X_nbeats_holdout, y_nbeats_holdout, _ = transformer_seq.make_nbeats_data(
+            df_processed_holdout_seq
+        )
+        holdout_indices_nbeats = df_processed_holdout_seq.index[transformer_seq.lookback :]
+        model_device_nbeats = next(model_nbeats_all.parameters()).device
+        X_tensor_nbeats_holdout = torch.tensor(X_nbeats_holdout, dtype=torch.float32).to(
+            model_device_nbeats
+        )
 
-    df_holdout_tft = df_holdout.copy()
-    df_holdout_tft["series"] = currency.replace("/", "_")
-    encoder_data = df_train_final_tft.iloc[-model_tft_all.max_encoder_length :]
-    prediction_data = pd.concat([encoder_data, df_holdout_tft], ignore_index=True)
-    preds_tft = model_tft_all.predict(prediction_data)
-    if hasattr(preds_tft, "shape") and preds_tft.ndim > 1:
-        preds_tft_classes = np.argmax(preds_tft, axis=1)
-    else:
-        preds_tft_classes = preds_tft.astype(int)
-    y_tft_classes = df_holdout_tft[target].astype(int)
-    f1_tft = f1_score(y_tft_classes, preds_tft_classes, average="weighted")
-    precision_tft = precision_score(
-        y_tft_classes, preds_tft_classes, average="weighted"
-    )
-    print(f"Holdout TFT F1-score: {f1_tft:.4f}, Precision: {precision_tft:.4f}")
-    print("Confusion Matrix for TFT on holdout:")
-    print(confusion_matrix(y_tft_classes, preds_tft_classes))
+        logits_nbeats = model_nbeats_all(X_tensor_nbeats_holdout).detach().cpu().numpy()
+        proba_nbeats = softmax(logits_nbeats, axis=1)
+        preds_nbeats_classes = np.argmax(logits_nbeats, axis=1)
+
+        preds_nbeats_df = pd.DataFrame(
+            {"pred": preds_nbeats_classes}, index=holdout_indices_nbeats
+        )
+        proba_nbeats_df = pd.DataFrame(proba_nbeats, index=holdout_indices_nbeats)
+        y_nbeats_df = pd.DataFrame(
+            {"target": y_nbeats_holdout.flatten()}, index=holdout_indices_nbeats
+        )
+
+        aligned_nbeats_df = pd.concat([preds_nbeats_df, proba_nbeats_df, y_nbeats_df], axis=1).dropna()
+        preds_nbeats_arr = aligned_nbeats_df["pred"].values
+        y_nbeats_arr = aligned_nbeats_df["target"].values
+        proba_nbeats_arr = aligned_nbeats_df.drop(columns=["pred", "target"]).values
+
+        f1_nbeats = f1_score(
+            y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int), average="weighted"
+        )
+        precision_nbeats = precision_score(
+            y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int), average="weighted"
+        )
+        recall_nbeats = recall_score(y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int), average="weighted")
+        roc_auc_nbeats = roc_auc_score(y_nbeats_arr.astype(int), proba_nbeats_arr, multi_class='ovr', average='weighted')
+        print(
+            f"Holdout N-BEATS -> F1: {f1_nbeats:.4f}, Precision: {precision_nbeats:.4f}, Recall: {recall_nbeats:.4f}, ROC-AUC: {roc_auc_nbeats:.4f}"
+        )
+        print("Confusion Matrix for N-BEATS on holdout:")
+        print(confusion_matrix(y_nbeats_arr.astype(int), preds_nbeats_arr.astype(int)))
+
+        df_holdout_tft = df_holdout.copy()
+        df_holdout_tft["series"] = currency.replace("/", "_")
+        encoder_data = df_train_final_tft.iloc[-model_tft_all.max_encoder_length :]
+        prediction_data = pd.concat([encoder_data, df_holdout_tft], ignore_index=True)
+        preds_tft_proba = model_tft_all.predict(prediction_data)
+        if hasattr(preds_tft_proba, "shape") and preds_tft_proba.ndim > 1:
+            preds_tft_classes = np.argmax(preds_tft_proba, axis=1)
+        else:
+            preds_tft_classes = preds_tft_proba.astype(int)
+        y_tft_classes = df_holdout_tft[target].astype(int)
+        f1_tft = f1_score(y_tft_classes, preds_tft_classes, average="weighted")
+        precision_tft = precision_score(
+            y_tft_classes, preds_tft_classes, average="weighted"
+        )
+        recall_tft = recall_score(y_tft_classes, preds_tft_classes, average="weighted")
+        roc_auc_tft = roc_auc_score(y_tft_classes, preds_tft_proba, multi_class='ovr', average='weighted')
+        print(f"Holdout TFT -> F1: {f1_tft:.4f}, Precision: {precision_tft:.4f}, Recall: {recall_tft:.4f}, ROC-AUC: {roc_auc_tft:.4f}")
+        print("Confusion Matrix for TFT on holdout:")
+        print(confusion_matrix(y_tft_classes, preds_tft_classes))
+
 
     y_holdout_series = pd.Series(
         y_holdout[target].values.ravel(), index=X_holdout.index, name="target"
@@ -708,33 +751,29 @@ def train_all_models(
     preds_xgb_series = pd.Series(preds_xgb, index=X_holdout_sel.index, name="xgb")
     preds_lgb_series = pd.Series(preds_lgb, index=X_holdout_sel.index, name="lgb")
     preds_cat_series = pd.Series(preds_cat, index=X_holdout_sel.index, name="cat")
-    preds_gru_series = pd.Series(
-        preds_gru_aligned["pred"].values, index=preds_gru_aligned.index, name="gru"
-    )
-    preds_nbeats_series = pd.Series(
-        preds_nbeats_aligned["pred"].values,
-        index=preds_nbeats_aligned.index,
-        name="nbeats",
-    )
-    if hasattr(preds_tft, "__len__"):
-        preds_tft_series = pd.Series(
-            preds_tft, index=preds_gru_aligned.index, name="tft"
+    
+    all_preds_list = [preds_xgb_series, preds_lgb_series, preds_cat_series]
+
+    if train_nn_models:
+        preds_gru_series = pd.Series(
+            preds_gru_aligned["pred"].values, index=preds_gru_aligned.index, name="gru"
         )
-    else:
-        preds_tft_series = pd.Series(
-            [preds_tft], index=[preds_gru_aligned.index[-1]], name="tft"
+        preds_nbeats_series = pd.Series(
+            preds_nbeats_aligned["pred"].values,
+            index=preds_nbeats_aligned.index,
+            name="nbeats",
         )
-    all_preds_df = pd.concat(
-        [
-            preds_xgb_series,
-            preds_lgb_series,
-            preds_cat_series,
-            preds_gru_series,
-            preds_nbeats_series,
-            preds_tft_series,
-        ],
-        axis=1,
-    )
+        if hasattr(preds_tft, "__len__"):
+            preds_tft_series = pd.Series(
+                preds_tft, index=preds_gru_aligned.index, name="tft"
+            )
+        else:
+            preds_tft_series = pd.Series(
+                [preds_tft], index=[preds_gru_aligned.index[-1]], name="tft"
+            )
+        all_preds_list.extend([preds_gru_series, preds_nbeats_series, preds_tft_series])
+
+    all_preds_df = pd.concat(all_preds_list, axis=1)
     final_preds_df, y_final_aligned = all_preds_df.align(
         y_holdout_series, join="inner", axis=0
     )
@@ -742,7 +781,8 @@ def train_all_models(
     y_final_aligned = y_final_aligned[final_preds_df.index]
     base_holdout_preds = final_preds_df.to_numpy()
 
-    preds_stacking = meta_model.predict(base_holdout_preds)
+    proba_stacking = meta_model.predict_proba(base_holdout_preds)
+    preds_stacking = np.argmax(proba_stacking, axis=1)
     y_stacking = y_final_aligned.to_numpy()
     preds_stacking_classes = preds_stacking.astype(int)
     y_stacking_classes = y_stacking.astype(int)
@@ -752,8 +792,10 @@ def train_all_models(
     precision_stacking = precision_score(
         y_stacking_classes, preds_stacking_classes, average="weighted"
     )
+    recall_stacking = recall_score(y_stacking_classes, preds_stacking_classes, average="weighted")
+    roc_auc_stacking = roc_auc_score(y_stacking_classes, proba_stacking, multi_class='ovr', average='weighted')
     print(
-        f"Holdout Stacking F1-score: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}"
+        f"Holdout Stacking -> F1: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}, Recall: {recall_stacking:.4f}, ROC-AUC: {roc_auc_stacking:.4f}"
     )
     print("Confusion Matrix for Stacking on holdout:")
     print(confusion_matrix(y_stacking_classes, preds_stacking_classes))

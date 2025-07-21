@@ -13,8 +13,8 @@ from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import mean_squared_error
 from sklearn.metrics import log_loss
-from crypto_analysis.ml_models.gru import train_gru_model
-from crypto_analysis.ml_models.n_beats import train_nbeats_model
+from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
+from crypto_analysis.ml_models.gru_nbeats_tft import train_nbeats_model
 from sklearn.model_selection import train_test_split
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 
@@ -299,8 +299,6 @@ def get_best_params(
             elif "catboost" in model_desc:
                 y_pred_proba = model.predict_proba(X_val)
 
-            # Для классификации считаем log_loss
-            # y_val должен быть 1D с integer метками классов
             loss = log_loss(y_val, y_pred_proba)
             loss_scores.append(loss)
             trial.report(loss, i)
