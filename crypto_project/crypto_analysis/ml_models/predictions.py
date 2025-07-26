@@ -1,341 +1,202 @@
+import logging
 import os
 import json
 import numpy as np
 import pandas as pd
 import warnings
-import xgboost as xgb
-import lightgbm as lgb
-from catboost import CatBoostRegressor
 import torch
 import torch.nn.functional as F
 import joblib
-from crypto_analysis.ml_models.gru_nbeats_tft import GRUModel, NBEATSModel
+
+from crypto_analysis.ml_models.gru_nbeats_tft import GRUModel, NBEATSModel, TFTWrapper
+from pytorch_forecasting import TemporalFusionTransformer
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
-from sklearn.linear_model import LogisticRegression
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL_DIR = "models"
 DATA_DIR = "data_exports"
-CALIBRATOR_DIR = "latest_predictions/calibrators"
-os.makedirs(CALIBRATOR_DIR, exist_ok=True)
+HORIZONS = ["1h", "24h"]
+CONFIDENCE_THRESHOLD = 0.70
 
 
-def load_latest_data(currency, standardized=False, as_of_date=None):
-    if standardized:
-        data_path = os.path.join(DATA_DIR, f"processed_full_std_{currency}.csv")
-    else:
-        data_path = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
-    if not os.path.exists(data_path):
-        raise FileNotFoundError(f"Файл {data_path} не найден")
-    df = pd.read_csv(data_path)
-    if as_of_date is not None:
-        df = df[df["date"] <= as_of_date]
-    return df
-
-
-def load_model(name, currency):
-    meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
-    with open(meta_path, "r") as f:
-        metadata = json.load(f)
-    model_type = metadata.get("model_type", None)
-    model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
-
-    if model_type == "pytorch":
-        arch_params = metadata.get("arch_params", {})
-        if "gru" in name:
-            model = GRUModel(
-                input_size=arch_params.get("input_size", 1),
-                hidden_size=arch_params.get("hidden_size", 64),
-                num_layers=arch_params.get("num_layers", 1),
-                dropout=arch_params.get("dropout", 0.3),
-                use_attention=arch_params.get("use_attention", True),
-            )
-        elif "nbeats" in name:
-            model = NBEATSModel(
-                input_size=arch_params.get("input_size", 24),
-                hidden_size=arch_params.get("hidden_size", 128),
-                theta_size=arch_params.get("theta_size", 1),
-                num_blocks=arch_params.get("num_blocks", 4),
-            )
-        model.load_state_dict(torch.load(model_path))
-        model.to(device)
-        model.eval()
-    elif model_type == "pytorch_forecasting":
-        model = torch.load(model_path.replace(".pkl", ".pt"))
-        model.to(device)
-        model.eval()
-    elif model_type == "prophet":
-        model = joblib.load(model_path)
-    else:
-        model = joblib.load(model_path)
-
-    if "feature_columns" in metadata:
-        model.feature_columns = metadata["feature_columns"]
-    if "top_features" in metadata:
-        model.top_features = metadata["top_features"]
-    return model
-
-
-def load_all_models(currency, horizons=None):
-    if horizons is None:
-        horizons = ["1h", "24h"]
+def load_model_and_transformer(currency, horizon):
     models = {}
-    for horizon in horizons:
-        base_model_names = [
-            f"xgb_{horizon}",
-            f"lgb_{horizon}",
-            f"catboost_{horizon}",
-            f"gru_{horizon}",
-            f"nbeats_{horizon}",
-            f"tft_{horizon}",
-        ]
-        stacking_name = f"stacking_{horizon}"
-        base_models = {name: load_model(name, currency) for name in base_model_names}
-        stacking_model = load_model(stacking_name, currency)
-        models[horizon] = {"base_models": base_models, "stacking_model": stacking_model}
-    return models
-
-
-def predict_tree_model(model, X):
-    if isinstance(model, xgb.XGBRegressor):
-        model_feature_names = model.get_booster().feature_names
-    elif isinstance(model, lgb.LGBMRegressor):
-        model_feature_names = model.feature_name_
-    elif isinstance(model, CatBoostRegressor):
-        model_feature_names = model.feature_names_
-    else:
-        return model.predict(X)
-
-    X_pred = X.copy()
-
-    for mf in model_feature_names:
-        if mf not in X_pred.columns:
-            X_pred[mf] = 0
-
-    X_selected = X_pred[model_feature_names]
-
-    return model.predict(X_selected)
-
-
-def predict_gru(model, X):
-    X_tensor = torch.tensor(X, dtype=torch.float32).to(device)
-    with torch.no_grad():
-        pred = model(X_tensor).cpu().numpy()
-    return pred
-
-
-def predict_nbeats(model, X):
-    X_tensor = torch.tensor(X, dtype=torch.float32).to(device)
-    with torch.no_grad():
-        pred = model(X_tensor).cpu().numpy()
-    return pred
-
-
-def predict_tft(model, df, currency):
-    df_prepared = df.copy()
-    if "date" in df_prepared.columns:
-        df_prepared["time_idx"] = (df_prepared["date"].astype(int) // 10**9).rank(
-            method="dense"
-        ).astype(int) - 1
-    else:
-        df_prepared["time_idx"] = np.arange(len(df_prepared))
-    df_prepared["series"] = df_prepared.get("series", currency)
-
-    encoder_data = df_prepared.iloc[-model.max_encoder_length :]
-    pred = model.predict(encoder_data)
-    return pred[0] if isinstance(pred, (list, np.ndarray)) else pred
-
-
-def train_confidence_calibrator(currency, percentile=0.75):
-    hist_path = os.path.join("latest_predictions", f"history_{currency}.csv")
-    if not os.path.exists(hist_path):
-        print(f"Нет истории для калибровки confidence по {currency}")
-        return None
-    df = pd.read_csv(hist_path)
-    for horizon in ["1h", "24h"]:
-        std_col = f"std_{horizon}"
-        range_col = f"range_{horizon}"
-        pred_col = f"predicted_{horizon}"
-        true_col = "current_price"
-        if std_col not in df.columns:
-            df[std_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
-        df[range_col] = df[f"max_{horizon}"] - df[f"min_{horizon}"]
-        df[f"error_{horizon}"] = abs(df[pred_col] - df[true_col])
-        
-        threshold = df[f"error_{horizon}"].quantile(percentile)
-        
-        df[f"big_error_{horizon}"] = (df[f"error_{horizon}"] > threshold).astype(int)
-        X = df[[std_col, range_col]].values
-        y = df[f"big_error_{horizon}"]
-        if len(set(y)) < 2:
-            print(f"Недостаточно разнообразия для калибровки {horizon} {currency}")
+    base_model_names = ["xgb", "lgb", "catboost", "gru", "nbeats", "tft"]
+    
+    for name in base_model_names:
+        model_name_with_horizon = f"{name}_{horizon}"
+        meta_path = os.path.join(MODEL_DIR, f"{model_name_with_horizon}_{currency}_meta.json")
+        if not os.path.exists(meta_path):
             continue
-        clf = LogisticRegression().fit(X, y)
-        joblib.dump(
-            clf, os.path.join(CALIBRATOR_DIR, f"calibrator_{currency}_{horizon}.pkl")
-        )
-        print(f"Калибровочная модель для {currency} {horizon} обучена и сохранена.")
 
-
-def calibrated_confidence(currency, horizon, std, range_):
-    path = os.path.join(CALIBRATOR_DIR, f"calibrator_{currency}_{horizon}.pkl")
-    if not os.path.exists(path):
-        return None
-    clf = joblib.load(path)
-    proba = clf.predict_proba([[std, range_]])[0, 1]
-    return 1 - proba
-
-
-def load_transformer(currency, horizon, model_type):
-    path = os.path.join(MODEL_DIR, f"transformer_{model_type}_{currency}_{horizon}.joblib")
-    if not os.path.exists(path):
-        path = os.path.join(MODEL_DIR, f"transformer_seq_{currency}_{horizon}.joblib")
-    return DataTransformer.load(path)
-
-
-def make_predictions(window, lookback=24, as_of_date=None, horizons=None, currency=None):
-    new_data = window.copy()
-    if len(new_data) < lookback:
-        raise ValueError("Недостаточно данных для предсказания")
-    if currency is None:
-        currency = new_data["series"].iloc[0].replace("/", "_")
-    models = load_all_models(currency, horizons)
-    last_index = len(new_data) - 1
-    last_date = new_data["date"][last_index]
-    current_price = new_data["close_price"][last_index]
-    if horizons is None:
-        horizons = ["1h", "24h"]
-    results = {}
-    for horizon in horizons:
-        transformer_seq = load_transformer(currency, horizon, "seq")
-        transformer_xgb = load_transformer(currency, horizon, "xgb")
-        transformer_lgb = load_transformer(currency, horizon, "lgb")
-        transformer_cat = load_transformer(currency, horizon, "catboost")
-
-        new_data_std = transformer_seq.transform(new_data.copy())
-
-        X_tree_data = new_data
-
-        X_gru_last, _ = transformer_seq.make_gru_pred_data(new_data_std)
-        X_nbeats_last, _ = transformer_seq.make_nbeats_pred_data(new_data_std)
-        X_tree_last = {}
+        with open(meta_path, "r") as f:
+            metadata = json.load(f)
         
-        last_idx = X_tree_data.index[-1]
+        model_type = metadata.get("model_type")
+        model_path_pkl = os.path.join(MODEL_DIR, f"{model_name_with_horizon}_{currency}.pkl")
+        model_path_pt = os.path.join(MODEL_DIR, f"{model_name_with_horizon}_{currency}.pt")
 
-        for name, transformer in zip(
-            ["xgb", "lgb", "catboost"],
-            [transformer_xgb, transformer_lgb, transformer_cat],
-        ):
-            X_tmp = transformer.transform(X_tree_data.copy())
-            if not isinstance(X_tmp, pd.DataFrame):
-                if hasattr(X_tmp, "toarray"):
-                    X_tmp = pd.DataFrame(
-                        X_tmp.toarray(),
-                        columns=transformer.feature_cols_,
-                        index=X_tree_data.index,
-                    )
-                else:
-                    X_tmp = pd.DataFrame(
-                        X_tmp, columns=transformer.feature_cols_, index=X_tree_data.index
-                    )
-            for col in transformer.feature_cols_:
-                if col not in X_tmp.columns:
-                    X_tmp[col] = 0
-            X_tmp = X_tmp[transformer.feature_cols_]
-            if last_idx in X_tmp.index:
-                X_tree_last[name] = X_tmp.loc[[last_idx]]
+        if model_type == "pytorch" and os.path.exists(model_path_pkl):
+            arch_params = metadata.get("arch_params", {})
+            if "gru" in name:
+                model = GRUModel(**arch_params)
+            elif "nbeats" in name:
+                model = NBEATSModel(**arch_params)
             else:
-                X_tree_last[name] = X_tmp.iloc[[-1]]
-        base_preds_proba = []
-        pred_xgb_proba = models[horizon]["base_models"][f"xgb_{horizon}"].predict_proba(X_tree_last["xgb"])
-        base_preds_proba.append(pred_xgb_proba[0])
-        pred_lgb_proba = models[horizon]["base_models"][f"lgb_{horizon}"].predict_proba(X_tree_last["lgb"])
-        base_preds_proba.append(pred_lgb_proba[0])
-        pred_cat_proba = models[horizon]["base_models"][f"catboost_{horizon}"].predict_proba(
-            X_tree_last["catboost"]
-        )
-        base_preds_proba.append(pred_cat_proba[0])
+                logging.warning(f"Неизвестный тип pytorch модели для {name}")
+                continue
+            model.load_state_dict(torch.load(model_path_pkl))
+            model.to("cuda" if torch.cuda.is_available() else "cpu")
+            model.eval()
+            models[name] = model
+        elif model_type == "pytorch_forecasting" and os.path.exists(model_path_pt):
+            arch_params = metadata.get("arch_params", {})
+            if not arch_params:
+                logging.error(f"Не найдены параметры архитектуры для TFT модели: {meta_path}")
+                continue
 
-        X_gru_tensor = torch.tensor(X_gru_last[-1:], dtype=torch.float32)
-        model_gru = models[horizon]["base_models"][f"gru_{horizon}"]
-        model_gru.eval()
-        with torch.no_grad():
-            out_gru = model_gru(X_gru_tensor)
-            proba_gru = F.softmax(torch.tensor(out_gru), dim=-1).cpu().numpy()[0]
-        base_preds_proba.append(proba_gru)
+            model_wrapper = TFTWrapper(horizon=horizon, **arch_params)
 
-        X_nbeats_tensor = torch.tensor(X_nbeats_last[-1:], dtype=torch.float32)
-        model_nbeats = models[horizon]["base_models"][f"nbeats_{horizon}"]
-        model_nbeats.eval()
-        with torch.no_grad():
-            out_nbeats = model_nbeats(X_nbeats_tensor)
-            proba_nbeats = F.softmax(torch.tensor(out_nbeats), dim=-1).cpu().numpy()[0]
-        base_preds_proba.append(proba_nbeats)
+            df_path = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
+            if not os.path.exists(df_path):
+                 logging.error(f"Не найден файл с данными {df_path} для инициализации TFT")
+                 continue
+            df = pd.read_csv(df_path, parse_dates=['date'])
+            training_dataset = model_wrapper._prepare_data(df)
 
-        tft_model = models[horizon]["base_models"][f"tft_{horizon}"]
-        new_data_tft = new_data_std.copy()
-        new_data_tft["time_idx"] = (
-            pd.to_datetime(new_data_tft["date"], unit="s").astype(int) // 10**9
-        ).rank(method="dense").astype(int) - 1
-        new_data_tft["series"] = new_data_tft["series"].iloc[0].replace("/", "_")
-        encoder_data = new_data_tft.iloc[-tft_model.max_encoder_length :]
-        pred_tft = tft_model.predict(encoder_data)
-        if hasattr(pred_tft, "shape") and pred_tft.ndim > 1:
-            proba_tft = F.softmax(torch.tensor(pred_tft), dim=-1).cpu().numpy()[0]
-        else:
-            proba_tft = (
-                np.eye(3)[int(pred_tft[0])]
-                if hasattr(pred_tft, "__len__")
-                else np.eye(3)[int(pred_tft)]
+            tft_model = TemporalFusionTransformer.from_dataset(
+                training_dataset,
+                **arch_params 
             )
-        base_preds_proba.append(proba_tft)
-        stacking_input = np.array(base_preds_proba).reshape(1, -1)
-        stacking_proba = models[horizon]["stacking_model"].predict_proba(stacking_input)[0]
-        avg_proba = stacking_proba
-        confidence_threshold = 0.70
+
+            tft_model.load_state_dict(torch.load(model_path_pt))
+
+            model_wrapper.model = tft_model
+            model_wrapper.model.to("cuda" if torch.cuda.is_available() else "cpu")
+            model_wrapper.model.eval()
+            models[name] = model_wrapper
+        elif os.path.exists(model_path_pkl):
+            models[name] = joblib.load(model_path_pkl)
+
+    stacking_name = f"stacking_{horizon}"
+    stacking_path = os.path.join(MODEL_DIR, f"{stacking_name}_{currency}.pkl")
+    if os.path.exists(stacking_path):
+        models['stacking'] = joblib.load(stacking_path)
+
+    transformers = {}
+    tree_path = os.path.join(MODEL_DIR, f"transformer_tree_{currency}_{horizon}.joblib")
+    if os.path.exists(tree_path):
+        transformers["tree"] = DataTransformer.load(tree_path)
+    
+    seq_path = os.path.join(MODEL_DIR, f"transformer_seq_{currency}_{horizon}.joblib")
+    if os.path.exists(seq_path):
+        transformers["seq"] = DataTransformer.load(seq_path)
+
+    return models, transformers
+
+
+def make_predictions(window, lookback=24, currency=None):
+    if currency is None:
+        currency = window["series"].iloc[0].replace("/", "_")
+
+    if len(window) < lookback:
+        raise ValueError(f"Недостаточно данных для предсказания: нужно {lookback}, есть {len(window)}")
+
+    results = {}
+    for horizon in HORIZONS:
+        models, transformers = load_model_and_transformer(currency, horizon)
+
+        if not models or 'stacking' not in models or not transformers or 'seq' not in transformers or 'tree' not in transformers:
+            logging.warning(f"Пропускаем горизонт {horizon} для {currency}: не найдены все необходимые модели или трансформеры.")
+            continue
+
+        transformer_seq = transformers["seq"]
+        data_std = transformer_seq.transform(window.copy())
+        
+        X_gru, _ = transformer_seq.make_gru_pred_data(data_std)
+        X_nbeats, _ = transformer_seq.make_nbeats_pred_data(data_std)
+
+        base_preds = []
+
+        transformer_tree = transformers["tree"]
+        for name in ["xgb", "lgb", "catboost"]:
+            if name in models:
+                X_tree = transformer_tree.transform(window.copy())
+                X_tree = pd.DataFrame(X_tree, columns=transformer_tree.feature_cols_).fillna(0)
+                pred_proba = models[name].predict_proba(X_tree.iloc[[-1]])[0]
+                base_preds.append(pred_proba)
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if 'gru' in models:
+            X_gru_tensor = torch.tensor(X_gru[-1:], dtype=torch.float32).to(device)
+            with torch.no_grad():
+                out_gru = models['gru'](X_gru_tensor)
+                base_preds.append(F.softmax(out_gru, dim=-1).cpu().numpy()[0])
+
+        if 'nbeats' in models:
+            X_nbeats_tensor = torch.tensor(X_nbeats[-1:], dtype=torch.float32).to(device)
+            with torch.no_grad():
+                out_nbeats = models['nbeats'](X_nbeats_tensor)
+                base_preds.append(F.softmax(out_nbeats, dim=-1).cpu().numpy()[0])
+        
+        if 'tft' in models:
+            tft_preds = models['tft'].predict(window)
+            if tft_preds.ndim == 3:
+                 tft_preds = tft_preds.reshape(-1, tft_preds.shape[-1])
+            base_preds.append(tft_preds[0])
+
+        if 'stacking' not in models or len(base_preds) != len(models) - 1:
+            logging.error(f"Ошибка стэкинга для {currency} {horizon}: к-во предсказаний ({len(base_preds)}) не совпадает с к-вом базовых моделей ({len(models) - 1}).")
+            continue
+
+        stacking_input = np.array(base_preds).reshape(1, -1)
+        final_proba = models['stacking'].predict_proba(stacking_input)[0]
+
+        highest_proba = np.max(final_proba)
+        predicted_class = np.argmax(final_proba)
         signal = "HOLD"
-        highest_proba = np.max(avg_proba)
-        predicted_class_index = np.argmax(avg_proba)
-        if highest_proba > confidence_threshold:
-            if predicted_class_index == 2:
-                signal = "LONG"
-            elif predicted_class_index == 0:
-                signal = "SHORT"
+        if highest_proba > CONFIDENCE_THRESHOLD:
+            if predicted_class == 2: signal = "LONG"
+            elif predicted_class == 0: signal = "SHORT"
+
         results[horizon] = {
             "signal": signal,
             "confidence": float(highest_proba),
-            "probabilities": avg_proba.tolist(),
+            "probabilities": final_proba.tolist(),
         }
+        
     return results
 
 
 def run_predictions(lookback=24):
     unified_files = [
-        f
-        for f in os.listdir(DATA_DIR)
+        f for f in os.listdir(DATA_DIR)
         if f.startswith("unified_data_") and f.endswith(".csv")
     ]
 
-    currencies = sorted(
-        set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files)
-    )
-
-    if not currencies:
-        print(f"В папке {DATA_DIR} не найдено файлов unified_data_*.csv")
+    if not unified_files:
+        logging.error(f"В папке {DATA_DIR} не найдено файлов unified_data_*.csv")
         return
 
-    print(f"Найдены валюты: {currencies}")
-
-    for currency in currencies:
+    for file_path in unified_files:
+        currency_name = file_path.replace("unified_data_", "").replace(".csv", "")
         try:
-            print(f"Запуск предсказаний для {currency}...")
-            new_data = load_latest_data(currency, standardized=False, as_of_date=None)
-            make_predictions(new_data, lookback)
-            train_confidence_calibrator(currency, percentile=0.75)
-        except Exception as e:
-            print(f"Ошибка при обработке {currency}: {str(e)}")
+            logging.info(f"Запуск предсказаний для {currency_name}...")
+            full_data = pd.read_csv(os.path.join(DATA_DIR, file_path))
+            window = full_data.tail(lookback)
+            
+            predictions = make_predictions(window, lookback, currency=currency_name)
 
-    print("Все предсказания завершены!")
+            pred_dir = "latest_predictions"
+            os.makedirs(pred_dir, exist_ok=True)
+            pred_file = os.path.join(pred_dir, f"prediction_{currency_name}.json")
+            with open(pred_file, "w") as f:
+                json.dump(predictions, f, indent=4)
+            logging.info(f"Предсказания для {currency_name} сохранены в {pred_file}")
+
+        except Exception as e:
+            logging.error(f"Ошибка при обработке {currency_name}: {e}")
+
+    logging.info("Все предсказания завершены!")

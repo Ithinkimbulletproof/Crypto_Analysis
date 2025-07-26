@@ -1,13 +1,16 @@
+import logging
+import sys
+from io import StringIO
 import numpy as np
 import pandas as pd
 import warnings
 import xgboost as xgb
-import lightgbm as lgb
-from catboost import CatBoostRegressor
-from sklearn.model_selection import train_test_split
 import matplotlib.pyplot as plt
 import seaborn as sns
 import joblib
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+from catboost import CatBoostClassifier
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -26,7 +29,7 @@ class DataTransformer:
         self.feature_cols_ = [
             col
             for col in df.select_dtypes(include=[np.number]).columns
-            if col not in [self._target_col(), "close_price_1h", "close_price_24h"]
+            if col not in [self._target_col(), "close_price_1h", "close_price_24h", "target"]
         ]
         if self.standardize:
             from sklearn import preprocessing
@@ -76,11 +79,16 @@ class DataTransformer:
 
     def make_gru_data(self, df):
         df = self.transform(df)
-        target_col = self._target_col()
-        if target_col not in df.columns:
-            raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+        
+        if 'target' in df.columns:
+            target = df['target'].values
+        else:
+            target_col = self._target_col()
+            if target_col not in df.columns:
+                raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+            target = df[target_col].values.reshape(-1, 1)
+
         features = df[self.feature_cols_].values
-        target = df[target_col].values.reshape(-1, 1)
         X, y = [], []
         for i in range(len(features) - self.lookback):
             X.append(features[i : i + self.lookback])
@@ -89,11 +97,16 @@ class DataTransformer:
 
     def make_nbeats_data(self, df):
         df = self.transform(df)
-        target_col = self._target_col()
-        if target_col not in df.columns:
-            raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+
+        if 'target' in df.columns:
+            target = df['target'].values
+        else:
+            target_col = self._target_col()
+            if target_col not in df.columns:
+                raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
+            target = df[target_col].values.reshape(-1, 1)
+
         features = df[self.feature_cols_].values
-        target = df[target_col].values.reshape(-1, 1)
         X, y = [], []
         for i in range(len(features) - self.lookback):
             X.append(features[i : i + self.lookback].flatten())
@@ -143,74 +156,31 @@ def prepare_features(df, standardize=False):
     return transformer.fit_transform(df)
 
 
-def train_model_on_fold(X, y, model_type, params, fold=None):
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, shuffle=False
-    )
-
-    if model_type.lower() == "xgb":
-        params_gpu = params.copy()
-        params_gpu.update(
-            {
-                "tree_method": "hist",
-                "device": "cuda",
-                "objective": "reg:squarederror",
-                "eval_metric": "rmse",
-            }
-        )
-
-        params_gpu.pop("n_estimators", None)
-
-        for col in X_train.columns:
-            if X_train[col].dtype == "object":
-                X_train[col] = X_train[col].astype("category")
-        for col in X_val.columns:
-            if X_val[col].dtype == "object":
-                X_val[col] = X_val[col].astype("category")
-
-        dtrain = xgb.DMatrix(X_train, label=y_train, enable_categorical=True)
-        dval = xgb.DMatrix(X_val, label=y_val, enable_categorical=True)
-
-        model = xgb.train(
-            params=params_gpu,
-            dtrain=dtrain,
-            num_boost_round=1000,
-            evals=[(dval, "validation")],
-            early_stopping_rounds=10,
-            verbose_eval=False,
-        )
-        model.dval = dval
-        return model
-
-    elif model_type.lower() == "lgb":
-        params["device"] = "gpu"
-        train_data = lgb.Dataset(X_train, label=y_train)
-        val_data = lgb.Dataset(X_val, label=y_val, reference=train_data)
-        params["verbose"] = -1
-        model = lgb.train(
-            params,
-            train_data,
-            num_boost_round=1000,
-            valid_sets=[val_data],
-            callbacks=[lgb.early_stopping(stopping_rounds=10)],
-        )
-        return model
-
-    elif model_type.lower() == "catboost":
-        params = params.copy()
-        for key in ["task_type", "devices", "verbose"]:
-            params.pop(key, None)
-        model = CatBoostRegressor(**params, task_type="GPU", devices="0", verbose=False)
-        model.fit(
-            X_train,
-            y_train,
-            eval_set=(X_val, y_val),
-            early_stopping_rounds=10,
-        )
-        return model
-
+def train_model_on_fold(X_train, y_train, model_type, params):
+    """
+    Обучает модель на одном фолде, используя scikit-learn-совместимый API.
+    """
+    if model_type == "xgb":
+        model = XGBClassifier(**params)
+        model.fit(X_train, y_train)
+    elif model_type == "lgb":
+        model = LGBMClassifier(**params)
+        original_stderr = sys.stderr
+        sys.stderr = StringIO()
+        try:
+            model.fit(X_train, y_train)
+        finally:
+            sys.stderr = original_stderr
+    elif model_type == "catboost":
+        cat_params = params.copy()
+        if 'n_estimators' in cat_params:
+            cat_params['iterations'] = cat_params.pop('n_estimators')
+        model = CatBoostClassifier(**cat_params, verbose=0)
+        model.fit(X_train, y_train)
     else:
-        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
+        raise ValueError(f"Неподдерживаемый тип модели: {model_type}")
+
+    return model
 
 
 def train_base_models(df, params_xgb, params_lgb, params_cat, target):
@@ -230,11 +200,11 @@ def train_base_models(df, params_xgb, params_lgb, params_cat, target):
     )
     y = df_prepared[target]
 
-    print("Обучение XGBoost...")
+    logging.info("Обучение XGBoost...")
     model_xgb = train_model_on_fold(X, y, model_type="xgb", params=params_xgb)
-    print("Обучение LightGBM...")
+    logging.info("Обучение LightGBM...")
     model_lgb = train_model_on_fold(X, y, model_type="lgb", params=params_lgb)
-    print("Обучение CatBoost...")
+    logging.info("Обучение CatBoost...")
     model_cat = train_model_on_fold(X, y, model_type="catboost", params=params_cat)
 
     return {
@@ -296,5 +266,5 @@ def plot_feature_importance(
     plt.tight_layout()
     if save_path:
         plt.savefig(save_path)
-        print(f"График важности признаков сохранён в {save_path}")
+        logging.info(f"График важности признаков сохранён в {save_path}")
     plt.show()

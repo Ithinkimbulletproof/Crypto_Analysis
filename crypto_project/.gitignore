@@ -76,3 +76,4 @@ data_exports/
 /predictions_exports/
 /hyperparams/
 /latest_predictions/
+/lightning_logs/

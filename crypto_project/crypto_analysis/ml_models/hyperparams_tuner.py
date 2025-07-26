@@ -1,27 +1,27 @@
-import gc
+import pandas as pd
+import numpy as np
+import optuna
 import os
 import json
-import torch
-import optuna
-import joblib
-import logging
-import numpy as np
-import pandas as pd
+import gc
 import warnings
-import xgboost as xgb
+import logging
+import torch
+import joblib
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import mean_squared_error
-from sklearn.metrics import log_loss
-from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
-from crypto_analysis.ml_models.gru_nbeats_tft import train_nbeats_model
+from sklearn.metrics import log_loss, mean_squared_error
 from sklearn.model_selection import train_test_split
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
+from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model, train_nbeats_model
+import xgboost as xgb
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
+warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost")
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
+logger = logging.getLogger(__name__)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "models"
@@ -50,9 +50,15 @@ def load_and_preprocess_data_by_currency():
             processed_file = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
             if os.path.exists(processed_file):
                 df_processed = pd.read_csv(processed_file, low_memory=False)
-                df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
+
+                if np.issubdtype(df_processed["date"].dtype, np.number):
+                    df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
+                else:
+                    df_processed["date"] = pd.to_datetime(df_processed["date"])
+
                 df_processed.sort_values("date", inplace=True)
-                data_by_currency[currency] = {
+                current_currency = df_processed['series'].iloc[0] if 'series' in df_processed.columns else currency
+                data_by_currency[current_currency] = {
                     "unified": df_processed,
                     "processed": df_processed,
                 }
@@ -66,10 +72,13 @@ def load_and_preprocess_data_by_currency():
                 else:
                     df_unified["date"] = pd.to_datetime(df_unified["date"])
                 df_unified.sort_values("date", inplace=True)
-                if currency in data_by_currency:
-                    data_by_currency[currency]["unified"] = df_unified
+                
+                current_currency = df_unified['series'].iloc[0] if 'series' in df_unified.columns else currency
+
+                if current_currency in data_by_currency:
+                    data_by_currency[current_currency]["unified"] = df_unified
                 else:
-                    data_by_currency[currency] = {"unified": df_unified}
+                    data_by_currency[current_currency] = {"unified": df_unified}
     return data_by_currency
 
 
@@ -97,21 +106,28 @@ def select_features_per_target(
     selected_features = valid_corr.index[valid_corr > corr_threshold].tolist()
 
     feature_cache[cache_key] = selected_features
-    print(f"✅ Отобраны признаки для {target_column}: {selected_features}")
+    logger.info(f"✅ Отобраны признаки для {target_column}: {selected_features}")
     return selected_features
 
 
 def save_model_with_metadata(
     model, name, currency, data, metrics=None, model_type=None
 ):
+    safe_currency = currency.replace("/", "_").replace("\\", "_")
+    model_name_full = f"{name}_{safe_currency}"
+
     if model_type == "pytorch_forecasting":
-        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pt")
-        torch.save(model, model_path)
+        model_path = os.path.join(MODEL_DIR, f"{model_name_full}.pt")
+        if hasattr(model, 'model') and model.model is not None:
+            torch.save(model.model.state_dict(), model_path)
+        else:
+            logger.error("Не удалось найти модель TFT внутри обертки для сохранения.")
+            return
     elif model_type == "pytorch":
-        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
+        model_path = os.path.join(MODEL_DIR, f"{model_name_full}.pkl")
         torch.save(model.state_dict(), model_path)
     else:
-        model_path = os.path.join(MODEL_DIR, f"{name}_{currency}.pkl")
+        model_path = os.path.join(MODEL_DIR, f"{model_name_full}.pkl")
         joblib.dump(model, model_path)
 
     if "unified" in data:
@@ -129,7 +145,7 @@ def save_model_with_metadata(
         last_date = "unknown"
 
     metadata = {
-        "model_name": f"{name}_{currency}",
+        "model_name": model_name_full,
         "currency": currency,
         "last_processed_date": last_date,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -152,59 +168,48 @@ def save_model_with_metadata(
             arch_params["use_attention"] = model.use_attention
 
         elif isinstance(model, torch.nn.Module) and "NBEATSModel" in str(type(model)):
-            if hasattr(model, "blocks") and len(model.blocks) > 0:
-                first_block = model.blocks[0]
-                arch_params["input_size"] = first_block.fc1.in_features
-                arch_params["hidden_size"] = first_block.fc1.out_features
-            arch_params["theta_size"] = model.theta_size
-            arch_params["num_blocks"] = len(model.blocks)
-        elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
-            arch_params["max_encoder_length"] = model.max_encoder_length
-            arch_params["max_prediction_length"] = model.max_prediction_length
+            arch_params["input_size"] = model.input_size
             arch_params["hidden_size"] = model.hidden_size
-            arch_params["attention_head_size"] = model.attention_head_size
-            arch_params["dropout"] = model.dropout
+            arch_params["num_blocks"] = model.num_blocks
+            
+        elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
+            arch_params['learning_rate'] = model.lr
+            arch_params['hidden_size'] = model.model.hparams.hidden_size
+            arch_params['attention_head_size'] = model.model.hparams.attention_head_size
+            arch_params['dropout'] = model.model.hparams.dropout
+            arch_params['hidden_continuous_size'] = model.model.hparams.hidden_continuous_size
+            arch_params['output_size'] = model.model.hparams.output_size
 
         metadata["arch_params"] = arch_params
-    meta_path = os.path.join(MODEL_DIR, f"{name}_{currency}_meta.json")
+    meta_path = os.path.join(MODEL_DIR, f"{model_name_full}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
 
-    print(
-        f"✅ Модель {name}_{currency} сохранена по пути: {model_path} с метаданными: {meta_path}"
+    logger.info(
+        f"✅ Модель {model_name_full} сохранена по пути: {model_path} с метаданными: {meta_path}"
     )
 
 
 param_grids = {
     "xgb": {
-        "n_estimators": (300, 600),
-        "max_depth": (3, 10),
-        "learning_rate": (0.005, 0.05),
-        "subsample": (0.6, 0.95),
-        "colsample_bytree": (0.6, 0.95),
-        "gamma": [0, 0.1, 0.2],
-        "min_child_weight": (1, 10),
-        "reg_alpha": (0, 1.0),
-        "reg_lambda": (0.5, 3.0),
+        "n_estimators": (100, 200),
+        "max_depth": (3, 5),
+        "learning_rate": (0.01, 0.05),
+        "subsample": (0.7, 0.9),
+        "colsample_bytree": (0.7, 0.9),
     },
     "lgb": {
-        "n_estimators": (300, 600),
-        "learning_rate": (0.005, 0.05),
-        "num_leaves": (50, 300),
-        "bagging_fraction": (0.6, 0.95),
-        "bagging_freq": [5, 10],
-        "feature_fraction": (0.6, 0.95),
-        "min_child_samples": (10, 50),
-        "reg_alpha": (0, 1.0),
-        "reg_lambda": (0.5, 3.0),
+        "n_estimators": (100, 200),
+        "learning_rate": (0.01, 0.05),
+        "num_leaves": (20, 50),
+        "bagging_fraction": (0.7, 0.9),
+        "feature_fraction": (0.7, 0.9),
     },
     "catboost": {
-        "iterations": (300, 600),
-        "depth": (4, 10),
-        "learning_rate": (0.005, 0.05),
-        "l2_leaf_reg": (1, 10),
-        "border_count": [32, 64, 100],
-        "bagging_temperature": (0.5, 2.0),
+        "iterations": (100, 200),
+        "depth": (4, 6),
+        "learning_rate": (0.01, 0.05),
+        "l2_leaf_reg": (1, 5),
     },
 }
 
@@ -221,12 +226,11 @@ def get_best_params(
     currency,
     model_desc,
     cv=3,
-    n_iter=500,
+    n_iter=5,
     random_state=42,
 ):
     from crypto_analysis.ml_models.xgb_lgbm_catboost import train_model_on_fold
 
-    currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
     params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
@@ -234,9 +238,10 @@ def get_best_params(
     if os.path.exists(params_file):
         return load_best_params(params_file)
 
-    print(f"⏳ Оптимизация с Optuna для {model_desc}...")
+    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
 
     def objective(trial):
+        logger.info(f"--- 🚀 Начало испытания Optuna #{trial.number} ---")
         params = {}
         for param, values in param_grid.items():
             if isinstance(values, list):
@@ -247,10 +252,12 @@ def get_best_params(
                 else:
                     params[param] = trial.suggest_float(param, values[0], values[1])
 
+        params['random_state'] = random_state
+
         if "xgb" in model_desc:
             params.update(
                 {
-                    "tree_method": "gpu_hist",
+                    "tree_method": "hist",
                     "device": "cuda",
                     "objective": "multi:softprob",
                     "eval_metric": "mlogloss",
@@ -264,6 +271,7 @@ def get_best_params(
                     "objective": "multiclass",
                     "num_class": 3,
                     "metric": "multi_logloss",
+                    "verbosity": -1,
                 }
             )
         elif "catboost" in model_desc:
@@ -273,7 +281,6 @@ def get_best_params(
                     "devices": "0",
                     "loss_function": "MultiClass",
                     "eval_metric": "MultiClass",
-                    "classes_count": 3,
                 }
             )
 
@@ -281,34 +288,50 @@ def get_best_params(
         loss_scores = []
 
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
-            X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+            logger.info(f"  - Фолд {i+1}/{cv}: Подготовка данных...")
+            X_train, X_val = X.iloc[train_idx].copy(), X.iloc[val_idx].copy()
             y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
 
+            if "xgb" in model_desc:
+                X_train = pd.get_dummies(X_train, drop_first=True)
+                X_val = pd.get_dummies(X_val, drop_first=True)
+
+                train_cols = X_train.columns
+                val_cols = X_val.columns
+
+                missing_in_val = set(train_cols) - set(val_cols)
+                if missing_in_val:
+                    add_df = pd.DataFrame({col: 0 for col in missing_in_val}, index=X_val.index)
+                    X_val = pd.concat([X_val, add_df], axis=1)
+
+                missing_in_train = set(val_cols) - set(train_cols)
+                if missing_in_train:
+                    add_df = pd.DataFrame({col: 0 for col in missing_in_train}, index=X_train.index)
+                    X_train = pd.concat([X_train, add_df], axis=1)
+                
+                X_val = X_val[X_train.columns]
+
+            logger.info(f"  - Фолд {i+1}/{cv}: Обучение модели...")
             model = train_model_on_fold(
                 X_train, y_train, model_type=model_desc.split("_")[0], params=params
             )
+            
+            y_pred_proba = model.predict_proba(X_val)
 
-            if "xgb" in model_desc:
-                X_val = X_val.copy()
-                object_cols = X_val.select_dtypes(include="object").columns
-                if len(object_cols) > 0:
-                    X_val.loc[:, object_cols] = X_val[object_cols].astype("category")
-                y_pred_proba = model.predict(xgb.DMatrix(X_val, enable_categorical=True))
-            elif "lgb" in model_desc:
-                y_pred_proba = model.predict(X_val.values)
-            elif "catboost" in model_desc:
-                y_pred_proba = model.predict_proba(X_val)
-
-            loss = log_loss(y_val, y_pred_proba)
+            loss = log_loss(y_val, y_pred_proba, labels=[0, 1, 2])
+            logger.info(f"  - Фолд {i+1}/{cv}: Loss = {loss:.4f}")
             loss_scores.append(loss)
             trial.report(loss, i)
             if trial.should_prune():
+                logger.info(f"  - Испытание #{trial.number} прервано (pruned).")
                 raise optuna.TrialPruned()
 
             del model
             gc.collect()
 
-        return np.mean(loss_scores) if loss_scores else float("inf")
+        mean_loss = np.mean(loss_scores) if loss_scores else float("inf")
+        logger.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
+        return mean_loss
 
     study = optuna.create_study(
         direction="minimize",
@@ -318,7 +341,7 @@ def get_best_params(
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
-    print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
     return best_params
 
 
@@ -328,11 +351,10 @@ def get_best_params_gru(
     target_horizon,
     currency,
     model_desc,
-    n_iter=25,
+    n_iter=5,
     random_state=42,
     cv=2,
 ):
-    currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
     params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
@@ -340,7 +362,7 @@ def get_best_params_gru(
     if os.path.exists(params_file):
         return load_best_params(params_file)
 
-    print(f"⏳ Оптимизация с Optuna для {model_desc}...")
+    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
 
     def objective(trial):
         torch.cuda.empty_cache()
@@ -357,7 +379,6 @@ def get_best_params_gru(
         transformer.fit(df)
         X, y, _ = transformer.make_gru_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
@@ -404,7 +425,7 @@ def get_best_params_gru(
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
-    print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
     return best_params
 
 
@@ -414,11 +435,10 @@ def get_best_params_nbeats(
     target_horizon,
     currency,
     model_desc,
-    n_iter=25,
+    n_iter=5,
     random_state=42,
     cv=2,
 ):
-    currency = os.path.basename(currency)
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
     params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
@@ -426,14 +446,13 @@ def get_best_params_nbeats(
     if os.path.exists(params_file):
         return load_best_params(params_file)
 
-    print(f"⏳ Оптимизация с Optuna для {model_desc}...")
+    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
 
     def objective(trial):
         torch.cuda.empty_cache()
         torch.cuda.set_per_process_memory_fraction(0.5)
         hidden_size = trial.suggest_int("hidden_size", 16, 128)
         num_blocks = trial.suggest_int("num_blocks", 1, 5)
-        theta_size = 1
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
         batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
 
@@ -443,7 +462,6 @@ def get_best_params_nbeats(
         transformer.fit(df)
         X, y, _ = transformer.make_nbeats_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
@@ -456,7 +474,6 @@ def get_best_params_nbeats(
                 y_val,
                 batch_size=batch_size,
                 hidden_size=hidden_size,
-                theta_size=theta_size,
                 num_blocks=num_blocks,
                 learning_rate=learning_rate,
                 epochs=20,
@@ -490,7 +507,7 @@ def get_best_params_nbeats(
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
-    print(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
     return best_params
 
 
@@ -529,6 +546,6 @@ def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
 
     study = optuna.create_study(direction="minimize")
     study.optimize(objective, n_trials=n_trials)
-    print("Лучшие параметры:", study.best_params)
-    print("Лучший RMSE:", study.best_value)
+    logger.info("Лучшие параметры:", study.best_params)
+    logger.info("Лучший RMSE:", study.best_value)
     return study.best_params, study.best_value

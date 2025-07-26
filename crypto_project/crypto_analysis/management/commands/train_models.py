@@ -1,28 +1,52 @@
-import time
-import asyncio
 import logging
 from django.core.management.base import BaseCommand
-from crypto_analysis.ml_models.train_models import train_and_save_models # Убедитесь, что эта функция существует
+import warnings
+from crypto_analysis.ml_models.train_models import train_all_models
+from crypto_analysis.ml_models.hyperparams_tuner import load_and_preprocess_data_by_currency
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 logger = logging.getLogger(__name__)
 
-class Command(BaseCommand):
-    """
-    Обучает все модели на основе последних подготовленных данных из CSV-файлов.
-    """
-    help = "Шаг 2: Обучение моделей на подготовленных данных."
 
-    def handle(self, *args, **kwargs):
-        self.stdout.write(self.style.SUCCESS("🚀 Запуск обучения моделей..."))
-        start_time = time.time()
+class Command(BaseCommand):
+    help = 'Запускает обучение моделей машинного обучения для всех доступных криптовалют.'
+
+    def handle(self, *args, **options):
+        logger.info('🚀 Запуск обучения моделей...')
 
         try:
-            # Запускаем синхронную функцию обучения в отдельном потоке
-            asyncio.run(asyncio.to_thread(train_and_save_models))
-            
-            total_time = time.time() - start_time
-            self.stdout.write(self.style.SUCCESS(f"\n✅ Обучение всех моделей завершено за {total_time:.2f} сек!"))
+            logger.info('Шаг 1/3: Загрузка и предобработка данных...')
+            data_by_currency = load_and_preprocess_data_by_currency()
+
+            if not data_by_currency:
+                logger.error('Не найдены данные для обучения. Убедитесь, что файлы data_exports/ существуют.')
+                return
+
+            logger.info(f'Данные успешно загружены для валют: {list(data_by_currency.keys())}')
+
+            horizons = ["1h", "24h"]
+
+            for currency, data in data_by_currency.items():
+                if "unified" not in data or "processed" not in data:
+                    logger.warning(f'Пропуск валюты {currency}: отсутствуют unified или processed данные.')
+                    continue
+
+                df_unified = data['unified']
+                df_processed = data['processed']
+
+                for horizon in horizons:
+                    logger.info(f'--- Начинаем обучение для {currency} на горизонте {horizon} ---')
+
+                    train_all_models(
+                        df_unified=df_unified,
+                        df_processed=df_processed,
+                        currency=currency,
+                        horizon=horizon
+                    )
+                    logger.info(f'--- Обучение для {currency} на горизонте {horizon} завершено ---')
+
+            logger.info('✅ Все модели успешно обучены!')
 
         except Exception as e:
-            logger.error(f"Ошибка при обучении моделей: {e}", exc_info=True)
-            self.stdout.write(self.style.ERROR(f"Критическая ошибка: {e}")) 
+            logger.critical(f'Критическая ошибка: {e}', exc_info=True)

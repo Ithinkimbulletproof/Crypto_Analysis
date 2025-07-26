@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import os
 import warnings
+import logging
 from sklearn.preprocessing import StandardScaler
 from concurrent.futures import ProcessPoolExecutor
 from django.conf import settings
@@ -99,28 +100,13 @@ def build_unified_dataframe(as_of_date=None):
             method="nearest"
         )
 
-    indicator_cols = [
-        c
-        for c in df_merged.columns
-        if c not in ["cryptocurrency", "date", "news_hour"]
-        and df_merged[c].dtype != "O"
-    ]
-    for col in indicator_cols:
-        df_merged[f"{col}_missing"] = df_merged[col].isna().astype(int)
-        median = df_merged[col].median()
-        df_merged[col] = df_merged[col].fillna(median)
-
-        df_merged[col] = df_merged[col].replace([np.inf, -np.inf], np.nan)
-        df_merged[col] = df_merged[col].fillna(median)
-
-    if "close_price" in df_merged.columns:
-        df_merged["close_price"] = df_merged["close_price"].interpolate(method="linear")
+    df_merged.rename(columns={"cryptocurrency": "series"}, inplace=True)
 
     for col in ["close_price"]:
         if col in df_merged.columns:
-            df_merged[f"{col}_lag1"] = df_merged.groupby("cryptocurrency")[col].shift(1)
+            df_merged[f"{col}_lag1"] = df_merged.groupby("series")[col].shift(1)
             df_merged[f"{col}_rolling3"] = (
-                df_merged.groupby("cryptocurrency")[col]
+                df_merged.groupby("series")[col]
                 .rolling(window=3, min_periods=1)
                 .mean()
                 .reset_index(level=0, drop=True)
@@ -128,25 +114,25 @@ def build_unified_dataframe(as_of_date=None):
 
     main_symbol = None
     for sym in ["BTC/USDT", "BTCUSDT", "BTC"]:
-        if sym in df_merged["cryptocurrency"].unique():
+        if sym in df_merged["series"].unique():
             main_symbol = sym
             break
     if main_symbol is None:
-        main_symbol = df_merged["cryptocurrency"].unique()[0]
+        main_symbol = df_merged["series"].unique()[0]
 
     external_assets = set(getattr(settings, "EXTERNAL_ASSETS", []))
     windows = getattr(settings, "MARKET_WINDOWS", [7, 14, 30])
 
-    df_main = df_merged[df_merged["cryptocurrency"] == main_symbol][
+    df_main = df_merged[df_merged["series"] == main_symbol][
         ["date", "close_price"]
     ].copy()
     df_main = df_main.rename(columns={"close_price": f"close_{main_symbol}"})
     df_main = df_main.set_index("date")
 
     for asset in external_assets:
-        if asset not in df_merged["cryptocurrency"].unique():
+        if asset not in df_merged["series"].unique():
             continue
-        df_ext = df_merged[df_merged["cryptocurrency"] == asset][
+        df_ext = df_merged[df_merged["series"] == asset][
             ["date", "close_price"]
         ].copy()
         df_ext = df_ext.rename(columns={"close_price": f"close_{asset}"})
@@ -211,19 +197,8 @@ def preprocessing_data(df):
         if col not in numeric_cols and col not in ["close_price_1h", "close_price_24h"]:
             numeric_cols.append(col)
 
-    df[numeric_cols] = df[numeric_cols].fillna(df[numeric_cols].median())
-
-    df[numeric_cols] = df[numeric_cols].replace([np.inf, -np.inf], np.nan)
-    df[numeric_cols] = df[numeric_cols].fillna(df[numeric_cols].median())
-
-    df["close_price_1h"] = df.groupby("cryptocurrency")["close_price"].shift(-1)
-    df["close_price_24h"] = df.groupby("cryptocurrency")["close_price"].shift(-24)
-
-    features_to_scale = numeric_cols.copy()
-    if "close_price_1h" in features_to_scale:
-        features_to_scale.remove("close_price_1h")
-    if "close_price_24h" in features_to_scale:
-        features_to_scale.remove("close_price_24h")
+    df["close_price_1h"] = df.groupby("series")["close_price"].shift(-1)
+    df["close_price_24h"] = df.groupby("series")["close_price"].shift(-24)
 
     df_train_full = df.dropna(subset=["close_price_1h", "close_price_24h"]).reset_index(
         drop=True
@@ -231,6 +206,22 @@ def preprocessing_data(df):
     split_idx = int(len(df_train_full) * 0.8)
     df_train = df_train_full.iloc[:split_idx].copy().reset_index(drop=True)
     df_test = df_train_full.iloc[split_idx:].copy().reset_index(drop=True)
+
+    train_medians = df_train[numeric_cols].median()
+    df_train[numeric_cols] = df_train[numeric_cols].fillna(train_medians)
+    df_test[numeric_cols] = df_test[numeric_cols].fillna(train_medians)
+
+    df_train[numeric_cols] = df_train[numeric_cols].replace([np.inf, -np.inf], np.nan)
+    df_test[numeric_cols] = df_test[numeric_cols].replace([np.inf, -np.inf], np.nan)
+    df_train[numeric_cols] = df_train[numeric_cols].fillna(train_medians)
+    df_test[numeric_cols] = df_test[numeric_cols].fillna(train_medians)
+
+
+    features_to_scale = numeric_cols.copy()
+    if "close_price_1h" in features_to_scale:
+        features_to_scale.remove("close_price_1h")
+    if "close_price_24h" in features_to_scale:
+        features_to_scale.remove("close_price_24h")
 
     std_scaler = StandardScaler()
     X_train_std = std_scaler.fit_transform(df_train[features_to_scale])
@@ -278,12 +269,14 @@ def process_and_save_currency(currency_df_tuple):
     processed_data, features_to_scale = preprocessing_data(df_currency)
     unified_file = os.path.join(save_path, f"unified_data_{safe_currency}.csv")
     df_currency.to_csv(unified_file, index=False)
-    processed_train_std_file = os.path.join(
-        save_path, f"processed_train_std_{safe_currency}.csv"
+
+    processed_file = os.path.join(
+        save_path, f"processed_data_{safe_currency}.csv"
     )
-    processed_data["df_train_std"].to_csv(processed_train_std_file, index=False)
+    processed_data["df_train_std"].to_csv(processed_file, index=False)
+
     processed_full_std_file = os.path.join(
-        save_path, f"processed_full_std_{safe_currency}.csv"
+        save_path, f"processed_full_data_{safe_currency}.csv"
     )
     processed_data["df_full_std"].to_csv(processed_full_std_file, index=False)
     return f"Saved files for {currency}"
@@ -322,13 +315,13 @@ def save_csv_files_by_currency(as_of_date=None):
         | external_assets
         | {"FEAR_GREED"}
     )
-    currencies = [c for c in df["cryptocurrency"].unique() if c not in exclude_assets]
+    currencies = [c for c in df["series"].unique() if c not in exclude_assets]
     currency_dfs = [
-        (currency, df[df["cryptocurrency"] == currency].copy())
+        (currency, df[df["series"] == currency].copy())
         for currency in currencies
     ]
     with ProcessPoolExecutor(max_workers=4) as executor:
         results = executor.map(process_and_save_currency, currency_dfs)
         for result in results:
-            print(result)
+            logging.info(result)
     return save_path

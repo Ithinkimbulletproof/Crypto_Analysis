@@ -185,6 +185,13 @@ def calculate_indicators(data):
 
 
 def calculate_vwap(data):
+    data = data.copy()
+    data['date_col'] = data['date'].dt.date
     typical_price = (data["high_price"] + data["low_price"] + data["close_price"]) / 3
-    vwap = (typical_price * data["volume"]).cumsum() / data["volume"].cumsum()
+
+    data['tp_vol'] = typical_price * data['volume']
+    data['cum_tp_vol'] = data.groupby('date_col')['tp_vol'].cumsum()
+    data['cum_vol'] = data.groupby('date_col')['volume'].cumsum()
+    
+    vwap = data['cum_tp_vol'] / data['cum_vol']
     return vwap
