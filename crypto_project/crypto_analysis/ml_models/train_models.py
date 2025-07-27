@@ -11,9 +11,8 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_param_grid,
     save_model_with_metadata,
     get_best_params_gru,
-    get_best_params_nbeats,
 )
-from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model, train_nbeats_model
+from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
 import random
 import numpy as np
 import torch
@@ -133,7 +132,7 @@ def train_gru(df, horizon, currency, best_params=None, class_weights=None):
             num_layers=best_params["num_layers"],
             dropout=best_params["dropout"],
             learning_rate=best_params["learning_rate"],
-            epochs=2000,
+            epochs=500,
             class_weights=class_weights
         )
     else:
@@ -154,63 +153,10 @@ def train_gru(df, horizon, currency, best_params=None, class_weights=None):
             num_layers=best_params["num_layers"],
             dropout=best_params["dropout"],
             learning_rate=best_params["learning_rate"],
-            epochs=2000,
+            epochs=500,
             class_weights=class_weights
         )
     logger.info(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
-    return model
-
-
-def train_nbeats(df, horizon, currency, best_params=None, class_weights=None):
-    lookback = 24
-    logger.info(f"📊 Подготовка данных для N-BEATS ({horizon}) для {currency}...")
-    transformer = DataTransformer(lookback=lookback, target_horizon=horizon)
-    transformer.fit(df)
-    X, y, feature_cols = transformer.make_nbeats_data(df)
-
-    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-    y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
-
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, shuffle=False
-    )
-    logger.info(
-        f"🔍 Начинаем получение лучших параметров для N-BEATS ({horizon}) для {currency}..."
-    )
-    if best_params:
-        model = train_nbeats_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=best_params["batch_size"],
-            hidden_size=best_params["hidden_size"],
-            num_blocks=best_params["num_blocks"],
-            learning_rate=best_params["learning_rate"],
-            epochs=2000,
-            class_weights=class_weights
-        )
-    else:
-        best_params = get_best_params_nbeats(
-            df,
-            lookback,
-            horizon,
-            currency,
-            f"nbeats_{horizon}",
-        )
-        model = train_nbeats_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=best_params["batch_size"],
-            hidden_size=best_params["hidden_size"],
-            num_blocks=best_params["num_blocks"],
-            learning_rate=best_params["learning_rate"],
-            epochs=2000,
-            class_weights=class_weights
-        )
-    logger.info(f"✅ N-BEATS для {currency} ({horizon}) успешно обучен!")
     return model
 
 
@@ -277,13 +223,18 @@ def train_all_models(
     cat_model = train_catboost(X_train, y_train, safe_currency, horizon, class_weight=list(class_weights_dict.values()))
 
     train_nn_models = len(df_processed) > 5000
-    gru_model, nbeats_model, tft_model = None, None, None
+    gru_model, tft_model = None, None
     if train_nn_models:
         gru_model = train_gru(df_processed_with_target.copy(), horizon, safe_currency, class_weights=class_weights_tensor)
-        nbeats_model = train_nbeats(df_processed_with_target.copy(), horizon, safe_currency, class_weights=class_weights_tensor)
-        tft_model = TFTWrapper(horizon=horizon, class_weights=class_weights_tensor)
+        
+        # Для TFT веса классов передаются через специальную колонку в датафрейме
+        df_for_tft = df_processed_with_target.copy()
+        df_for_tft["sample_weight"] = df_for_tft["target"].map(class_weights_dict)
+        df_for_tft["sample_weight"].fillna(1.0, inplace=True) # Заполняем возможные пропуски
+        
+        tft_model = TFTWrapper(horizon=horizon)
         logger.info(f"🚀 Запуск обучения TFT для {safe_currency}, горизонт {horizon}...")
-        tft_model.train(df_processed_with_target.copy())
+        tft_model.train(df_for_tft)
         logger.info(f"✅ TFT для {safe_currency} ({horizon}) успешно обучен!")
     else:
         logger.warning(f"Предупреждение: для {currency} недостаточно данных ({len(df_processed)} записей). Нейросетевые модели будут пропущены.")
@@ -307,18 +258,8 @@ def train_all_models(
                 out_gru = gru_model(torch.tensor(X_gru_holdout, dtype=torch.float32).to(device))
                 base_preds_holdout.append(F.softmax(out_gru, dim=-1).cpu().numpy())
         else:
-             base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3))
+             base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3)) # Заполнение случайными значениями, если нет данных
 
-        X_nbeats_holdout, _, _ = transformer_seq.make_nbeats_data(holdout_data_for_nn)
-        X_nbeats_holdout = np.nan_to_num(X_nbeats_holdout)
-        if X_nbeats_holdout.size > 0:
-            nbeats_model.eval()
-            with torch.no_grad():
-                out_nbeats = nbeats_model(torch.tensor(X_nbeats_holdout, dtype=torch.float32).to(device))
-                base_preds_holdout.append(F.softmax(out_nbeats, dim=-1).cpu().numpy())
-        else:
-            base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3))
-            
         tft_preds = tft_model.predict(holdout_data_for_nn)
         if tft_preds.ndim == 3:
             tft_preds = tft_preds.reshape(-1, tft_preds.shape[-1])
@@ -342,7 +283,6 @@ def train_all_models(
     save_model_with_metadata(cat_model, f"catboost_{horizon}", safe_currency, {"unified": df_unified})
     if train_nn_models:
         save_model_with_metadata(gru_model, f"gru_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
-        save_model_with_metadata(nbeats_model, f"nbeats_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
         save_model_with_metadata(tft_model, f"tft_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch_forecasting")
     save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
 
@@ -356,19 +296,19 @@ def train_all_models(
     if train_nn_models:
         models_to_evaluate.update({
             "GRU": gru_model,
-            "N-BEATS": nbeats_model,
         })
 
     X_holdout_aligned_sklearn = X_holdout.iloc[:min_len]
 
     for name, model in models_to_evaluate.items():
-        if name in ["GRU", "N-BEATS"]:
-            model.eval()
-            with torch.no_grad():
+        if name in ["GRU"]:
+            # Для PyTorch моделей:
+            model.eval() # Переключение модели в режим оценки
+            with torch.no_grad(): # Отключение расчета градиентов для ускорения
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 if name == "GRU":
                     input_data = torch.tensor(X_gru_holdout[:min_len], dtype=torch.float32).to(device)
-                else:
+                else:  # N-BEATS
                     input_data = torch.tensor(X_nbeats_holdout[:min_len], dtype=torch.float32).to(device)
                 
                 logits = model(input_data)

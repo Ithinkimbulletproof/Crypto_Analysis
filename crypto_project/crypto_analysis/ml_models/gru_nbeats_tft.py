@@ -1,3 +1,4 @@
+import pandas as pd
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset
@@ -5,15 +6,18 @@ import torch.nn as nn
 import torch.optim as optim
 import pytorch_forecasting
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
+from pytorch_forecasting.data import GroupNormalizer
 from pytorch_forecasting.metrics import CrossEntropy
 import lightning.pytorch as pl
 import warnings
 import logging
 import copy
 
+# Игнорирование предупреждений
 warnings.filterwarnings("ignore", category=UserWarning)
 logger = logging.getLogger(__name__)
 
+# --- Модель GRU ---
 class GRUModel(nn.Module):
     def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=False):
         super(GRUModel, self).__init__()
@@ -60,7 +64,7 @@ def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num
     best_val_loss = float('inf')
     best_model_state = None
     patience_counter = 0
-    patience = 15
+    patience = 25 # Увеличено для более долгого обучения
 
     for epoch in range(epochs):
         model.train()
@@ -106,109 +110,18 @@ def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num
     return model, best_val_loss
 
 
-class NBEATSModel(nn.Module):
-    def __init__(self, input_size, hidden_size, num_blocks, learning_rate):
-        super(NBEATSModel, self).__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        self.num_blocks = num_blocks
-        self.blocks = nn.ModuleList()
-        self.blocks.append(NBEATSBlock(input_size, hidden_size))
-        for _ in range(num_blocks - 1):
-            self.blocks.append(NBEATSBlock(hidden_size, hidden_size))
-        self.fc = nn.Linear(hidden_size, 3)
-
-    def forward(self, x):
-        for block in self.blocks:
-            x = block(x)
-        return self.fc(x)
-
-class NBEATSBlock(nn.Module):
-    def __init__(self, input_size, hidden_size):
-        super(NBEATSBlock, self).__init__()
-        self.fc1 = nn.Linear(input_size, hidden_size)
-        self.fc2 = nn.Linear(hidden_size, hidden_size)
-        self.relu = nn.ReLU()
-
-    def forward(self, x):
-        x = self.relu(self.fc1(x))
-        return self.relu(self.fc2(x))
-
-def train_nbeats_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_blocks, learning_rate, epochs, class_weights=None):
-    print(f"Training N-BEATS (classification) with {epochs} epochs...")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    input_size = X_train.shape[1]
-    model = NBEATSModel(input_size, hidden_size, num_blocks, learning_rate).to(device)
-
-    train_dataset = TensorDataset(torch.tensor(X_train, dtype=torch.float32), torch.tensor(y_train, dtype=torch.long))
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_dataset = TensorDataset(torch.tensor(X_val, dtype=torch.float32), torch.tensor(y_val, dtype=torch.long))
-    val_loader = DataLoader(val_dataset, batch_size=batch_size)
-
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-    
-    best_val_loss = float('inf')
-    best_model_state = None
-    patience_counter = 0
-    patience = 15
-
-    for epoch in range(epochs):
-        model.train()
-        total_loss = 0
-        for X_batch, y_batch in train_loader:
-            X_batch, y_batch = X_batch.to(device), y_batch.to(device)
-            optimizer.zero_grad()
-            output = model(X_batch)
-            loss = criterion(output, y_batch)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-            
-        avg_train_loss = total_loss / len(train_loader)
-
-        model.eval()
-        total_val_loss = 0
-        with torch.no_grad():
-            for X_batch, y_batch in val_loader:
-                X_batch, y_batch = X_batch.to(device), y_batch.to(device)
-                output = model(X_batch)
-                val_loss = criterion(output, y_batch)
-                total_val_loss += val_loss.item()
-
-        avg_val_loss = total_val_loss / len(val_loader)
-
-        if (epoch + 1) % 1 == 0:
-            print(f'Epoch {epoch+1}/{epochs}, Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}')
-        
-        if avg_val_loss < best_val_loss:
-            best_val_loss = avg_val_loss
-            best_model_state = copy.deepcopy(model.state_dict())
-            patience_counter = 0
-        else:
-            patience_counter += 1
-            if patience_counter >= patience:
-                print(f'Ранняя остановка после {epoch+1} эпох')
-                break
-    
-    if best_model_state:
-        model.load_state_dict(best_model_state)
-                
-    return model
-
-
+# --- Модель TFT ---
 class TFTWrapper:
-    def __init__(self, horizon='1h', max_epochs=10, batch_size=64, lr=1e-3, class_weights=None, **kwargs):
-        self.horizon = 1 if horizon == '1h' else 24
+    def __init__(self, horizon='1h', max_epochs=10, batch_size=64, lr=1e-3, **kwargs):
+        self.horizon = 1 if horizon == '1h' else 24 # Должно быть положительным
         self.max_epochs = max_epochs
         self.batch_size = batch_size
         self.lr = lr
         self.model = None
         self.training_dataset = None
-        self.class_weights = class_weights
 
     def _prepare_data(self, df):
+        # --- Hotfix for data duplication and sanitizing column names for TFT ---
         logger.info("Sanitizing dataframe for TFT...")
 
         sanitized_cols = {col: col.replace('.', '_').replace('%', 'pct').replace(' ', '_') for col in df.columns}
@@ -250,7 +163,8 @@ class TFTWrapper:
         time_varying_known_reals = ['hour', 'day_of_week', 'time_idx']
         
         all_cols = set(df.columns)
-        excluded_cols = set(['date', 'target', 'series', 'time_idx'] + categorical_cols)
+        # Добавляем sample_weight в исключения, если колонка существует
+        excluded_cols = set(['date', 'target', 'series', 'time_idx', 'sample_weight'] + categorical_cols)
         time_varying_unknown_reals = [col for col in all_cols if col not in excluded_cols and df[col].dtype in [np.number, 'float64', 'int64']]
         
         for col in time_varying_unknown_reals:
@@ -269,12 +183,13 @@ class TFTWrapper:
             time_varying_known_reals=time_varying_known_reals,
             time_varying_unknown_categoricals=[],
             time_varying_unknown_reals=time_varying_unknown_reals,
-            target_normalizer=None,
+            target_normalizer=None, # Отключаем нормализацию для классификации
             categorical_encoders={col: pytorch_forecasting.data.encoders.NaNLabelEncoder(add_nan=True) for col in categorical_cols},
             add_relative_time_idx=True,
             add_target_scales=False,
             add_encoder_length=True,
-            allow_missing_timesteps=True
+            allow_missing_timesteps=True,
+            weight="sample_weight" if "sample_weight" in df.columns else None
         )
         return dataset
 
@@ -293,7 +208,7 @@ class TFTWrapper:
             dropout=0.1,
             hidden_continuous_size=16,
             output_size=3,
-            loss=CrossEntropy(weight=self.class_weights),
+            loss=CrossEntropy(),
             log_interval=10,
             reduce_on_plateau_patience=4,
         )

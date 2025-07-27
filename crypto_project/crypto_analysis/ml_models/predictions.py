@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 import joblib
 
-from crypto_analysis.ml_models.gru_nbeats_tft import GRUModel, NBEATSModel, TFTWrapper
+from crypto_analysis.ml_models.gru_nbeats_tft import GRUModel, TFTWrapper
 from pytorch_forecasting import TemporalFusionTransformer
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 
@@ -22,8 +22,9 @@ CONFIDENCE_THRESHOLD = 0.70
 
 
 def load_model_and_transformer(currency, horizon):
+    """Загружает все необходимые модели и трансформеры для одного пайплайна."""
     models = {}
-    base_model_names = ["xgb", "lgb", "catboost", "gru", "nbeats", "tft"]
+    base_model_names = ["xgb", "lgb", "catboost", "gru", "tft"]
     
     for name in base_model_names:
         model_name_with_horizon = f"{name}_{horizon}"
@@ -42,8 +43,6 @@ def load_model_and_transformer(currency, horizon):
             arch_params = metadata.get("arch_params", {})
             if "gru" in name:
                 model = GRUModel(**arch_params)
-            elif "nbeats" in name:
-                model = NBEATSModel(**arch_params)
             else:
                 logging.warning(f"Неизвестный тип pytorch модели для {name}")
                 continue
@@ -97,7 +96,7 @@ def load_model_and_transformer(currency, horizon):
     return models, transformers
 
 
-def make_predictions(window, lookback=24, currency=None):
+def make_predictions(window, lookback=24, currency=None, loaded_models=None, loaded_transformers=None, horizons_to_predict=None):
     if currency is None:
         currency = window["series"].iloc[0].replace("/", "_")
 
@@ -105,8 +104,16 @@ def make_predictions(window, lookback=24, currency=None):
         raise ValueError(f"Недостаточно данных для предсказания: нужно {lookback}, есть {len(window)}")
 
     results = {}
-    for horizon in HORIZONS:
-        models, transformers = load_model_and_transformer(currency, horizon)
+    
+    # Если горизонты не заданы, используем все доступные
+    horizons = horizons_to_predict if horizons_to_predict is not None else HORIZONS
+
+    for horizon in horizons:
+        # Если модели и трансформеры не переданы, загружаем их
+        if loaded_models is None or loaded_transformers is None:
+            models, transformers = load_model_and_transformer(currency, horizon)
+        else:
+            models, transformers = loaded_models, loaded_transformers
 
         if not models or 'stacking' not in models or not transformers or 'seq' not in transformers or 'tree' not in transformers:
             logging.warning(f"Пропускаем горизонт {horizon} для {currency}: не найдены все необходимые модели или трансформеры.")
@@ -116,7 +123,6 @@ def make_predictions(window, lookback=24, currency=None):
         data_std = transformer_seq.transform(window.copy())
         
         X_gru, _ = transformer_seq.make_gru_pred_data(data_std)
-        X_nbeats, _ = transformer_seq.make_nbeats_pred_data(data_std)
 
         base_preds = []
 
@@ -135,12 +141,6 @@ def make_predictions(window, lookback=24, currency=None):
                 out_gru = models['gru'](X_gru_tensor)
                 base_preds.append(F.softmax(out_gru, dim=-1).cpu().numpy()[0])
 
-        if 'nbeats' in models:
-            X_nbeats_tensor = torch.tensor(X_nbeats[-1:], dtype=torch.float32).to(device)
-            with torch.no_grad():
-                out_nbeats = models['nbeats'](X_nbeats_tensor)
-                base_preds.append(F.softmax(out_nbeats, dim=-1).cpu().numpy()[0])
-        
         if 'tft' in models:
             tft_preds = models['tft'].predict(window)
             if tft_preds.ndim == 3:

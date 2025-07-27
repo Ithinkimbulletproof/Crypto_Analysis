@@ -13,7 +13,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import log_loss, mean_squared_error
 from sklearn.model_selection import train_test_split
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
-from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model, train_nbeats_model
+from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
 import xgboost as xgb
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -167,12 +167,8 @@ def save_model_with_metadata(
             arch_params["dropout"] = model.dropout.p
             arch_params["use_attention"] = model.use_attention
 
-        elif isinstance(model, torch.nn.Module) and "NBEATSModel" in str(type(model)):
-            arch_params["input_size"] = model.input_size
-            arch_params["hidden_size"] = model.hidden_size
-            arch_params["num_blocks"] = model.num_blocks
-            
         elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
+            # Сохраняем все параметры, нужные для from_dataset
             arch_params['learning_rate'] = model.lr
             arch_params['hidden_size'] = model.model.hparams.hidden_size
             arch_params['attention_head_size'] = model.model.hparams.attention_head_size
@@ -351,7 +347,7 @@ def get_best_params_gru(
     target_horizon,
     currency,
     model_desc,
-    n_iter=5,
+    n_iter=25, # Увеличено
     random_state=42,
     cv=2,
 ):
@@ -394,7 +390,7 @@ def get_best_params_gru(
                 num_layers=num_layers,
                 dropout=dropout,
                 learning_rate=learning_rate,
-                epochs=20,
+                epochs=100, # Увеличено
             )
             model.eval()
             with torch.no_grad():
@@ -414,89 +410,7 @@ def get_best_params_gru(
         return np.mean(ce_scores) if ce_scores else float("inf")
 
     pruner = optuna.pruners.MedianPruner(
-        n_startup_trials=10, n_warmup_steps=2, interval_steps=1
-    )
-    study = optuna.create_study(
-        direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=random_state),
-        pruner=pruner,
-    )
-    study.optimize(objective, n_trials=n_iter)
-
-    best_params = study.best_params
-    save_best_params(best_params, params_file)
-    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
-    return best_params
-
-
-def get_best_params_nbeats(
-    df,
-    lookback,
-    target_horizon,
-    currency,
-    model_desc,
-    n_iter=5,
-    random_state=42,
-    cv=2,
-):
-    params_dir = os.path.join("hyperparams", currency)
-    os.makedirs(params_dir, exist_ok=True)
-    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
-
-    if os.path.exists(params_file):
-        return load_best_params(params_file)
-
-    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
-
-    def objective(trial):
-        torch.cuda.empty_cache()
-        torch.cuda.set_per_process_memory_fraction(0.5)
-        hidden_size = trial.suggest_int("hidden_size", 16, 128)
-        num_blocks = trial.suggest_int("num_blocks", 1, 5)
-        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
-
-        transformer = DataTransformer(
-            lookback=lookback, target_horizon=target_horizon, standardize=True
-        )
-        transformer.fit(df)
-        X, y, _ = transformer.make_nbeats_data(df)
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-        tscv = TimeSeriesSplit(n_splits=cv)
-        ce_scores = []
-        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
-            X_train, X_val = X[train_idx], X[val_idx]
-            y_train, y_val = y[train_idx], y[val_idx]
-            model = train_nbeats_model(
-                X_train,
-                X_val,
-                y_train,
-                y_val,
-                batch_size=batch_size,
-                hidden_size=hidden_size,
-                num_blocks=num_blocks,
-                learning_rate=learning_rate,
-                epochs=20,
-            )
-            model.eval()
-            with torch.no_grad():
-                X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-                y_val_tensor = (
-                    torch.tensor(y_val, dtype=torch.long).to(device).squeeze()
-                )
-                y_pred_logits = model(X_val_tensor)
-                criterion = torch.nn.CrossEntropyLoss()
-                loss = criterion(y_pred_logits, y_val_tensor)
-                ce_scores.append(loss.item())
-            trial.report(loss.item(), i)
-            if trial.should_prune():
-                raise optuna.TrialPruned()
-            del model
-            torch.cuda.empty_cache()
-        return np.mean(ce_scores) if ce_scores else float("inf")
-
-    pruner = optuna.pruners.MedianPruner(
-        n_startup_trials=10, n_warmup_steps=2, interval_steps=1
+        n_startup_trials=5, n_warmup_steps=10, interval_steps=1 # Скорректировано
     )
     study = optuna.create_study(
         direction="minimize",

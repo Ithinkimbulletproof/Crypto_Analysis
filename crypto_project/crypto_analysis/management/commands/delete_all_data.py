@@ -7,9 +7,12 @@ from crypto_analysis.models import (
 
 
 class Command(BaseCommand):
+    # --- Описание команды для Django ---
     help = "Удаляет все данные из указанных моделей"
 
     def handle(self, *args, **kwargs):
+        # --- Удаление данных из моделей ---
+        # Удаление всех записей из таблиц IndicatorData, MarketData и CryptoPrediction.
         IndicatorData.objects.all().delete()
         MarketData.objects.all().delete()
         CryptoPrediction.objects.all().delete()

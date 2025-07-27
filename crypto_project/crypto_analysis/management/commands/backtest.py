@@ -9,8 +9,8 @@ import traceback
 
 # --- Импорты моделей и утилит ---
 from crypto_analysis.ml_models.predictions import (
-    load_models_and_transformers,
-    make_prediction_with_loaded_models,
+    load_model_and_transformer,
+    make_predictions,
 )
 
 # --- Константы для бэктестирования ---
@@ -54,7 +54,7 @@ def run_single_backtest(
     # --- Загрузка обученных моделей и трансформеров ---
     # Модели загружаются один раз перед началом бэктеста для повышения эффективности.
     try:
-        models, transformers = load_models_and_transformers(currency, horizons=[horizon])
+        models, transformers = load_model_and_transformer(currency, horizon=horizon)
     except Exception as e:
         logging.error(f"Не удалось загрузить модели для {currency} ({horizon}): {e}")
         return
@@ -86,8 +86,8 @@ def run_single_backtest(
 
         # --- Получение предсказания от модели ---
         # Модель прогнозирует следующее движение (LONG, SHORT, HOLD).
-        results = make_prediction_with_loaded_models(
-            window, models, transformers, lookback=lookback, horizons=[horizon], currency=currency
+        results = make_predictions(
+            window, lookback=lookback, loaded_models=models, loaded_transformers=transformers, currency=currency, horizons_to_predict=[horizon]
         )
         signal = results[horizon]["signal"]
         confidence = results[horizon]["confidence"]
