@@ -17,24 +17,26 @@ import copy
 warnings.filterwarnings("ignore", category=UserWarning)
 logger = logging.getLogger(__name__)
 
-# --- Модель GRU ---
-class GRUModel(nn.Module):
+# --- Модель LSTM ---
+class LSTMModel(nn.Module):
     def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=False):
-        super(GRUModel, self).__init__()
+        super(LSTMModel, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.use_attention = use_attention
         
-        self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, dropout=dropout)
+        self.rnn = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=dropout)
         self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Linear(hidden_size, 3)
+        self.fc = nn.Linear(hidden_size, 3) # 3 класса: SHORT, HOLD, LONG
         
         if self.use_attention:
             self.attention = nn.Linear(hidden_size, 1)
 
     def forward(self, x):
         h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
-        out, hn = self.rnn(x, h0)
+        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+        
+        out, _ = self.rnn(x, (h0, c0))
         
         if self.use_attention:
             attn_weights = torch.softmax(self.attention(out), dim=1)
@@ -46,12 +48,12 @@ class GRUModel(nn.Module):
         out = self.fc(out)
         return out
 
-def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs, class_weights=None):
-    print(f"Обучение GRU с {epochs} эпохами...")
+def train_lstm_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs, class_weights=None):
+    print(f"Обучение LSTM с {epochs} эпохами...")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     input_size = X_train.shape[2]
-    model = GRUModel(input_size, hidden_size, num_layers, dropout).to(device)
+    model = LSTMModel(input_size, hidden_size, num_layers, dropout).to(device)
     
     train_dataset = TensorDataset(torch.tensor(X_train, dtype=torch.float32), torch.tensor(y_train, dtype=torch.long))
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)

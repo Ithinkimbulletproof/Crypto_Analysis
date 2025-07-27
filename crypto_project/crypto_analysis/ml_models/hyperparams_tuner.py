@@ -13,7 +13,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import log_loss, mean_squared_error
 from sklearn.model_selection import train_test_split
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
-from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
+from crypto_analysis.ml_models.lstm_tft import train_lstm_model
 import xgboost as xgb
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -160,7 +160,7 @@ def save_model_with_metadata(
         metadata["top_features"] = model.top_features
     if model_type == "pytorch":
         arch_params = {}
-        if isinstance(model, torch.nn.Module) and "GRUModel" in str(type(model)):
+        if isinstance(model, torch.nn.Module) and "LSTMModel" in str(type(model)):
             arch_params["input_size"] = model.rnn.input_size
             arch_params["hidden_size"] = model.hidden_size
             arch_params["num_layers"] = model.num_layers
@@ -206,6 +206,11 @@ param_grids = {
         "depth": (4, 6),
         "learning_rate": (0.01, 0.05),
         "l2_leaf_reg": (1, 5),
+    },
+    "svm": {
+        "C": (0.1, 10.0),
+        "gamma": (0.01, 1.0),
+        "kernel": ["rbf", "poly"],
     },
 }
 
@@ -341,13 +346,13 @@ def get_best_params(
     return best_params
 
 
-def get_best_params_gru(
+def get_best_params_lstm(
     df,
     lookback,
     target_horizon,
     currency,
     model_desc,
-    n_iter=25, # Увеличено
+    n_iter=25,
     random_state=42,
     cv=2,
 ):
@@ -373,14 +378,14 @@ def get_best_params_gru(
             lookback=lookback, target_horizon=target_horizon, standardize=True
         )
         transformer.fit(df)
-        X, y, _ = transformer.make_gru_data(df)
+        X, y, _ = transformer.make_lstm_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
-            model, _ = train_gru_model(
+            model, _ = train_lstm_model(
                 X_train,
                 X_val,
                 y_train,
@@ -390,7 +395,7 @@ def get_best_params_gru(
                 num_layers=num_layers,
                 dropout=dropout,
                 learning_rate=learning_rate,
-                epochs=100, # Увеличено
+                epochs=100,
             )
             model.eval()
             with torch.no_grad():

@@ -5,14 +5,15 @@ from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
+from sklearn.svm import SVC
 from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
 from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
     get_param_grid,
     save_model_with_metadata,
-    get_best_params_gru,
+    get_best_params_lstm,
 )
-from crypto_analysis.ml_models.gru_nbeats_tft import train_gru_model
+from crypto_analysis.ml_models.lstm_tft import train_lstm_model
 import random
 import numpy as np
 import torch
@@ -20,7 +21,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
 import os
 import torch.nn.functional as F
-from crypto_analysis.ml_models.gru_nbeats_tft import TFTWrapper
+from crypto_analysis.ml_models.lstm_tft import TFTWrapper
 from sklearn.utils.class_weight import compute_class_weight
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -105,12 +106,28 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight
     return model
 
 
-def train_gru(df, horizon, currency, best_params=None, class_weights=None):
+def train_svm(X, y, currency, horizon, use_top_features=False, class_weight=None):
+    """Обучает модель Support Vector Machine (SVC) с опциональным использованием весов классов."""
+    logger.info(f"🔍 Начинаем получение лучших параметров для SVM ({horizon}) для {currency}...")
+    best_params = get_best_params(
+        SVC, get_param_grid("svm"), X, y, currency, f"svm_{horizon}"
+    )
+    logger.info(f"⚙️ Лучшие параметры для SVM ({horizon}): {best_params}")
+    model = SVC(**best_params, class_weight=class_weight, probability=True) # probability=True для predict_proba
+
+    logger.info(f"🚀 Запуск обучения SVM для {currency}, горизонт {horizon}...")
+    model.fit(X, y)
+    logger.info(f"✅ SVM для {currency} ({horizon}) успешно обучен!")
+    return model
+
+
+def train_lstm(df, horizon, currency, best_params=None, class_weights=None):
+    """Обучает LSTM модель для временных рядов."""
     lookback = 24
-    logger.info(f"📊 Подготовка данных для GRU ({horizon}) для {currency}...")
+    logger.info(f"📊 Подготовка данных для LSTM ({horizon}) для {currency}...")
     transformer = DataTransformer(lookback=lookback, target_horizon=horizon)
     transformer.fit(df)
-    X, y, feature_cols = transformer.make_gru_data(df)
+    X, y, feature_cols = transformer.make_lstm_data(df)
 
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
     y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
@@ -119,10 +136,10 @@ def train_gru(df, horizon, currency, best_params=None, class_weights=None):
         X, y, test_size=0.2, shuffle=False
     )
     logger.info(
-        f"🔍 Начинаем получение лучших параметров для GRU ({horizon}) для {currency}..."
+        f"🔍 Начинаем получение лучших параметров для LSTM ({horizon}) для {currency}..."
     )
     if best_params:
-        model, best_val_loss = train_gru_model(
+        model, best_val_loss = train_lstm_model(
             X_train,
             X_val,
             y_train,
@@ -136,14 +153,14 @@ def train_gru(df, horizon, currency, best_params=None, class_weights=None):
             class_weights=class_weights
         )
     else:
-        best_params = get_best_params_gru(
+        best_params = get_best_params_lstm(
             df,
             lookback,
             horizon,
             currency,
-            f"gru_{horizon}",
+            f"lstm_{horizon}",
         )
-        model, best_val_loss = train_gru_model(
+        model, best_val_loss = train_lstm_model(
             X_train,
             X_val,
             y_train,
@@ -156,7 +173,7 @@ def train_gru(df, horizon, currency, best_params=None, class_weights=None):
             epochs=500,
             class_weights=class_weights
         )
-    logger.info(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
+    logger.info(f"✅ LSTM для {currency} ({horizon}) успешно обучен!")
     return model
 
 
@@ -221,11 +238,12 @@ def train_all_models(
     xgb_model = train_xgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_xgb)
     lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, class_weight=class_weights_dict)
     cat_model = train_catboost(X_train, y_train, safe_currency, horizon, class_weight=list(class_weights_dict.values()))
+    svm_model = train_svm(X_train, y_train, safe_currency, horizon, class_weight='balanced') # SVM использует 'balanced'
 
     train_nn_models = len(df_processed) > 5000
-    gru_model, tft_model = None, None
+    lstm_model, tft_model = None, None
     if train_nn_models:
-        gru_model = train_gru(df_processed_with_target.copy(), horizon, safe_currency, class_weights=class_weights_tensor)
+        lstm_model = train_lstm(df_processed_with_target.copy(), horizon, safe_currency, class_weights=class_weights_tensor)
         
         # Для TFT веса классов передаются через специальную колонку в датафрейме
         df_for_tft = df_processed_with_target.copy()
@@ -245,20 +263,21 @@ def train_all_models(
     base_preds_holdout.append(xgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(lgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(cat_model.predict_proba(X_holdout))
+    base_preds_holdout.append(svm_model.predict_proba(X_holdout))
 
     if train_nn_models:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         holdout_data_for_nn = df_processed_with_target.iloc[-(holdout_size + 24):]
         
-        X_gru_holdout, _, _ = transformer_seq.make_gru_data(holdout_data_for_nn)
-        X_gru_holdout = np.nan_to_num(X_gru_holdout)
-        if X_gru_holdout.size > 0:
-            gru_model.eval()
+        X_lstm_holdout, _, _ = transformer_seq.make_lstm_data(holdout_data_for_nn)
+        X_lstm_holdout = np.nan_to_num(X_lstm_holdout)
+        if X_lstm_holdout.size > 0:
+            lstm_model.eval()
             with torch.no_grad():
-                out_gru = gru_model(torch.tensor(X_gru_holdout, dtype=torch.float32).to(device))
-                base_preds_holdout.append(F.softmax(out_gru, dim=-1).cpu().numpy())
+                out_lstm = lstm_model(torch.tensor(X_lstm_holdout, dtype=torch.float32).to(device))
+                base_preds_holdout.append(F.softmax(out_lstm, dim=-1).cpu().numpy())
         else:
-             base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3)) # Заполнение случайными значениями, если нет данных
+             base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3))
 
         tft_preds = tft_model.predict(holdout_data_for_nn)
         if tft_preds.ndim == 3:
@@ -281,8 +300,9 @@ def train_all_models(
     save_model_with_metadata(xgb_model, f"xgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(lgb_model, f"lgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(cat_model, f"catboost_{horizon}", safe_currency, {"unified": df_unified})
+    save_model_with_metadata(svm_model, f"svm_{horizon}", safe_currency, {"unified": df_unified})
     if train_nn_models:
-        save_model_with_metadata(gru_model, f"gru_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
+        save_model_with_metadata(lstm_model, f"lstm_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
         save_model_with_metadata(tft_model, f"tft_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch_forecasting")
     save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
 
@@ -291,33 +311,41 @@ def train_all_models(
     logger.info(f"\n📈 Финальная оценка моделей на holdout-наборе ({len(y_holdout_aligned)} записей):")
     
     models_to_evaluate = {
-        "XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model
+        "XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model, "SVM": svm_model
     }
     if train_nn_models:
         models_to_evaluate.update({
-            "GRU": gru_model,
+            "LSTM": lstm_model,
+            "TFT": tft_model,
         })
 
     X_holdout_aligned_sklearn = X_holdout.iloc[:min_len]
 
     for name, model in models_to_evaluate.items():
-        if name in ["GRU"]:
+        if name in ["LSTM"]:
             # Для PyTorch моделей:
             model.eval() # Переключение модели в режим оценки
             with torch.no_grad(): # Отключение расчета градиентов для ускорения
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-                if name == "GRU":
-                    input_data = torch.tensor(X_gru_holdout[:min_len], dtype=torch.float32).to(device)
-                else:  # N-BEATS
-                    input_data = torch.tensor(X_nbeats_holdout[:min_len], dtype=torch.float32).to(device)
+                if name == "LSTM":
+                    input_data = torch.tensor(X_lstm_holdout[:min_len], dtype=torch.float32).to(device)
                 
                 logits = model(input_data)
                 proba = F.softmax(logits, dim=-1).cpu().numpy()
                 preds = np.argmax(proba, axis=1)
+        elif name == "TFT":
+            # Для модели TFT:
+            proba = model.predict(holdout_data_for_nn)
+            if proba.ndim == 3:
+                proba = proba.reshape(-1, proba.shape[-1])
+            proba = proba[:min_len] # Выравнивание длины
+            preds = np.argmax(proba, axis=1)
         else:
+            # Для Scikit-learn-совместимых моделей:
             preds = model.predict(X_holdout_aligned_sklearn)
             proba = model.predict_proba(X_holdout_aligned_sklearn)
 
+        # Расчет и логирование метрик
         f1 = f1_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
         precision = precision_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
         recall = recall_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
