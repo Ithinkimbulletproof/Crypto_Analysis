@@ -8,9 +8,9 @@ import torch
 import torch.nn.functional as F
 import joblib
 
-from crypto_analysis.ml_models.lstm_tft import LSTMModel, TFTWrapper
+from crypto_analysis.ml_models.sequential_models import GRUModel, TFTWrapper
 from pytorch_forecasting import TemporalFusionTransformer
-from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
+from crypto_analysis.ml_models.tree_models import DataTransformer
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -24,7 +24,7 @@ CONFIDENCE_THRESHOLD = 0.70
 def load_model_and_transformer(currency, horizon):
     """Загружает все необходимые модели и трансформеры для одного пайплайна."""
     models = {}
-    base_model_names = ["xgb", "lgb", "catboost", "svm", "lstm", "tft"]
+    base_model_names = ["xgb", "lgb", "catboost", "gru", "tft"]
     
     for name in base_model_names:
         model_name_with_horizon = f"{name}_{horizon}"
@@ -41,8 +41,8 @@ def load_model_and_transformer(currency, horizon):
 
         if model_type == "pytorch" and os.path.exists(model_path_pkl):
             arch_params = metadata.get("arch_params", {})
-            if "lstm" in name:
-                model = LSTMModel(**arch_params)
+            if "gru" in name:
+                model = GRUModel(**arch_params)
             else:
                 logging.warning(f"Неизвестный тип pytorch модели для {name}")
                 continue
@@ -105,11 +105,9 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
 
     results = {}
     
-    # Если горизонты не заданы, используем все доступные
     horizons = horizons_to_predict if horizons_to_predict is not None else HORIZONS
 
     for horizon in horizons:
-        # Если модели и трансформеры не переданы, загружаем их
         if loaded_models is None or loaded_transformers is None:
             models, transformers = load_model_and_transformer(currency, horizon)
         else:
@@ -118,28 +116,31 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         if not models or 'stacking' not in models or not transformers or 'seq' not in transformers or 'tree' not in transformers:
             logging.warning(f"Пропускаем горизонт {horizon} для {currency}: не найдены все необходимые модели или трансформеры.")
             continue
-
+            
         transformer_seq = transformers["seq"]
         data_std = transformer_seq.transform(window.copy())
         
-        X_lstm, _ = transformer_seq.make_lstm_pred_data(data_std)
+        X_gru, _ = transformer_seq.make_gru_pred_data(data_std)
 
         base_preds = []
 
         transformer_tree = transformers["tree"]
-        for name in ["xgb", "lgb", "catboost", "svm"]:
+        for name in ["xgb", "lgb", "catboost"]:
             if name in models:
                 X_tree = transformer_tree.transform(window.copy())
+                
                 X_tree = pd.DataFrame(X_tree, columns=transformer_tree.feature_cols_).fillna(0)
-                pred_proba = models[name].predict_proba(X_tree.iloc[[-1]])[0]
+                
+                model_to_predict = models[name]['model'] if isinstance(models[name], dict) else models[name]
+                pred_proba = model_to_predict.predict_proba(X_tree.iloc[[-1]])[0]
                 base_preds.append(pred_proba)
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        if 'lstm' in models:
-            X_lstm_tensor = torch.tensor(X_lstm[-1:], dtype=torch.float32).to(device)
+        if 'gru' in models:
+            X_gru_tensor = torch.tensor(X_gru[-1:], dtype=torch.float32).to(device)
             with torch.no_grad():
-                out_lstm = models['lstm'](X_lstm_tensor)
-                base_preds.append(F.softmax(out_lstm, dim=-1).cpu().numpy()[0])
+                out_gru = models['gru'](X_gru_tensor)
+                base_preds.append(F.softmax(out_gru, dim=-1).cpu().numpy()[0])
 
         if 'tft' in models:
             tft_preds = models['tft'].predict(window)

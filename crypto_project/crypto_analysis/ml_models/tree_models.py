@@ -95,24 +95,6 @@ class DataTransformer:
             y.append(target[i + self.lookback])
         return np.array(X), np.array(y), self.feature_cols_
 
-    def make_nbeats_data(self, df):
-        df = self.transform(df)
-
-        if 'target' in df.columns:
-            target = df['target'].values
-        else:
-            target_col = self._target_col()
-            if target_col not in df.columns:
-                raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
-            target = df[target_col].values.reshape(-1, 1)
-
-        features = df[self.feature_cols_].values
-        X, y = [], []
-        for i in range(len(features) - self.lookback):
-            X.append(features[i : i + self.lookback].flatten())
-            y.append(target[i + self.lookback])
-        return np.array(X), np.array(y), self.feature_cols_
-
     def make_gru_pred_data(self, df):
         df = self.transform(df)
         features = df[self.feature_cols_].values
@@ -122,26 +104,11 @@ class DataTransformer:
             self.feature_cols_,
         )
 
-    def make_nbeats_pred_data(self, df):
-        df = self.transform(df)
-        features = df[self.feature_cols_].values
-        X = [
-            features[i - self.lookback : i].flatten()
-            for i in range(self.lookback, len(df))
-        ]
-        return np.array(X), self.feature_cols_
-
     def make_single_gru_pred_sequence(self, df):
         df_transformed = self.transform(df.tail(self.lookback))
         features = df_transformed[self.feature_cols_].values
         X_gru = features.reshape(1, self.lookback, len(self.feature_cols_))
         return X_gru, self.feature_cols_
-
-    def make_single_nbeats_pred_sequence(self, df):
-        df_transformed = self.transform(df.tail(self.lookback))
-        features = df_transformed[self.feature_cols_].values
-        X_nbeats = features.flatten().reshape(1, -1)
-        return X_nbeats, self.feature_cols_
 
     def save(self, path):
         joblib.dump(self, path)

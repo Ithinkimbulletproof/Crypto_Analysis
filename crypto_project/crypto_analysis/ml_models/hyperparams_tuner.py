@@ -12,9 +12,11 @@ from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import log_loss, mean_squared_error
 from sklearn.model_selection import train_test_split
-from crypto_analysis.ml_models.xgb_lgbm_catboost import DataTransformer
-from crypto_analysis.ml_models.lstm_tft import train_lstm_model
+from crypto_analysis.ml_models.tree_models import DataTransformer
+from crypto_analysis.ml_models.sequential_models import train_gru_model, TFTWrapper
 import xgboost as xgb
+from pytorch_forecasting.data.timeseries import TimeSeriesDataSet
+from pytorch_forecasting.metrics import CrossEntropy
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -160,15 +162,7 @@ def save_model_with_metadata(
         metadata["top_features"] = model.top_features
     if model_type == "pytorch":
         arch_params = {}
-        if isinstance(model, torch.nn.Module) and "LSTMModel" in str(type(model)):
-            arch_params["input_size"] = model.rnn.input_size
-            arch_params["hidden_size"] = model.hidden_size
-            arch_params["num_layers"] = model.num_layers
-            arch_params["dropout"] = model.dropout.p
-            arch_params["use_attention"] = model.use_attention
-
-        elif isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
-            # Сохраняем все параметры, нужные для from_dataset
+        if isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
             arch_params['learning_rate'] = model.lr
             arch_params['hidden_size'] = model.model.hparams.hidden_size
             arch_params['attention_head_size'] = model.model.hparams.attention_head_size
@@ -207,11 +201,6 @@ param_grids = {
         "learning_rate": (0.01, 0.05),
         "l2_leaf_reg": (1, 5),
     },
-    "svm": {
-        "C": (0.1, 10.0),
-        "gamma": (0.01, 1.0),
-        "kernel": ["rbf", "poly"],
-    },
 }
 
 
@@ -220,42 +209,51 @@ def get_param_grid(model_type):
 
 
 def get_best_params(
-    model_class,
-    param_grid,
-    X,
-    y,
+    X_train,
+    y_train,
+    model_type,
     currency,
-    model_desc,
-    cv=3,
-    n_iter=5,
-    random_state=42,
+    horizon,
+    n_splits=3,
+    n_iter=25,
+    nn_params=None,
+    param_grids=None,
+    class_weights_tensor=None,
+    force_retune=False,
 ):
-    from crypto_analysis.ml_models.xgb_lgbm_catboost import train_model_on_fold
-
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
-    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
+    safe_currency = currency.replace("/", "_")
+    model_name_full = f"{model_type}_{horizon}"
+    params_file = os.path.join(params_dir, f"{model_name_full}_best_params.json")
 
-    if os.path.exists(params_file):
-        return load_best_params(params_file)
+    if os.path.exists(params_file) and not force_retune:
+        logging.info(f"✅ Загрузка лучших параметров из {params_file}")
+        with open(params_file, "r") as f:
+            return json.load(f)
 
-    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
+    logging.info(f"⏳ Оптимизация с Optuna для {model_name_full}...")
+
+    X_objective, y_objective = X_train, y_train
+
+    from crypto_analysis.ml_models.tree_models import train_model_on_fold
 
     def objective(trial):
-        logger.info(f"--- 🚀 Начало испытания Optuna #{trial.number} ---")
+        logging.info(f"--- 🚀 Начало испытания Optuna #{trial.number} ---")
         params = {}
-        for param, values in param_grid.items():
-            if isinstance(values, list):
-                params[param] = trial.suggest_categorical(param, values)
-            elif isinstance(values, tuple):
-                if isinstance(values[0], int):
-                    params[param] = trial.suggest_int(param, values[0], values[1])
-                else:
-                    params[param] = trial.suggest_float(param, values[0], values[1])
+        if model_type in ["xgb", "lgb", "catboost"]:
+            params = {
+                key: trial.suggest_categorical(key, value)
+                if isinstance(value[0], str)
+                else trial.suggest_int(key, value[0], value[1])
+                if isinstance(value[0], int)
+                else trial.suggest_float(key, value[0], value[1])
+                for key, value in param_grids[model_type].items()
+            }
 
-        params['random_state'] = random_state
+        params['random_state'] = 42
 
-        if "xgb" in model_desc:
+        if model_type == "xgb":
             params.update(
                 {
                     "tree_method": "hist",
@@ -265,7 +263,7 @@ def get_best_params(
                     "num_class": 3,
                 }
             )
-        elif "lgb" in model_desc:
+        elif model_type == "lgb":
             params.update(
                 {
                     "device": "gpu",
@@ -273,9 +271,10 @@ def get_best_params(
                     "num_class": 3,
                     "metric": "multi_logloss",
                     "verbosity": -1,
+                    "is_unbalance": True,
                 }
             )
-        elif "catboost" in model_desc:
+        elif model_type == "catboost":
             params.update(
                 {
                     "task_type": "GPU",
@@ -285,68 +284,69 @@ def get_best_params(
                 }
             )
 
-        tscv = TimeSeriesSplit(n_splits=cv)
+        tscv = TimeSeriesSplit(n_splits=n_splits)
         loss_scores = []
 
-        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
-            logger.info(f"  - Фолд {i+1}/{cv}: Подготовка данных...")
-            X_train, X_val = X.iloc[train_idx].copy(), X.iloc[val_idx].copy()
-            y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+        for i, (train_idx, val_idx) in enumerate(tscv.split(X_objective)):
+            logging.info(f"  - Фолд {i+1}/{n_splits}: Подготовка данных...")
+            X_train_fold, X_val_fold = X_objective.iloc[train_idx].copy(), X_objective.iloc[val_idx].copy()
+            y_train_fold, y_val_fold = y_objective.iloc[train_idx], y_objective.iloc[val_idx]
 
-            if "xgb" in model_desc:
-                X_train = pd.get_dummies(X_train, drop_first=True)
-                X_val = pd.get_dummies(X_val, drop_first=True)
+            if model_type == "xgb":
+                X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
+                X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
 
-                train_cols = X_train.columns
-                val_cols = X_val.columns
+                train_cols = X_train_fold.columns
+                val_cols = X_val_fold.columns
 
                 missing_in_val = set(train_cols) - set(val_cols)
                 if missing_in_val:
-                    add_df = pd.DataFrame({col: 0 for col in missing_in_val}, index=X_val.index)
-                    X_val = pd.concat([X_val, add_df], axis=1)
+                    add_df = pd.DataFrame({col: 0 for col in missing_in_val}, index=X_val_fold.index)
+                    X_val_fold = pd.concat([X_val_fold, add_df], axis=1)
 
                 missing_in_train = set(val_cols) - set(train_cols)
                 if missing_in_train:
-                    add_df = pd.DataFrame({col: 0 for col in missing_in_train}, index=X_train.index)
-                    X_train = pd.concat([X_train, add_df], axis=1)
+                    add_df = pd.DataFrame({col: 0 for col in missing_in_train}, index=X_train_fold.index)
+                    X_train_fold = pd.concat([X_train_fold, add_df], axis=1)
                 
-                X_val = X_val[X_train.columns]
+                X_val_fold = X_val_fold[X_train_fold.columns]
 
-            logger.info(f"  - Фолд {i+1}/{cv}: Обучение модели...")
+            logging.info(f"  - Фолд {i+1}/{n_splits}: Обучение модели...")
             model = train_model_on_fold(
-                X_train, y_train, model_type=model_desc.split("_")[0], params=params
+                X_train_fold, y_train_fold, model_type=model_type.split("_")[0], params=params
             )
             
-            y_pred_proba = model.predict_proba(X_val)
+            y_pred_proba = model.predict_proba(X_val_fold)
 
-            loss = log_loss(y_val, y_pred_proba, labels=[0, 1, 2])
-            logger.info(f"  - Фолд {i+1}/{cv}: Loss = {loss:.4f}")
+            loss = log_loss(y_val_fold, y_pred_proba, labels=[0, 1, 2])
+            logging.info(f"  - Фолд {i+1}/{n_splits}: Loss = {loss:.4f}")
             loss_scores.append(loss)
             trial.report(loss, i)
             if trial.should_prune():
-                logger.info(f"  - Испытание #{trial.number} прервано (pruned).")
+                logging.info(f"  - Испытание #{trial.number} прервано (pruned).")
                 raise optuna.TrialPruned()
 
             del model
             gc.collect()
 
         mean_loss = np.mean(loss_scores) if loss_scores else float("inf")
-        logger.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
+        logging.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
         return mean_loss
 
     study = optuna.create_study(
         direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=random_state),
+        sampler=optuna.samplers.TPESampler(seed=42),
+        pruner=optuna.pruners.MedianPruner(),
     )
     study.optimize(objective, n_trials=n_iter)
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
-    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    logging.info(f"✅ Лучшие параметры для {model_name_full}: {best_params}")
     return best_params
 
 
-def get_best_params_lstm(
+def get_best_params_gru(
     df,
     lookback,
     target_horizon,
@@ -367,7 +367,6 @@ def get_best_params_lstm(
 
     def objective(trial):
         torch.cuda.empty_cache()
-        torch.cuda.set_per_process_memory_fraction(0.5)
         hidden_size = trial.suggest_int("hidden_size", 16, 128)
         num_layers = trial.suggest_int("num_layers", 1, 2)
         dropout = trial.suggest_float("dropout", 0.0, 0.5)
@@ -378,14 +377,14 @@ def get_best_params_lstm(
             lookback=lookback, target_horizon=target_horizon, standardize=True
         )
         transformer.fit(df)
-        X, y, _ = transformer.make_lstm_data(df)
+        X, y, _ = transformer.make_gru_data(df)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         tscv = TimeSeriesSplit(n_splits=cv)
         ce_scores = []
         for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
             X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
-            model, _ = train_lstm_model(
+            model, _ = train_gru_model(
                 X_train,
                 X_val,
                 y_train,
@@ -414,9 +413,7 @@ def get_best_params_lstm(
             torch.cuda.empty_cache()
         return np.mean(ce_scores) if ce_scores else float("inf")
 
-    pruner = optuna.pruners.MedianPruner(
-        n_startup_trials=5, n_warmup_steps=10, interval_steps=1 # Скорректировано
-    )
+    pruner = optuna.pruners.MedianPruner()
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=random_state),
@@ -424,6 +421,81 @@ def get_best_params_lstm(
     )
     study.optimize(objective, n_trials=n_iter)
 
+    best_params = study.best_params
+    save_best_params(best_params, params_file)
+    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
+    return best_params
+
+
+def get_best_params_tft(
+    df,
+    currency,
+    model_desc,
+    n_iter=5, # Меньше итераций, т.к. TFT тяжелее
+    random_state=42,
+    cv=2,
+):
+    params_dir = os.path.join("hyperparams", currency)
+    os.makedirs(params_dir, exist_ok=True)
+    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
+
+    if os.path.exists(params_file):
+        return load_best_params(params_file)
+    
+    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
+
+    def objective(trial):
+        torch.cuda.empty_cache()
+
+        hidden_size = trial.suggest_categorical("hidden_size", [16, 32, 64])
+        attention_head_size = trial.suggest_categorical("attention_head_size", [1, 2, 4])
+        dropout = trial.suggest_float("dropout", 0.1, 0.3)
+        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
+
+        # TimeSeriesSplit не подходит для TFT напрямую, будем делить датафрейм
+        train_size = int(len(df) * 0.8)
+        train_df = df.iloc[:train_size]
+        val_df = df.iloc[train_size:]
+
+        model_params = {
+            'hidden_size': hidden_size,
+            'attention_head_size': attention_head_size,
+            'dropout': dropout,
+            'learning_rate': learning_rate,
+            'output_size': 3,
+            'loss': CrossEntropy()
+        }
+        
+        try:
+            tft_model = TFTWrapper(horizon='1h', **model_params)
+            tft_model.train(train_df)
+            
+            # Валидация
+            predict_dataloader = tft_model.model.predict(
+                TimeSeriesDataSet.from_dataset(tft_model.dataset_params, val_df),
+                mode="raw"
+            )["prediction"]
+
+            predictions = torch.softmax(predict_dataloader, dim=-1).cpu().numpy()
+            
+            # Для валидации нужно выровнять y_true
+            # Это упрощенная валидация, т.к. to_dataloader создает сложный набор
+            y_true = val_df['target'].values[-len(predictions):] 
+            
+            loss = log_loss(y_true, predictions, labels=[0, 1, 2])
+
+        except Exception as e:
+            logger.error(f"Ошибка в испытании Optuna для TFT: {e}")
+            loss = float("inf") # Плохая метрика при ошибке
+
+        del tft_model
+        torch.cuda.empty_cache()
+
+        return loss
+
+    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_state))
+    study.optimize(objective, n_trials=n_iter)
+    
     best_params = study.best_params
     save_best_params(best_params, params_file)
     logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")

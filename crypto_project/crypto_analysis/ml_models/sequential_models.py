@@ -1,0 +1,226 @@
+import torch
+import torch.nn as nn
+import lightning.pytorch as pl
+from pytorch_forecasting.models import TemporalFusionTransformer
+from torch.utils.data import TensorDataset, DataLoader
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from pytorch_forecasting.data import TimeSeriesDataSet
+import pandas as pd
+import numpy as np
+import logging
+from pandas.api import types as ptypes
+
+logger = logging.getLogger(__name__)
+
+class GRUModel(nn.Module):
+    def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=False):
+        super(GRUModel, self).__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.use_attention = use_attention
+        
+        gru_dropout = dropout if num_layers > 1 else 0
+        self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, dropout=gru_dropout, bidirectional=True)
+        self.dropout = nn.Dropout(dropout)
+        
+        fc_input_size = hidden_size * 2  # Удваиваем, так как GRU двунаправленная
+        self.fc = nn.Linear(fc_input_size, 3) # 3 класса: SHORT, HOLD, LONG
+        
+        if self.use_attention:
+            self.attention = nn.Linear(hidden_size * 2, 1)
+
+    def forward(self, x):
+        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device) # Удваиваем для двунаправленной
+        
+        out, _ = self.rnn(x, h0)
+        
+        if self.use_attention:
+            attn_weights = torch.softmax(self.attention(out), dim=1)
+            out = torch.sum(attn_weights * out, dim=1)
+        else:
+            out = out[:, -1, :]
+            
+        out = self.dropout(out)
+        out = self.fc(out)
+        return out
+
+def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs=100, class_weights=None):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    
+    X_train_tensor = torch.tensor(X_train, dtype=torch.float32).to(device)
+    y_train_tensor = torch.tensor(y_train, dtype=torch.long).squeeze().to(device)
+    X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
+    y_val_tensor = torch.tensor(y_val, dtype=torch.long).squeeze().to(device)
+
+    train_dataset = TensorDataset(X_train_tensor, y_train_tensor)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+
+    model = GRUModel(
+        input_size=X_train.shape[2],
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        dropout=dropout
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    scheduler = ReduceLROnPlateau(optimizer, 'min', patience=10, factor=0.5, verbose=False)
+    
+    best_val_loss = float('inf')
+    patience_counter = 0
+    patience = 50
+
+    for epoch in range(epochs):
+        model.train()
+        for X_batch, y_batch in train_loader:
+            optimizer.zero_grad()
+            outputs = model(X_batch)
+            loss = criterion(outputs, y_batch)
+            loss.backward()
+            optimizer.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_outputs = model(X_val_tensor)
+            val_loss = criterion(val_outputs, y_val_tensor)
+        
+        scheduler.step(val_loss)
+
+        if (epoch + 1) % 10 == 0:
+            current_lr = optimizer.param_groups[0]['lr']
+            logger.info(f'GRU Epoch [{epoch+1}/{epochs}], Val Loss: {val_loss.item():.4f}, LR: {current_lr:.6f}')
+        
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            patience_counter = 0
+        else:
+            patience_counter += 1
+            if patience_counter >= patience:
+                logger.info(f"GRU Early stopping at epoch {epoch+1}")
+                break
+                
+    return model, best_val_loss
+
+
+class TFTWrapper:
+    def __init__(self, horizon='1h', **kwargs):
+        self.horizon = horizon
+        self.model = None
+        self.dataset_params = None
+        kwargs.setdefault('logging_metrics', [])
+        self.training_params = kwargs
+        self.lr = kwargs.get('learning_rate', 0.001)
+
+    def _prepare_dataframe(self, df):
+        df = df.copy()
+
+        original_cols = df.columns
+        sanitized_cols = original_cols.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
+        df.columns = sanitized_cols
+
+        if df.columns.has_duplicates:
+            duplicated_cols = df.columns[df.columns.duplicated()].unique().tolist()
+            logger.warning(f"Обнаружены дублирующиеся колонки после санитайзинга: {duplicated_cols}. Оставляю первое вхождение.")
+            df = df.loc[:, ~df.columns.duplicated(keep='first')]
+
+        if not ptypes.is_datetime64_any_dtype(df['date']):
+            df['date'] = pd.to_datetime(df['date'])
+
+        df['time_idx'] = (df['date'] - df['date'].min()).dt.total_seconds() // 3600
+        df['time_idx'] = df['time_idx'].astype(int)
+
+        df['series'] = 0
+
+        target_col = 'target'
+        time_idx_col = 'time_idx'
+        static_categoricals = []
+        time_varying_known_categoricals = []
+        time_varying_known_reals = [col for col in ['hour', 'day_of_week', 'day_of_month', 'week_of_year', 'month'] if col in df.columns]
+        time_varying_unknown_reals = [col for col in df.columns if col not in [target_col, time_idx_col, 'date', 'series'] + static_categoricals + time_varying_known_categoricals + time_varying_known_reals]
+
+        for col in time_varying_known_reals + time_varying_unknown_reals:
+             if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+
+        df[target_col] = df[target_col].astype(str).astype('category')
+
+        return df
+
+    def _create_dataset(self, df: pd.DataFrame) -> TimeSeriesDataSet:
+        target_col = 'target'
+        time_idx_col = 'time_idx'
+        group_ids_cols = ['series']
+        static_categoricals = []
+        time_varying_known_categoricals = []
+        time_varying_known_reals = [col for col in ['hour', 'day_of_week', 'day_of_month', 'week_of_year', 'month'] if col in df.columns]
+        time_varying_unknown_reals = [col for col in df.columns if col not in [target_col, time_idx_col, 'date', 'series'] + static_categoricals + time_varying_known_categoricals + time_varying_known_reals]
+
+        max_prediction_length = 24 if self.horizon == '24h' else 1
+        max_encoder_length = 72
+
+        return TimeSeriesDataSet(
+            df,
+            time_idx=time_idx_col,
+            target=target_col,
+            group_ids=group_ids_cols,
+            max_encoder_length=max_encoder_length,
+            max_prediction_length=max_prediction_length,
+            static_categoricals=static_categoricals,
+            time_varying_known_categoricals=time_varying_known_categoricals,
+            time_varying_known_reals=time_varying_known_reals,
+            time_varying_unknown_reals=time_varying_unknown_reals,
+            allow_missing_timesteps=True,
+            add_target_scales=False,
+            add_relative_time_idx=True,
+        )
+
+    def train(self, df: pd.DataFrame):
+        prepared_df = self._prepare_dataframe(df)
+        
+        max_prediction_length = 24 if self.horizon == '24h' else 1
+        training_cutoff = prepared_df['time_idx'].max() - max_prediction_length
+        
+        train_df = prepared_df[lambda x: x.time_idx <= training_cutoff]
+
+        if train_df.empty:
+            logger.warning("Not enough data to create a training set for TFT, skipping training.")
+            return
+
+        train_dataset = self._create_dataset(train_df)
+        self.dataset_params = train_dataset.get_parameters()
+        val_dataset = TimeSeriesDataSet.from_dataset(train_dataset, prepared_df, stop_randomization=True)
+
+        train_dataloader = train_dataset.to_dataloader(train=True, batch_size=64, num_workers=0)
+        val_dataloader = val_dataset.to_dataloader(train=False, batch_size=256, num_workers=0)
+        
+        self.model = TemporalFusionTransformer.from_dataset(
+            train_dataset,
+            learning_rate=self.lr,
+            **self.training_params
+        )
+        
+        trainer = pl.Trainer(
+            max_epochs=3,
+            accelerator="auto",
+            devices="auto",
+            gradient_clip_val=0.1,
+            callbacks=[],
+            logger=True,
+            enable_model_summary=False,
+            enable_progress_bar=True,
+            num_sanity_val_steps=0 if len(val_dataset) == 0 else -1
+        )
+        trainer.fit(self.model, train_dataloaders=train_dataloader, val_dataloaders=val_dataloader)
+
+    def predict(self, df: pd.DataFrame):
+        if self.model is None or self.dataset_params is None:
+            raise ValueError("Модель не обучена или отсутствуют параметры датасета. Вызовите .train() сначала.")
+        
+        prepared_df = self._prepare_dataframe(df)
+        
+        predict_dataset = TimeSeriesDataSet.from_parameters(self.dataset_params, prepared_df, stop_randomization=True)
+        predict_dataloader = predict_dataset.to_dataloader(train=False, batch_size=256, num_workers=0)
+
+        raw_predictions = self.model.predict(predict_dataloader, mode="raw")
+        predictions = raw_predictions["prediction"]
+        return predictions.cpu().numpy()
