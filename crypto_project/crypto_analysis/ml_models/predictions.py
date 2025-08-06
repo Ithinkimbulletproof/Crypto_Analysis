@@ -1,12 +1,12 @@
-import logging
 import os
 import json
+import torch
+import joblib
+import logging
+import warnings
 import numpy as np
 import pandas as pd
-import warnings
-import torch
 import torch.nn.functional as F
-import joblib
 
 from crypto_analysis.ml_models.sequential_models import GRUModel, TFTWrapper
 from pytorch_forecasting import TemporalFusionTransformer
@@ -22,7 +22,6 @@ CONFIDENCE_THRESHOLD = 0.70
 
 
 def load_model_and_transformer(currency, horizon):
-    """Загружает все необходимые модели и трансформеры для одного пайплайна."""
     models = {}
     base_model_names = ["xgb", "lgb", "catboost", "gru", "tft"]
     

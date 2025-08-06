@@ -1,14 +1,24 @@
 import torch
+import optuna
+import logging
+import warnings
+import numpy as np
+import pandas as pd
 import torch.nn as nn
 import lightning.pytorch as pl
-from pytorch_forecasting.models import TemporalFusionTransformer
+from pandas.api import types as ptypes
 from torch.utils.data import TensorDataset, DataLoader
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from pytorch_forecasting.data import TimeSeriesDataSet
-import pandas as pd
-import numpy as np
-import logging
-from pandas.api import types as ptypes
+from optuna.integration import PyTorchLightningPruningCallback
+from pytorch_forecasting.models import TemporalFusionTransformer
+
+warnings.filterwarnings(
+    "ignore",
+    message="Attribute 'loss' is an instance of `nn.Module` and is already saved during checkpointing.",
+    category=UserWarning,
+    module="lightning.pytorch.utilities.parsing"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +33,14 @@ class GRUModel(nn.Module):
         self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, dropout=gru_dropout, bidirectional=True)
         self.dropout = nn.Dropout(dropout)
         
-        fc_input_size = hidden_size * 2  # Удваиваем, так как GRU двунаправленная
-        self.fc = nn.Linear(fc_input_size, 3) # 3 класса: SHORT, HOLD, LONG
+        fc_input_size = hidden_size * 2
+        self.fc = nn.Linear(fc_input_size, 3)
         
         if self.use_attention:
             self.attention = nn.Linear(hidden_size * 2, 1)
 
     def forward(self, x):
-        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device) # Удваиваем для двунаправленной
+        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
         
         out, _ = self.rnn(x, h0)
         
@@ -44,7 +54,7 @@ class GRUModel(nn.Module):
         out = self.fc(out)
         return out
 
-def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs=100, class_weights=None):
+def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs=100, class_weights=None, num_workers=0):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     X_train_tensor = torch.tensor(X_train, dtype=torch.float32).to(device)
@@ -53,7 +63,7 @@ def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num
     y_val_tensor = torch.tensor(y_val, dtype=torch.long).squeeze().to(device)
 
     train_dataset = TensorDataset(X_train_tensor, y_train_tensor)
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
 
     model = GRUModel(
         input_size=X_train.shape[2],
@@ -68,7 +78,7 @@ def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num
     
     best_val_loss = float('inf')
     patience_counter = 0
-    patience = 50
+    patience = 25
 
     for epoch in range(epochs):
         model.train()
@@ -158,8 +168,7 @@ class TFTWrapper:
         max_prediction_length = 24 if self.horizon == '24h' else 1
         max_encoder_length = 72
 
-        return TimeSeriesDataSet(
-            df,
+        dataset_kwargs = dict(
             time_idx=time_idx_col,
             target=target_col,
             group_ids=group_ids_cols,
@@ -174,7 +183,15 @@ class TFTWrapper:
             add_relative_time_idx=True,
         )
 
-    def train(self, df: pd.DataFrame):
+        if 'sample_weight' in df.columns:
+            dataset_kwargs['weight'] = 'sample_weight'
+
+        return TimeSeriesDataSet(
+            df,
+            **dataset_kwargs
+        )
+
+    def train(self, df: pd.DataFrame, trial: optuna.Trial = None):
         prepared_df = self._prepare_dataframe(df)
         
         max_prediction_length = 24 if self.horizon == '24h' else 1
@@ -192,25 +209,36 @@ class TFTWrapper:
 
         train_dataloader = train_dataset.to_dataloader(train=True, batch_size=64, num_workers=0)
         val_dataloader = val_dataset.to_dataloader(train=False, batch_size=256, num_workers=0)
-        
+
+        training_params = self.training_params.copy()
+        training_params.pop('learning_rate', None)
+
         self.model = TemporalFusionTransformer.from_dataset(
             train_dataset,
             learning_rate=self.lr,
-            **self.training_params
+            **training_params
         )
         
+        callbacks = []
+        if trial:
+            pruning_callback = PyTorchLightningPruningCallback(trial, monitor="val_loss")
+            callbacks.append(pruning_callback)
+
         trainer = pl.Trainer(
             max_epochs=3,
             accelerator="auto",
             devices="auto",
             gradient_clip_val=0.1,
-            callbacks=[],
+            callbacks=callbacks,
             logger=True,
             enable_model_summary=False,
             enable_progress_bar=True,
             num_sanity_val_steps=0 if len(val_dataset) == 0 else -1
         )
         trainer.fit(self.model, train_dataloaders=train_dataloader, val_dataloaders=val_dataloader)
+
+        val_loss = trainer.callback_metrics.get("val_loss")
+        return val_loss.item() if val_loss is not None else float("inf")
 
     def predict(self, df: pd.DataFrame):
         if self.model is None or self.dataset_params is None:

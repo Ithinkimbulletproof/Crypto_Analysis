@@ -1,22 +1,21 @@
-import pandas as pd
-import numpy as np
-import optuna
 import os
-import json
 import gc
-import warnings
-import logging
+import json
 import torch
 import joblib
+import optuna
+import logging
+import warnings
+import numpy as np
+import pandas as pd
+import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import log_loss, mean_squared_error
 from sklearn.model_selection import train_test_split
+from pytorch_forecasting.metrics import CrossEntropy
+from sklearn.metrics import log_loss, mean_squared_error
 from crypto_analysis.ml_models.tree_models import DataTransformer
 from crypto_analysis.ml_models.sequential_models import train_gru_model, TFTWrapper
-import xgboost as xgb
-from pytorch_forecasting.data.timeseries import TimeSeriesDataSet
-from pytorch_forecasting.metrics import CrossEntropy
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -182,24 +181,38 @@ def save_model_with_metadata(
 
 param_grids = {
     "xgb": {
-        "n_estimators": (100, 200),
-        "max_depth": (3, 5),
-        "learning_rate": (0.01, 0.05),
-        "subsample": (0.7, 0.9),
-        "colsample_bytree": (0.7, 0.9),
+        "n_estimators": (300, 1500),
+        "max_depth": (4, 12),
+        "learning_rate": (0.005, 0.3),
+        "subsample": (0.5, 1.0),
+        "colsample_bytree": (0.5, 1.0),
+        "colsample_bylevel": (0.5, 1.0),
+        "reg_alpha": (0, 10),
+        "reg_lambda": (0, 10),
+        "min_child_weight": (1, 10),
+        "gamma": (0, 5),
     },
     "lgb": {
-        "n_estimators": (100, 200),
-        "learning_rate": (0.01, 0.05),
-        "num_leaves": (20, 50),
-        "bagging_fraction": (0.7, 0.9),
-        "feature_fraction": (0.7, 0.9),
+        "n_estimators": (300, 1500),
+        "learning_rate": (0.005, 0.3),
+        "num_leaves": (20, 200),
+        "max_depth": (4, 12),
+        "subsample": (0.5, 1.0),
+        "colsample_bytree": (0.5, 1.0),
+        "reg_alpha": (0, 10),
+        "reg_lambda": (0, 10),
+        "min_child_samples": (5, 50),
+        "min_child_weight": (0.001, 10),
     },
     "catboost": {
-        "iterations": (100, 200),
-        "depth": (4, 6),
-        "learning_rate": (0.01, 0.05),
-        "l2_leaf_reg": (1, 5),
+        "iterations": (300, 1500),
+        "depth": (4, 12),
+        "learning_rate": (0.005, 0.3),
+        "l2_leaf_reg": (1, 20),
+        "border_count": (32, 255),
+        "bagging_temperature": (0, 10),
+        "random_strength": (0, 10),
+        "one_hot_max_size": (2, 25),
     },
 }
 
@@ -214,8 +227,8 @@ def get_best_params(
     model_type,
     currency,
     horizon,
-    n_splits=3,
-    n_iter=25,
+    n_splits=5,
+    n_iter=75,
     nn_params=None,
     param_grids=None,
     class_weights_tensor=None,
@@ -431,7 +444,7 @@ def get_best_params_tft(
     df,
     currency,
     model_desc,
-    n_iter=5, # Меньше итераций, т.к. TFT тяжелее
+    n_iter=1,
     random_state=42,
     cv=2,
 ):
@@ -452,7 +465,6 @@ def get_best_params_tft(
         dropout = trial.suggest_float("dropout", 0.1, 0.3)
         learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
 
-        # TimeSeriesSplit не подходит для TFT напрямую, будем делить датафрейм
         train_size = int(len(df) * 0.8)
         train_df = df.iloc[:train_size]
         val_df = df.iloc[train_size:]
@@ -468,25 +480,11 @@ def get_best_params_tft(
         
         try:
             tft_model = TFTWrapper(horizon='1h', **model_params)
-            tft_model.train(train_df)
-            
-            # Валидация
-            predict_dataloader = tft_model.model.predict(
-                TimeSeriesDataSet.from_dataset(tft_model.dataset_params, val_df),
-                mode="raw"
-            )["prediction"]
-
-            predictions = torch.softmax(predict_dataloader, dim=-1).cpu().numpy()
-            
-            # Для валидации нужно выровнять y_true
-            # Это упрощенная валидация, т.к. to_dataloader создает сложный набор
-            y_true = val_df['target'].values[-len(predictions):] 
-            
-            loss = log_loss(y_true, predictions, labels=[0, 1, 2])
+            loss = tft_model.train(train_df, trial=trial)
 
         except Exception as e:
             logger.error(f"Ошибка в испытании Optuna для TFT: {e}")
-            loss = float("inf") # Плохая метрика при ошибке
+            loss = float("inf")
 
         del tft_model
         torch.cuda.empty_cache()

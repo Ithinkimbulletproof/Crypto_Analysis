@@ -1,11 +1,23 @@
+import os
+import torch
+import random
 import logging
-import pandas as pd
 import warnings
-from sklearn.model_selection import train_test_split
+import numpy as np
+import pandas as pd
+import torch.nn.functional as F
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
+from sklearn.linear_model import LogisticRegression
+from pytorch_forecasting.metrics import CrossEntropy
+from sklearn.model_selection import train_test_split
+from sklearn.utils.class_weight import compute_class_weight
+
 from crypto_analysis.ml_models.tree_models import DataTransformer
+from crypto_analysis.ml_models.prophet_model import train_prophet
+from crypto_analysis.ml_models.sequential_models import TFTWrapper, train_gru_model
+from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
 from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
     get_param_grid,
@@ -13,16 +25,6 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params_gru,
     get_best_params_tft
 )
-import random
-import numpy as np
-import torch
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
-import os
-import torch.nn.functional as F
-from crypto_analysis.ml_models.sequential_models import TFTWrapper, train_gru_model
-from sklearn.utils.class_weight import compute_class_weight
-from pytorch_forecasting.metrics import CrossEntropy
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -116,7 +118,6 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight
     return model
 
 def train_gru(df, horizon, currency, best_params=None, class_weights=None):
-    """Обучает GRU модель для временных рядов."""
     lookback = 24
     logger.info(f"📊 Подготовка данных для GRU ({horizon}) для {currency}...")
     transformer = DataTransformer(lookback=lookback, target_horizon=horizon)
@@ -202,7 +203,6 @@ def train_all_models(
     y = df_processed_with_target["target"]
     X = df_processed_with_target.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h"], errors='ignore')
 
-    # Глобальная очистка названий колонок для всех моделей
     X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
     logger.info(f"Размеры X: {X.shape}, y: {y.shape}")
@@ -235,6 +235,10 @@ def train_all_models(
     lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, class_weight=class_weights_dict)
     cat_model = train_catboost(X_train, y_train, safe_currency, horizon, class_weight=list(class_weights_dict.values()))
     
+    prophet_model, prophet_forecast = train_prophet(df_processed_with_target.iloc[:-holdout_size], df_processed_with_target.iloc[-holdout_size:])
+
+
+
     train_nn_models = len(df_processed) > 5000
     gru_model, tft_model = None, None
     if train_nn_models:
@@ -262,7 +266,12 @@ def train_all_models(
     base_preds_holdout.append(xgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(lgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(cat_model.predict_proba(X_holdout))
-    
+
+    yhat = prophet_forecast['yhat'].values
+    prophet_logits = np.vstack([-yhat, np.ones_like(yhat), yhat]).T
+    proba_prophet = F.softmax(torch.tensor(prophet_logits, dtype=torch.float32), dim=-1).cpu().numpy()
+    base_preds_holdout.append(proba_prophet)
+
     if train_nn_models:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         holdout_data_for_nn = df_processed_with_target.iloc[-(holdout_size + 24):].copy()
@@ -302,11 +311,12 @@ def train_all_models(
     else:
         logger.warning(f"Невозможно обучить стекинг-модель для {currency} ({horizon}): в holdout-наборе меньше 2 классов. Пропускаем.")
 
-
     logger.info("\n--- Сохранение моделей ---")
     save_model_with_metadata(xgb_model, f"xgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(lgb_model, f"lgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(cat_model, f"catboost_{horizon}", safe_currency, {"unified": df_unified})
+    save_model_with_metadata(prophet_model, f"prophet_{horizon}", safe_currency, {"unified": df_unified})
+
     if train_nn_models:
         save_model_with_metadata(gru_model, f"gru_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
         save_model_with_metadata(tft_model, f"tft_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch_forecasting")
@@ -322,7 +332,7 @@ def train_all_models(
     logger.info(f"\n📈 Финальная оценка моделей на holdout-наборе ({len(y_holdout_aligned)} записей):")
     
     models_to_evaluate = {
-        "XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model
+        "XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model, "Prophet": prophet_model
     }
     if train_nn_models:
         models_to_evaluate.update({
@@ -343,6 +353,10 @@ def train_all_models(
         elif name == "TFT":
             proba = tft_proba[:min_len]
             preds = np.argmax(proba, axis=1)
+        elif name == "Prophet":
+            proba = proba_prophet[:min_len]
+            preds = np.argmax(proba, axis=1)
+
         else:
             preds = model.predict(X_holdout_aligned_sklearn)
             proba = model.predict_proba(X_holdout_aligned_sklearn)
