@@ -181,38 +181,36 @@ def save_model_with_metadata(
 
 param_grids = {
     "xgb": {
-        "n_estimators": (300, 1500),
-        "max_depth": (4, 12),
-        "learning_rate": (0.005, 0.3),
-        "subsample": (0.5, 1.0),
-        "colsample_bytree": (0.5, 1.0),
-        "colsample_bylevel": (0.5, 1.0),
-        "reg_alpha": (0, 10),
-        "reg_lambda": (0, 10),
-        "min_child_weight": (1, 10),
-        "gamma": (0, 5),
+        "n_estimators": (200, 800),
+        "max_depth": (4, 8),
+        "learning_rate": (0.01, 0.15),
+        "subsample": (0.7, 1.0),
+        "colsample_bytree": (0.7, 1.0),
+        "reg_alpha": (0, 3),
+        "reg_lambda": (0, 3),
+        "min_child_weight": (1, 5),
+        "gamma": (0, 2),
     },
     "lgb": {
-        "n_estimators": (300, 1500),
-        "learning_rate": (0.005, 0.3),
-        "num_leaves": (20, 200),
-        "max_depth": (4, 12),
-        "subsample": (0.5, 1.0),
-        "colsample_bytree": (0.5, 1.0),
-        "reg_alpha": (0, 10),
-        "reg_lambda": (0, 10),
-        "min_child_samples": (5, 50),
-        "min_child_weight": (0.001, 10),
+        "n_estimators": (200, 800),
+        "learning_rate": (0.01, 0.15),
+        "num_leaves": (31, 100),
+        "max_depth": (4, 8),
+        "subsample": (0.7, 1.0),
+        "colsample_bytree": (0.7, 1.0),
+        "reg_alpha": (0, 3),
+        "reg_lambda": (0, 3),
+        "min_child_samples": (10, 30),
+        "min_child_weight": (0.001, 5),
     },
     "catboost": {
-        "iterations": (300, 1500),
-        "depth": (4, 12),
-        "learning_rate": (0.005, 0.3),
-        "l2_leaf_reg": (1, 20),
-        "border_count": (32, 255),
-        "bagging_temperature": (0, 10),
-        "random_strength": (0, 10),
-        "one_hot_max_size": (2, 25),
+        "iterations": (200, 800),
+        "depth": (4, 8),
+        "learning_rate": (0.01, 0.15),
+        "l2_leaf_reg": (1, 10),
+        "border_count": (32, 128),
+        "bagging_temperature": (0, 3),
+        "random_strength": (0, 3),
     },
 }
 
@@ -228,7 +226,7 @@ def get_best_params(
     currency,
     horizon,
     n_splits=5,
-    n_iter=75,
+    n_iter=60,
     nn_params=None,
     param_grids=None,
     class_weights_tensor=None,
@@ -365,7 +363,7 @@ def get_best_params_gru(
     target_horizon,
     currency,
     model_desc,
-    n_iter=25,
+    n_iter=15,
     random_state=42,
     cv=2,
 ):
@@ -380,11 +378,11 @@ def get_best_params_gru(
 
     def objective(trial):
         torch.cuda.empty_cache()
-        hidden_size = trial.suggest_int("hidden_size", 16, 128)
+        hidden_size = trial.suggest_int("hidden_size", 32, 64)
         num_layers = trial.suggest_int("num_layers", 1, 2)
-        dropout = trial.suggest_float("dropout", 0.0, 0.5)
-        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
+        dropout = trial.suggest_float("dropout", 0.1, 0.3)
+        learning_rate = trial.suggest_float("learning_rate", 5e-4, 5e-3, log=True)
+        batch_size = trial.suggest_categorical("batch_size", [32, 64])
 
         transformer = DataTransformer(
             lookback=lookback, target_horizon=target_horizon, standardize=True

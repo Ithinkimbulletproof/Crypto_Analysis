@@ -13,10 +13,11 @@ from sklearn.linear_model import LogisticRegression
 from pytorch_forecasting.metrics import CrossEntropy
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
-
 from crypto_analysis.ml_models.tree_models import DataTransformer
 from crypto_analysis.ml_models.prophet_model import train_prophet
 from crypto_analysis.ml_models.sequential_models import TFTWrapper, train_gru_model
+from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
 from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
 from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
@@ -200,8 +201,12 @@ def train_all_models(
     df_processed_with_target.dropna(subset=["target"], inplace=True)
     df_processed_with_target["target"] = df_processed_with_target["target"].astype(int)
 
-    y = df_processed_with_target["target"]
-    X = df_processed_with_target.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h"], errors='ignore')
+    logger.info("🔧 Применяем Feature Engineering...")
+    feature_engineer = FeatureEngineer()
+    df_enhanced = feature_engineer.engineer_features(df_processed_with_target)
+    
+    y = df_enhanced["target"]
+    X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h"], errors='ignore')
 
     X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
@@ -302,12 +307,18 @@ def train_all_models(
     X_stacking = np.concatenate(base_preds_holdout_aligned, axis=1)
     X_stacking = np.nan_to_num(X_stacking)
 
-    logger.info("\n--- Обучение стекинг-модели ---")
+    logger.info("\n--- Обучение продвинутого стекинга ---")
     stacking_model = None
+    multi_level_stacking = None
+    
     if len(np.unique(y_holdout_aligned)) > 1:
-        stacking_model = LogisticRegression(solver='liblinear', random_state=42, class_weight='balanced')
+        stacking_model = AdvancedStacking()
         stacking_model.fit(X_stacking, y_holdout_aligned)
-        logger.info(f"✅ Стекинг-модель для {currency} ({horizon}) успешно обучена!")
+
+        multi_level_stacking = MultiLevelStacking()
+        multi_level_stacking.fit(base_preds_holdout_aligned, y_holdout_aligned)
+        
+        logger.info(f"✅ Продвинутый стекинг для {currency} ({horizon}) успешно обучен!")
     else:
         logger.warning(f"Невозможно обучить стекинг-модель для {currency} ({horizon}): в holdout-наборе меньше 2 классов. Пропускаем.")
 
@@ -322,6 +333,8 @@ def train_all_models(
         save_model_with_metadata(tft_model, f"tft_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch_forecasting")
     if stacking_model:
         save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
+    if multi_level_stacking:
+        save_model_with_metadata(multi_level_stacking, f"multi_stacking_{horizon}", safe_currency, {"unified": df_unified})
 
     logger.info(f"\n🎉 Обучение для {currency} на горизонте {horizon} завершено!")
 
@@ -376,6 +389,17 @@ def train_all_models(
         precision_stacking = precision_score(y_holdout_aligned, stacking_preds, average="weighted")
         recall_stacking = recall_score(y_holdout_aligned, stacking_preds, average="weighted")
         roc_auc_stacking = roc_auc_score(y_holdout_aligned, stacking_proba, multi_class='ovr', average='weighted', labels=classes)
-        logger.info(f"Holdout Stacking -> F1: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}, Recall: {recall_stacking:.4f}, ROC-AUC: {roc_auc_stacking:.4f}")
-        logger.info("Confusion Matrix for Stacking on holdout:")
+        logger.info(f"Holdout Advanced Stacking ({stacking_model.best_meta_name}) -> F1: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}, Recall: {recall_stacking:.4f}, ROC-AUC: {roc_auc_stacking:.4f}")
+        logger.info("Confusion Matrix for Advanced Stacking on holdout:")
         logger.info(confusion_matrix(y_holdout_aligned, stacking_preds))
+
+    if multi_level_stacking:
+        ml_stacking_preds = multi_level_stacking.predict(base_preds_holdout_aligned)
+        ml_stacking_proba = multi_level_stacking.predict_proba(base_preds_holdout_aligned)
+        f1_ml_stacking = f1_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
+        precision_ml_stacking = precision_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
+        recall_ml_stacking = recall_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
+        roc_auc_ml_stacking = roc_auc_score(y_holdout_aligned, ml_stacking_proba, multi_class='ovr', average='weighted', labels=classes)
+        logger.info(f"Holdout Multi-Level Stacking (L1:{multi_level_stacking.level1_name}, L2:{multi_level_stacking.level2_name}) -> F1: {f1_ml_stacking:.4f}, Precision: {precision_ml_stacking:.4f}, Recall: {recall_ml_stacking:.4f}, ROC-AUC: {roc_auc_ml_stacking:.4f}")
+        logger.info("Confusion Matrix for Multi-Level Stacking on holdout:")
+        logger.info(confusion_matrix(y_holdout_aligned, ml_stacking_preds))

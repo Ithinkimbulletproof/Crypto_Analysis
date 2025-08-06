@@ -22,37 +22,70 @@ warnings.filterwarnings(
 
 logger = logging.getLogger(__name__)
 
-class GRUModel(nn.Module):
-    def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=False):
-        super(GRUModel, self).__init__()
+class ImprovedGRUModel(nn.Module):
+    def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=True):
+        super(ImprovedGRUModel, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.use_attention = use_attention
-        
+
         gru_dropout = dropout if num_layers > 1 else 0
-        self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, dropout=gru_dropout, bidirectional=True)
-        self.dropout = nn.Dropout(dropout)
-        
-        fc_input_size = hidden_size * 2
-        self.fc = nn.Linear(fc_input_size, 3)
-        
+        self.rnn = nn.GRU(input_size, hidden_size, num_layers, 
+                         batch_first=True, dropout=gru_dropout, bidirectional=True)
+
         if self.use_attention:
-            self.attention = nn.Linear(hidden_size * 2, 1)
+            self.multihead_attn = nn.MultiheadAttention(
+                hidden_size * 2, num_heads=4, dropout=dropout, batch_first=True
+            )
+
+        self.bn1 = nn.BatchNorm1d(hidden_size * 2)
+
+        self.residual_fc = nn.Linear(input_size, hidden_size * 2)
+
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout * 0.5)
+
+        self.fc1 = nn.Linear(hidden_size * 2, hidden_size)
+        self.fc2 = nn.Linear(hidden_size, hidden_size // 2)
+        self.fc3 = nn.Linear(hidden_size // 2, 3)
+
+        self.relu = nn.ReLU()
+        self.gelu = nn.GELU()
 
     def forward(self, x):
-        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
-        
-        out, _ = self.rnn(x, h0)
-        
+        batch_size, seq_len, _ = x.size()
+
+        h0 = torch.zeros(self.num_layers * 2, batch_size, self.hidden_size).to(x.device)
+
+        gru_out, _ = self.rnn(x, h0)
+
         if self.use_attention:
-            attn_weights = torch.softmax(self.attention(out), dim=1)
-            out = torch.sum(attn_weights * out, dim=1)
+            attn_out, _ = self.multihead_attn(gru_out, gru_out, gru_out)
+            combined = gru_out + attn_out
+            out = combined[:, -1, :]
         else:
-            out = out[:, -1, :]
-            
-        out = self.dropout(out)
-        out = self.fc(out)
+            out = gru_out[:, -1, :]
+
+        residual = self.residual_fc(x[:, -1, :])
+        out = out + residual
+
+        out = self.bn1(out)
+
+        out = self.dropout1(out)
+        out = self.fc1(out)
+        out = self.gelu(out)
+        
+        out = self.dropout2(out)
+        out = self.fc2(out)
+        out = self.relu(out)
+        
+        out = self.fc3(out)
+        
         return out
+
+class GRUModel(ImprovedGRUModel):
+    def __init__(self, input_size, hidden_size, num_layers, dropout, use_attention=False):
+        super().__init__(input_size, hidden_size, num_layers, dropout, use_attention=True)
 
 def train_gru_model(X_train, X_val, y_train, y_val, batch_size, hidden_size, num_layers, dropout, learning_rate, epochs=100, class_weights=None, num_workers=0):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
