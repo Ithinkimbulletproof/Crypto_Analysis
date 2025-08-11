@@ -8,8 +8,6 @@ import numpy as np
 import pandas as pd
 import torch.nn.functional as F
 
-from crypto_analysis.ml_models.sequential_models import GRUModel, TFTWrapper
-from pytorch_forecasting import TemporalFusionTransformer
 from crypto_analysis.ml_models.tree_models import DataTransformer
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -23,7 +21,7 @@ CONFIDENCE_THRESHOLD = 0.70
 
 def load_model_and_transformer(currency, horizon):
     models = {}
-    base_model_names = ["xgb", "lgb", "catboost", "gru", "tft"]
+    base_model_names = ["xgb", "lgb", "catboost"]
     
     for name in base_model_names:
         model_name_with_horizon = f"{name}_{horizon}"
@@ -37,45 +35,7 @@ def load_model_and_transformer(currency, horizon):
         model_type = metadata.get("model_type")
         model_path_pkl = os.path.join(MODEL_DIR, f"{model_name_with_horizon}_{currency}.pkl")
         model_path_pt = os.path.join(MODEL_DIR, f"{model_name_with_horizon}_{currency}.pt")
-
-        if model_type == "pytorch" and os.path.exists(model_path_pkl):
-            arch_params = metadata.get("arch_params", {})
-            if "gru" in name:
-                model = GRUModel(**arch_params)
-            else:
-                logging.warning(f"Неизвестный тип pytorch модели для {name}")
-                continue
-            model.load_state_dict(torch.load(model_path_pkl))
-            model.to("cuda" if torch.cuda.is_available() else "cpu")
-            model.eval()
-            models[name] = model
-        elif model_type == "pytorch_forecasting" and os.path.exists(model_path_pt):
-            arch_params = metadata.get("arch_params", {})
-            if not arch_params:
-                logging.error(f"Не найдены параметры архитектуры для TFT модели: {meta_path}")
-                continue
-
-            model_wrapper = TFTWrapper(horizon=horizon, **arch_params)
-
-            df_path = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
-            if not os.path.exists(df_path):
-                 logging.error(f"Не найден файл с данными {df_path} для инициализации TFT")
-                 continue
-            df = pd.read_csv(df_path, parse_dates=['date'])
-            training_dataset = model_wrapper._prepare_data(df)
-
-            tft_model = TemporalFusionTransformer.from_dataset(
-                training_dataset,
-                **arch_params 
-            )
-
-            tft_model.load_state_dict(torch.load(model_path_pt))
-
-            model_wrapper.model = tft_model
-            model_wrapper.model.to("cuda" if torch.cuda.is_available() else "cpu")
-            model_wrapper.model.eval()
-            models[name] = model_wrapper
-        elif os.path.exists(model_path_pkl):
+        if os.path.exists(model_path_pkl):
             models[name] = joblib.load(model_path_pkl)
 
     stacking_name = f"stacking_{horizon}"
@@ -87,10 +47,6 @@ def load_model_and_transformer(currency, horizon):
     tree_path = os.path.join(MODEL_DIR, f"transformer_tree_{currency}_{horizon}.joblib")
     if os.path.exists(tree_path):
         transformers["tree"] = DataTransformer.load(tree_path)
-    
-    seq_path = os.path.join(MODEL_DIR, f"transformer_seq_{currency}_{horizon}.joblib")
-    if os.path.exists(seq_path):
-        transformers["seq"] = DataTransformer.load(seq_path)
 
     return models, transformers
 
@@ -112,40 +68,48 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         else:
             models, transformers = loaded_models, loaded_transformers
 
-        if not models or 'stacking' not in models or not transformers or 'seq' not in transformers or 'tree' not in transformers:
+        if not models or 'stacking' not in models or not transformers or 'tree' not in transformers:
             logging.warning(f"Пропускаем горизонт {horizon} для {currency}: не найдены все необходимые модели или трансформеры.")
             continue
-            
-        transformer_seq = transformers["seq"]
-        data_std = transformer_seq.transform(window.copy())
-        
-        X_gru, _ = transformer_seq.make_gru_pred_data(data_std)
 
         base_preds = []
 
         transformer_tree = transformers["tree"]
         for name in ["xgb", "lgb", "catboost"]:
             if name in models:
-                X_tree = transformer_tree.transform(window.copy())
-                
-                X_tree = pd.DataFrame(X_tree, columns=transformer_tree.feature_cols_).fillna(0)
-                
+                X_tree_df = transformer_tree.transform(window.copy())
+                if not isinstance(X_tree_df, pd.DataFrame):
+                    X_tree_df = pd.DataFrame(X_tree_df)
+                X_tree_df = X_tree_df.fillna(0)
+
                 model_to_predict = models[name]['model'] if isinstance(models[name], dict) else models[name]
-                pred_proba = model_to_predict.predict_proba(X_tree.iloc[[-1]])[0]
+
+                required_features = None
+                try:
+                    if hasattr(model_to_predict, 'get_booster'):
+                        booster = model_to_predict.get_booster()
+                        required_features = list(booster.feature_names) if booster is not None else None
+                except Exception:
+                    required_features = None
+                if required_features is None:
+                    if hasattr(model_to_predict, 'feature_name_'):
+                        required_features = list(getattr(model_to_predict, 'feature_name_'))
+                    elif hasattr(model_to_predict, 'feature_names_in_'):
+                        required_features = list(getattr(model_to_predict, 'feature_names_in_'))
+
+                feature_order = required_features if required_features else list(getattr(transformer_tree, 'feature_cols_', X_tree_df.columns))
+                for col in feature_order:
+                    if col not in X_tree_df.columns:
+                        X_tree_df[col] = 0
+                # отфильтровать только нужные фичи в корректном порядке
+                X_tree_df = X_tree_df[feature_order]
+                # гарантировать числовой тип
+                X_tree_df = X_tree_df.apply(pd.to_numeric, errors='coerce').fillna(0)
+
+                pred_proba = model_to_predict.predict_proba(X_tree_df.iloc[[-1]])[0]
                 base_preds.append(pred_proba)
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        if 'gru' in models:
-            X_gru_tensor = torch.tensor(X_gru[-1:], dtype=torch.float32).to(device)
-            with torch.no_grad():
-                out_gru = models['gru'](X_gru_tensor)
-                base_preds.append(F.softmax(out_gru, dim=-1).cpu().numpy()[0])
-
-        if 'tft' in models:
-            tft_preds = models['tft'].predict(window)
-            if tft_preds.ndim == 3:
-                 tft_preds = tft_preds.reshape(-1, tft_preds.shape[-1])
-            base_preds.append(tft_preds[0])
+        # Prophet и TFT исключены
 
         if 'stacking' not in models or len(base_preds) != len(models) - 1:
             logging.error(f"Ошибка стэкинга для {currency} {horizon}: к-во предсказаний ({len(base_preds)}) не совпадает с к-вом базовых моделей ({len(models) - 1}).")

@@ -42,8 +42,41 @@ class DataTransformer:
         df = self._base_features(df.copy())
         if self.feature_cols_ is None:
             raise ValueError("Call fit first!")
+
+        # Приведение входных данных к тем же признакам, что и при обучении трансформера
+        # 1) Заполнение отсутствующих признаков нулями с учетом разумных алиасов
+        missing = []
+        fill_map = {}
+        for expected_col in self.feature_cols_:
+            if expected_col not in df.columns:
+                # Попытка сопоставить с базовым именем без суффикса _1
+                if expected_col.endswith('_1'):
+                    base_name = expected_col[:-2]
+                    if base_name in df.columns:
+                        fill_map[expected_col] = df[base_name]
+                        continue
+                # Сопоставление dayofweek <-> day_of_week
+                if expected_col == 'dayofweek' and 'day_of_week' in df.columns:
+                    fill_map[expected_col] = df['day_of_week']
+                    continue
+                if expected_col == 'day_of_week' and 'dayofweek' in df.columns:
+                    fill_map[expected_col] = df['dayofweek']
+                    continue
+                # news_hour_numeric может отсутствовать, используем hour при наличии
+                if expected_col == 'news_hour_numeric' and 'hour' in df.columns:
+                    fill_map[expected_col] = df['hour']
+                    continue
+                missing.append(expected_col)
+
+        if fill_map:
+            df = pd.concat([df, pd.DataFrame(fill_map)], axis=1)
+        if missing:
+            for col in missing:
+                df[col] = 0
+
+        # 2) Переупорядочим колонки и прогоним стандартизацию по тем же признакам
         if self.standardize and self.scaler is not None:
-            df[self.feature_cols_] = self.scaler.transform(df[self.feature_cols_])
+            df[self.feature_cols_] = self.scaler.transform(df[self.feature_cols_].fillna(0))
         return df
 
     def fit_transform(self, df):
@@ -77,38 +110,7 @@ class DataTransformer:
     def _target_col(self):
         return "close_price_1h" if self.target_horizon == "1h" else "close_price_24h"
 
-    def make_gru_data(self, df):
-        df = self.transform(df)
-        
-        if 'target' in df.columns:
-            target = df['target'].values
-        else:
-            target_col = self._target_col()
-            if target_col not in df.columns:
-                raise KeyError(f"Отсутствует необходимая колонка: {target_col}")
-            target = df[target_col].values.reshape(-1, 1)
-
-        features = df[self.feature_cols_].values
-        X, y = [], []
-        for i in range(len(features) - self.lookback):
-            X.append(features[i : i + self.lookback])
-            y.append(target[i + self.lookback])
-        return np.array(X), np.array(y), self.feature_cols_
-
-    def make_gru_pred_data(self, df):
-        df = self.transform(df)
-        features = df[self.feature_cols_].values
-        X = [features[i - self.lookback : i] for i in range(self.lookback, len(df))]
-        return (
-            np.array(X).reshape(-1, self.lookback, len(self.feature_cols_)),
-            self.feature_cols_,
-        )
-
-    def make_single_gru_pred_sequence(self, df):
-        df_transformed = self.transform(df.tail(self.lookback))
-        features = df_transformed[self.feature_cols_].values
-        X_gru = features.reshape(1, self.lookback, len(self.feature_cols_))
-        return X_gru, self.feature_cols_
+    # Удалены методы, связанные с GRU-последовательностями
 
     def save(self, path):
         joblib.dump(self, path)

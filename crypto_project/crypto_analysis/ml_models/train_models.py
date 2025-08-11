@@ -6,16 +6,15 @@ import warnings
 import numpy as np
 import pandas as pd
 import torch.nn.functional as F
+import xgboost as xgb
 from xgboost import XGBClassifier
-from lightgbm import LGBMClassifier
+from lightgbm import LGBMClassifier, early_stopping, log_evaluation
 from catboost import CatBoostClassifier
 from sklearn.linear_model import LogisticRegression
-from pytorch_forecasting.metrics import CrossEntropy
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from crypto_analysis.ml_models.tree_models import DataTransformer
-from crypto_analysis.ml_models.prophet_model import train_prophet
-from crypto_analysis.ml_models.sequential_models import TFTWrapper, train_gru_model
+# Prophet удалён
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
 from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
@@ -23,12 +22,13 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
     get_param_grid,
     save_model_with_metadata,
-    get_best_params_gru,
-    get_best_params_tft
 )
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
+# Иногда sklearn-wrapper LightGBM выводит предупреждение при предсказаниях единичных сэмплов
+# через numpy-массивы. В нашем пайплайне мы передаем DataFrame, но заглушим сообщение для чистоты логов.
+warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
 
 logger = logging.getLogger(__name__)
 
@@ -57,14 +57,86 @@ def train_xgb(X, y, currency, horizon, use_top_features=False, sample_weight=Non
         param_grids={'xgb': get_param_grid("xgb")}
     )
     logger.info(f"⚙️ Лучшие параметры для XGBoost ({horizon}): {best_params}")
-    model = XGBClassifier(**best_params)
+    # Валидационный сплит без перемешивания
+    val_size = max(int(0.10 * len(X)), 1)
+    X_tr, X_val = X.iloc[:-val_size], X.iloc[-val_size:]
+    y_tr, y_val = y.iloc[:-val_size], y.iloc[-val_size:]
+    sw_tr = None
+    if sample_weight is not None and len(sample_weight) == len(y):
+        sw_tr = sample_weight[:-val_size]
+
+    xgb_extra = {
+        "objective": "multi:softprob",
+        "eval_metric": "mlogloss",
+        "num_class": 3,
+        "tree_method": "hist",
+    }
+    if torch.cuda.is_available():
+        xgb_extra["device"] = "cuda"
+
+    # Инициализация с совместимостью по версиям XGBoost (device vs gpu_hist)
+    try:
+        model = XGBClassifier(**{**best_params, **xgb_extra})
+    except TypeError:
+        fallback_params = {**best_params, **xgb_extra}
+        fallback_params.pop("device", None)
+        if torch.cuda.is_available():
+            fallback_params["tree_method"] = "gpu_hist"
+        model = XGBClassifier(**fallback_params)
     logger.info(f"🚀 Запуск обучения XGBoost для {currency}, горизонт {horizon}...")
-    model.fit(X, y, sample_weight=sample_weight)
+    # Совместимость с разными версиями XGBoost: callbacks / early_stopping_rounds / без ES
+    try:
+        model.fit(
+            X_tr,
+            y_tr,
+            sample_weight=sw_tr,
+            eval_set=[(X_val, y_val)],
+            callbacks=[xgb.callback.EarlyStopping(rounds=100, save_best=True)],
+        )
+    except TypeError:
+        try:
+            model.fit(
+                X_tr,
+                y_tr,
+                sample_weight=sw_tr,
+                eval_set=[(X_val, y_val)],
+                early_stopping_rounds=100,
+            )
+        except TypeError:
+            model.fit(
+                X_tr,
+                y_tr,
+                sample_weight=sw_tr,
+                eval_set=[(X_val, y_val)],
+            )
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
     if use_top_features:
-        model.fit(X[top_features], y, sample_weight=sample_weight)
+        try:
+            model.fit(
+                X_tr[top_features],
+                y_tr,
+                sample_weight=sw_tr,
+                eval_set=[(X_val[top_features], y_val)],
+                callbacks=[xgb.callback.EarlyStopping(rounds=100, save_best=True)],
+            )
+        except TypeError:
+            try:
+                model.fit(
+                    X_tr[top_features],
+                    y_tr,
+                    sample_weight=sw_tr,
+                    eval_set=[(X_val[top_features], y_val)],
+                    early_stopping_rounds=100,
+                )
+            except TypeError:
+                model.fit(
+                    X_tr[top_features],
+                    y_tr,
+                    sample_weight=sw_tr,
+                    eval_set=[(X_val[top_features], y_val)],
+                )
     logger.info(f"✅ XGBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -82,14 +154,37 @@ def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None
         param_grids={'lgb': get_param_grid("lgb")}
     )
     logger.info(f"⚙️ Лучшие параметры для LightGBM ({horizon}): {best_params}")
-    model = LGBMClassifier(**best_params, class_weight=class_weight)
+    # Внутренний валидационный сплит без перемешивания (временной порядок сохраняем)
+    X_tr, X_val, y_tr, y_val = train_test_split(
+        X, y, test_size=0.1, shuffle=False
+    )
+
+    model = LGBMClassifier(
+        **best_params,
+        class_weight=class_weight,
+        force_col_wise=True,
+        verbosity=-1,
+    )
     logger.info(f"🚀 Запуск обучения LightGBM для {currency}, горизонт {horizon}...")
-    model.fit(X, y)
+    model.fit(
+        X_tr,
+        y_tr,
+        eval_set=[(X_val, y_val)],
+        eval_metric="multi_logloss",
+        callbacks=[early_stopping(stopping_rounds=100), log_evaluation(period=0)],
+    )
+
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
     if use_top_features:
-        model.fit(X[top_features], y)
+        model.fit(
+            X_tr[top_features],
+            y_tr,
+            eval_set=[(X_val[top_features], y_val)],
+            eval_metric="multi_logloss",
+            callbacks=[early_stopping(stopping_rounds=100), log_evaluation(period=0)],
+        )
     logger.info(f"✅ LightGBM для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -107,69 +202,34 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight
         param_grids={'catboost': get_param_grid("catboost")}
     )
     logger.info(f"⚙️ Лучшие параметры для CatBoost ({horizon}): {best_params}")
+    # Валидационный сплит без перемешивания
+    val_size = max(int(0.10 * len(X)), 1)
+    X_tr, X_val = X.iloc[:-val_size], X.iloc[-val_size:]
+    y_tr, y_val = y.iloc[:-val_size], y.iloc[-val_size:]
+
     model = CatBoostClassifier(**best_params, class_weights=class_weight)
     logger.info(f"🚀 Запуск обучения CatBoost для {currency}, горизонт {horizon}...")
-    model.fit(X, y)
+    model.fit(
+        X_tr,
+        y_tr,
+        eval_set=(X_val, y_val),
+        use_best_model=True,
+        verbose=False,
+        early_stopping_rounds=100,
+    )
     importances = model.feature_importances_
     top_idx = np.argsort(importances)[-20:]
     top_features = X.columns[top_idx]
     if use_top_features:
-        model.fit(X[top_features], y)
+        model.fit(
+            X_tr[top_features],
+            y_tr,
+            eval_set=(X_val[top_features], y_val),
+            use_best_model=True,
+            verbose=False,
+            early_stopping_rounds=100,
+        )
     logger.info(f"✅ CatBoost для {currency} ({horizon}) успешно обучен!")
-    return model
-
-def train_gru(df, horizon, currency, best_params=None, class_weights=None):
-    lookback = 24
-    logger.info(f"📊 Подготовка данных для GRU ({horizon}) для {currency}...")
-    transformer = DataTransformer(lookback=lookback, target_horizon=horizon)
-    transformer.fit(df)
-    X, y, feature_cols = transformer.make_gru_data(df)
-
-    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-    y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
-
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, shuffle=False
-    )
-    logger.info(
-        f"🔍 Начинаем получение лучших параметров для GRU ({horizon}) для {currency}..."
-    )
-    if best_params:
-        model, best_val_loss = train_gru_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=best_params["batch_size"],
-            hidden_size=best_params["hidden_size"],
-            num_layers=best_params["num_layers"],
-            dropout=best_params["dropout"],
-            learning_rate=best_params["learning_rate"],
-            epochs=500,
-            class_weights=class_weights
-        )
-    else:
-        best_params = get_best_params_gru(
-            df,
-            lookback,
-            horizon,
-            currency,
-            f"gru_{horizon}",
-        )
-        model, best_val_loss = train_gru_model(
-            X_train,
-            X_val,
-            y_train,
-            y_val,
-            batch_size=best_params["batch_size"],
-            hidden_size=best_params["hidden_size"],
-            num_layers=best_params["num_layers"],
-            dropout=best_params["dropout"],
-            learning_rate=best_params["learning_rate"],
-            epochs=500,
-            class_weights=class_weights
-        )
-    logger.info(f"✅ GRU для {currency} ({horizon}) успешно обучен!")
     return model
 
 def train_all_models(
@@ -240,30 +300,12 @@ def train_all_models(
     lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, class_weight=class_weights_dict)
     cat_model = train_catboost(X_train, y_train, safe_currency, horizon, class_weight=list(class_weights_dict.values()))
     
-    prophet_model, prophet_forecast = train_prophet(df_processed_with_target.iloc[:-holdout_size], df_processed_with_target.iloc[-holdout_size:])
+    # Используем только деревья
 
 
 
-    train_nn_models = len(df_processed) > 5000
-    gru_model, tft_model = None, None
-    if train_nn_models:
-        gru_model = train_gru(df_processed_with_target.copy(), horizon, safe_currency, class_weights=class_weights_tensor)
-        
-        df_for_tft = df_processed_with_target.copy()
-        df_for_tft['sample_weight'] = df_for_tft['target'].map(class_weights_dict).fillna(1.0)
-        
-        best_tft_params = get_best_params_tft(
-            df_for_tft,
-            currency=safe_currency,
-            model_desc=f"tft_{horizon}"
-        )
-        
-        tft_model = TFTWrapper(horizon=horizon, output_size=3, loss=CrossEntropy(), **best_tft_params)
-        logger.info(f"🚀 Запуск обучения TFT для {safe_currency}, горизонт {horizon}...")
-        tft_model.train(df_for_tft)
-        logger.info(f"✅ TFT для {safe_currency} ({horizon}) успешно обучен!")
-    else:
-        logger.warning(f"Предупреждение: для {currency} недостаточно данных ({len(df_processed)} записей). Нейросетевые модели будут пропущены.")
+    train_nn_models = False
+    tft_model = None
 
     logger.info("\n--- Подготовка данных для стекинга ---")
     base_preds_holdout = []
@@ -272,33 +314,7 @@ def train_all_models(
     base_preds_holdout.append(lgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(cat_model.predict_proba(X_holdout))
 
-    yhat = prophet_forecast['yhat'].values
-    prophet_logits = np.vstack([-yhat, np.ones_like(yhat), yhat]).T
-    proba_prophet = F.softmax(torch.tensor(prophet_logits, dtype=torch.float32), dim=-1).cpu().numpy()
-    base_preds_holdout.append(proba_prophet)
-
-    if train_nn_models:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        holdout_data_for_nn = df_processed_with_target.iloc[-(holdout_size + 24):].copy()
-        holdout_data_for_nn['sample_weight'] = holdout_data_for_nn['target'].map(class_weights_dict).fillna(1.0)
-        
-        X_gru_holdout, _, _ = transformer_seq.make_gru_data(holdout_data_for_nn)
-        X_gru_holdout = np.nan_to_num(X_gru_holdout)
-        gru_proba = None
-        if X_gru_holdout.size > 0:
-            gru_model.eval()
-            with torch.no_grad():
-                out_gru = gru_model(torch.tensor(X_gru_holdout, dtype=torch.float32).to(device))
-                gru_proba = F.softmax(out_gru, dim=-1).cpu().numpy()
-                base_preds_holdout.append(gru_proba)
-        else:
-             base_preds_holdout.append(np.full((len(X_holdout), 3), 1/3))
-
-        tft_raw_preds = tft_model.predict(holdout_data_for_nn)
-        if tft_raw_preds.ndim == 3:
-            tft_raw_preds = tft_raw_preds.reshape(-1, tft_raw_preds.shape[-1])
-        tft_proba = F.softmax(torch.tensor(tft_raw_preds, dtype=torch.float32), dim=-1).cpu().numpy()
-        base_preds_holdout.append(tft_proba)
+    # без нейросетей
 
     min_len = min(len(p) for p in base_preds_holdout)
     base_preds_holdout_aligned = [p[:min_len] for p in base_preds_holdout]
@@ -326,11 +342,9 @@ def train_all_models(
     save_model_with_metadata(xgb_model, f"xgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(lgb_model, f"lgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(cat_model, f"catboost_{horizon}", safe_currency, {"unified": df_unified})
-    save_model_with_metadata(prophet_model, f"prophet_{horizon}", safe_currency, {"unified": df_unified})
+    # Только деревья и стекинг
 
-    if train_nn_models:
-        save_model_with_metadata(gru_model, f"gru_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch")
-        save_model_with_metadata(tft_model, f"tft_{horizon}", safe_currency, {"unified": df_unified}, model_type="pytorch_forecasting")
+    # TFT не сохраняем
     if stacking_model:
         save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
     if multi_level_stacking:
@@ -344,31 +358,15 @@ def train_all_models(
 
     logger.info(f"\n📈 Финальная оценка моделей на holdout-наборе ({len(y_holdout_aligned)} записей):")
     
-    models_to_evaluate = {
-        "XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model, "Prophet": prophet_model
-    }
-    if train_nn_models:
-        models_to_evaluate.update({
-            "GRU": gru_model,
-            "TFT": tft_model,
-        })
+    models_to_evaluate = {"XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model}
 
     X_holdout_aligned_sklearn = X_holdout.iloc[:min_len]
 
     for name, model in models_to_evaluate.items():
-        if name == "GRU":
-            if gru_proba is not None:
-                proba = gru_proba[:min_len]
-                preds = np.argmax(proba, axis=1)
-            else:
-                proba = np.full((min_len, 3), 1/3)
-                preds = np.full(min_len, 1, dtype=int)
-        elif name == "TFT":
+        if name == "TFT":
             proba = tft_proba[:min_len]
             preds = np.argmax(proba, axis=1)
-        elif name == "Prophet":
-            proba = proba_prophet[:min_len]
-            preds = np.argmax(proba, axis=1)
+        # Prophet удален
 
         else:
             preds = model.predict(X_holdout_aligned_sklearn)

@@ -15,11 +15,13 @@ from sklearn.model_selection import train_test_split
 from pytorch_forecasting.metrics import CrossEntropy
 from sklearn.metrics import log_loss, mean_squared_error
 from crypto_analysis.ml_models.tree_models import DataTransformer
-from crypto_analysis.ml_models.sequential_models import train_gru_model, TFTWrapper
+ # TFT удалён из пайплайна
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost")
+# LightGBM / sklearn могут предупреждать про имена признаков при единичных предсказаниях – не критично
+warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
@@ -31,6 +33,36 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 DATA_DIR = "data_exports"
 
 feature_cache = {}
+
+
+def _json_safe(obj):
+    """Recursively convert objects to JSON-serializable types."""
+    try:
+        import numpy as _np
+        import pandas as _pd
+    except Exception:
+        _np = np
+        _pd = pd
+
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    if isinstance(obj, _np.integer):
+        return int(obj)
+    if isinstance(obj, _np.floating):
+        return float(obj)
+    if isinstance(obj, _np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, _pd.Timestamp):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {str(_json_safe(k)): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(x) for x in obj]
+    # Fallback to string representation for unsupported types
+    try:
+        return obj.__repr__()
+    except Exception:
+        return str(obj)
 
 
 def save_best_params(params, filename):
@@ -161,18 +193,32 @@ def save_model_with_metadata(
         metadata["top_features"] = model.top_features
     if model_type == "pytorch":
         arch_params = {}
-        if isinstance(model, torch.nn.Module) and "TFTWrapper" in str(type(model)):
-            arch_params['learning_rate'] = model.lr
-            arch_params['hidden_size'] = model.model.hparams.hidden_size
-            arch_params['attention_head_size'] = model.model.hparams.attention_head_size
-            arch_params['dropout'] = model.model.hparams.dropout
-            arch_params['hidden_continuous_size'] = model.model.hparams.hidden_continuous_size
-            arch_params['output_size'] = model.model.hparams.output_size
+        # TFTWrapper is not a plain torch Module; handle via pytorch_forecasting branch elsewhere
+        # No GRU persistence anymore
 
         metadata["arch_params"] = arch_params
+    elif model_type == "pytorch_forecasting":
+        arch_params = {}
+        try:
+            # Считываем гиперпараметры модели TFT
+            arch_params['hidden_size'] = int(model.model.hparams.hidden_size)
+            arch_params['attention_head_size'] = int(model.model.hparams.attention_head_size)
+            arch_params['dropout'] = float(model.model.hparams.dropout)
+            arch_params['hidden_continuous_size'] = int(model.model.hparams.hidden_continuous_size)
+            arch_params['output_size'] = int(model.model.hparams.output_size)
+        except Exception:
+            pass
+        metadata["arch_params"] = arch_params
+        # Сохраняем параметры датасета для воспроизводимого инференса
+        if hasattr(model, 'dataset_params') and model.dataset_params is not None:
+            try:
+                # dict с простыми типами
+                metadata["dataset_params"] = model.dataset_params
+            except Exception:
+                logger.warning("Не удалось сериализовать dataset_params для TFT.")
     meta_path = os.path.join(MODEL_DIR, f"{model_name_full}_meta.json")
     with open(meta_path, "w") as f:
-        json.dump(metadata, f, indent=4)
+        json.dump(_json_safe(metadata), f, indent=4)
 
     logger.info(
         f"✅ Модель {model_name_full} сохранена по пути: {model_path} с метаданными: {meta_path}"
@@ -357,145 +403,10 @@ def get_best_params(
     return best_params
 
 
-def get_best_params_gru(
-    df,
-    lookback,
-    target_horizon,
-    currency,
-    model_desc,
-    n_iter=15,
-    random_state=42,
-    cv=2,
-):
-    params_dir = os.path.join("hyperparams", currency)
-    os.makedirs(params_dir, exist_ok=True)
-    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
-
-    if os.path.exists(params_file):
-        return load_best_params(params_file)
-
-    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
-
-    def objective(trial):
-        torch.cuda.empty_cache()
-        hidden_size = trial.suggest_int("hidden_size", 32, 64)
-        num_layers = trial.suggest_int("num_layers", 1, 2)
-        dropout = trial.suggest_float("dropout", 0.1, 0.3)
-        learning_rate = trial.suggest_float("learning_rate", 5e-4, 5e-3, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [32, 64])
-
-        transformer = DataTransformer(
-            lookback=lookback, target_horizon=target_horizon, standardize=True
-        )
-        transformer.fit(df)
-        X, y, _ = transformer.make_gru_data(df)
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-        tscv = TimeSeriesSplit(n_splits=cv)
-        ce_scores = []
-        for i, (train_idx, val_idx) in enumerate(tscv.split(X)):
-            X_train, X_val = X[train_idx], X[val_idx]
-            y_train, y_val = y[train_idx], y[val_idx]
-            model, _ = train_gru_model(
-                X_train,
-                X_val,
-                y_train,
-                y_val,
-                batch_size=batch_size,
-                hidden_size=hidden_size,
-                num_layers=num_layers,
-                dropout=dropout,
-                learning_rate=learning_rate,
-                epochs=100,
-            )
-            model.eval()
-            with torch.no_grad():
-                X_val_tensor = torch.tensor(X_val, dtype=torch.float32).to(device)
-                y_val_tensor = (
-                    torch.tensor(y_val, dtype=torch.long).to(device).squeeze()
-                )
-                y_pred_logits = model(X_val_tensor)
-                criterion = torch.nn.CrossEntropyLoss()
-                loss = criterion(y_pred_logits, y_val_tensor)
-                ce_scores.append(loss.item())
-            trial.report(loss.item(), i)
-            if trial.should_prune():
-                raise optuna.TrialPruned()
-            del model
-            torch.cuda.empty_cache()
-        return np.mean(ce_scores) if ce_scores else float("inf")
-
-    pruner = optuna.pruners.MedianPruner()
-    study = optuna.create_study(
-        direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=random_state),
-        pruner=pruner,
-    )
-    study.optimize(objective, n_trials=n_iter)
-
-    best_params = study.best_params
-    save_best_params(best_params, params_file)
-    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
-    return best_params
+# Удалены функции и импорты, связанные с GRU
 
 
-def get_best_params_tft(
-    df,
-    currency,
-    model_desc,
-    n_iter=1,
-    random_state=42,
-    cv=2,
-):
-    params_dir = os.path.join("hyperparams", currency)
-    os.makedirs(params_dir, exist_ok=True)
-    params_file = os.path.join(params_dir, f"{model_desc}_best_params.json")
-
-    if os.path.exists(params_file):
-        return load_best_params(params_file)
-    
-    logger.info(f"⏳ Оптимизация с Optuna для {model_desc}...")
-
-    def objective(trial):
-        torch.cuda.empty_cache()
-
-        hidden_size = trial.suggest_categorical("hidden_size", [16, 32, 64])
-        attention_head_size = trial.suggest_categorical("attention_head_size", [1, 2, 4])
-        dropout = trial.suggest_float("dropout", 0.1, 0.3)
-        learning_rate = trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True)
-
-        train_size = int(len(df) * 0.8)
-        train_df = df.iloc[:train_size]
-        val_df = df.iloc[train_size:]
-
-        model_params = {
-            'hidden_size': hidden_size,
-            'attention_head_size': attention_head_size,
-            'dropout': dropout,
-            'learning_rate': learning_rate,
-            'output_size': 3,
-            'loss': CrossEntropy()
-        }
-        
-        try:
-            tft_model = TFTWrapper(horizon='1h', **model_params)
-            loss = tft_model.train(train_df, trial=trial)
-
-        except Exception as e:
-            logger.error(f"Ошибка в испытании Optuna для TFT: {e}")
-            loss = float("inf")
-
-        del tft_model
-        torch.cuda.empty_cache()
-
-        return loss
-
-    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_state))
-    study.optimize(objective, n_trials=n_iter)
-    
-    best_params = study.best_params
-    save_best_params(best_params, params_file)
-    logger.info(f"✅ Лучшие параметры для {model_desc}: {best_params}")
-    return best_params
+ # Удалены тюнинги для TFT
 
 
 def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
