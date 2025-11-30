@@ -10,9 +10,15 @@ from crypto_analysis.management.commands.backtest import DEFAULT_LOOKBACK
 
 class Command(BaseCommand):
     # --- Описание команды для Django ---
-    help = "Шаг 3: Создание предсказаний на основе готовых данных."
+    help = "Получение торговых сигналов: python manage.py make_predictions [currency] [--horizon 1h|24h]"
 
-    def handle(self, *args, **kwargs):
+    def add_arguments(self, parser):
+        parser.add_argument('currency', nargs='?', type=str, default=None, 
+                          help='Валюта (например, BTC_USDT). Если не указана, покажет все.')
+        parser.add_argument('--horizon', type=str, default=None,
+                          help='Горизонт: 1h или 24h. Если не указан, покажет оба.')
+
+    def handle(self, *args, **options):
         # --- Инициализация и настройка ---
         logging.info("🚀 Запуск создания предсказаний...")
         start_time = time.time()
@@ -30,7 +36,24 @@ class Command(BaseCommand):
                 return
 
             # Извлекаем названия валют из имен файлов
-            currencies = sorted(set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files))
+            all_currencies = sorted(set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files))
+            
+            # Фильтруем по указанной валюте
+            target_currency = options.get('currency')
+            if target_currency:
+                # Заменяем / на _ если нужно
+                target_currency = target_currency.replace("/", "_")
+                if target_currency not in all_currencies:
+                    logging.error(f"Валюта {target_currency} не найдена. Доступные: {', '.join(all_currencies)}")
+                    return
+                currencies = [target_currency]
+            else:
+                currencies = all_currencies
+            
+            target_horizon = options.get('horizon')
+            if target_horizon and target_horizon not in ['1h', '24h']:
+                logging.error(f"Неверный горизонт: {target_horizon}. Используйте: 1h или 24h")
+                return
 
             # --- Цикл по каждой валюте для создания предсказаний ---
             for currency in currencies:
@@ -50,17 +73,95 @@ class Command(BaseCommand):
                     if len(df_unified) >= DEFAULT_LOOKBACK:
                         # Берем последнее окно данных, необходимое для предсказания
                         window = df_unified.tail(DEFAULT_LOOKBACK)
+                        
+                        # Предвычисление ADX для синхронизации с бэктестом (оптимизация)
+                        precomputed_adx = None
+                        if 'high_price' in df_unified.columns and 'low_price' in df_unified.columns and len(df_unified) >= 20:
+                            try:
+                                import ta
+                                adx_indicator = ta.trend.ADXIndicator(
+                                    df_unified['high_price'], df_unified['low_price'], 
+                                    df_unified['close_price'], window=14
+                                )
+                                adx_series = adx_indicator.adx()
+                                precomputed_adx = adx_series.iloc[-1] if len(adx_series) > 0 else None
+                            except Exception:
+                                precomputed_adx = None
+                        
                         # Вызов основной функции для создания предсказаний
-                        results = make_predictions(window, lookback=DEFAULT_LOOKBACK, currency=currency) # Добавил currency
+                        horizons_to_predict = [target_horizon] if target_horizon else None
+                        results = make_predictions(
+                            window, lookback=DEFAULT_LOOKBACK, 
+                            currency=currency,
+                            horizons_to_predict=horizons_to_predict,
+                            precomputed_adx=precomputed_adx  # Передаем предвычисленный ADX
+                        )
                     else:
                         logging.warning(f"   Недостаточно данных для предсказания для {currency}. Пропускаем.")
                         continue
 
                     # --- Логирование и сохранение результатов предсказаний ---
                     for horizon, res in results.items():
-                        logging.info(
-                            f"   {currency} {horizon}: SIGNAL={res['signal']} CONF={res['confidence']:.2f}"
+                        signal = res['signal']
+                        confidence = res['confidence']
+                        signal_strength = res.get('signal_strength', 'unknown')
+                        proba = res.get('probabilities', [0, 0, 0])
+                        
+                        # Импортируем константы из backtest для синхронизации
+                        from crypto_analysis.management.commands.backtest import (
+                            STOP_LOSS_WEAK, STOP_LOSS_STRONG, STOP_LOSS_VERY_STRONG,
+                            TAKE_PROFIT_WEAK, TAKE_PROFIT_STRONG, TAKE_PROFIT_VERY_STRONG,
+                            MAX_HOLDING_PERIODS
                         )
+                        
+                        # Получаем ADX значение из результатов
+                        adx_value = res.get('adx_value', None)
+                        adx_text = f"{adx_value:.1f}" if adx_value is not None and not pd.isna(adx_value) else "N/A"
+                        
+                        # Простой вывод для торговли
+                        if signal == "HOLD":
+                            logging.info(f"\n{'='*60}")
+                            logging.info(f"📊 {currency} ({horizon})")
+                            logging.info(f"{'='*60}")
+                            logging.info(f"❌ НЕТ СИГНАЛА (HOLD)")
+                            logging.info(f"   Вероятности: SHORT={proba[0]:.1%}, HOLD={proba[1]:.1%}, LONG={proba[2]:.1%}")
+                            logging.info(f"   ADX: {adx_text} {'(тренд слабый, ADX < 20)' if adx_value is not None and not pd.isna(adx_value) and adx_value < 20 else ''}")
+                            logging.info(f"{'='*60}\n")
+                        else:
+                            # Определяем SL/TP в зависимости от силы сигнала
+                            if signal_strength == "very_strong":
+                                sl_pct = STOP_LOSS_VERY_STRONG * 100
+                                tp_pct = TAKE_PROFIT_VERY_STRONG * 100
+                                strength_emoji = "🔥🔥🔥"
+                                strength_text = "ОЧЕНЬ СИЛЬНЫЙ (3 модели)"
+                            elif signal_strength == "strong":
+                                sl_pct = STOP_LOSS_STRONG * 100
+                                tp_pct = TAKE_PROFIT_STRONG * 100
+                                strength_emoji = "🔥🔥"
+                                strength_text = "СИЛЬНЫЙ (2 модели)"
+                            else:  # weak
+                                sl_pct = STOP_LOSS_WEAK * 100
+                                tp_pct = TAKE_PROFIT_WEAK * 100
+                                strength_emoji = "🔥"
+                                strength_text = "СЛАБЫЙ (1 модель)"
+                            
+                            # Получаем максимальное время удержания из констант
+                            max_holding = MAX_HOLDING_PERIODS.get(horizon, 24)
+                            
+                            logging.info(f"\n{'='*60}")
+                            logging.info(f"📊 {currency} ({horizon})")
+                            logging.info(f"{'='*60}")
+                            logging.info(f"✅ СИГНАЛ: {signal} {strength_emoji}")
+                            logging.info(f"   Сила: {strength_text}")
+                            logging.info(f"   Уверенность: {confidence:.1%}")
+                            logging.info(f"   Вероятности: SHORT={proba[0]:.1%}, HOLD={proba[1]:.1%}, LONG={proba[2]:.1%}")
+                            logging.info(f"   ADX: {adx_text} {'✅ (тренд сильный)' if adx_value is not None and not pd.isna(adx_value) and adx_value >= 20 else '⚠️ (тренд слабый)' if adx_value is not None and not pd.isna(adx_value) else ''}")
+                            logging.info(f"")
+                            logging.info(f"💡 РЕКОМЕНДАЦИИ:")
+                            logging.info(f"   Стоп-лосс: {sl_pct:.1f}%")
+                            logging.info(f"   Тейк-профит: {tp_pct:.1f}%")
+                            logging.info(f"   Макс. удержание: {max_holding} свечей ({horizon})")
+                            logging.info(f"{'='*60}\n")
 
                     # Преобразование результатов в DataFrame и сохранение в CSV
                     df_pred = pd.DataFrame([{"currency": currency, "horizon": h, **res} for h, res in results.items()])

@@ -71,8 +71,9 @@ class DataTransformer:
         if fill_map:
             df = pd.concat([df, pd.DataFrame(fill_map)], axis=1)
         if missing:
-            for col in missing:
-                df[col] = 0
+            # Оптимизация: добавляем все отсутствующие колонки сразу через pd.concat
+            missing_df = pd.DataFrame(0, index=df.index, columns=missing)
+            df = pd.concat([df, missing_df], axis=1)
 
         # 2) Переупорядочим колонки и прогоним стандартизацию по тем же признакам
         if self.standardize and self.scaler is not None:

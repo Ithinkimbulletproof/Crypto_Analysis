@@ -156,14 +156,111 @@ def build_unified_dataframe(as_of_date=None):
     return df_merged
 
 
-def remove_outliers_iqr(data, columns):
+def validate_data(df):
+    """Валидация данных на аномалии"""
+    issues = []
+    
+    # Проверка на нулевые или отрицательные цены
+    price_cols = ["open_price", "high_price", "low_price", "close_price"]
+    for col in price_cols:
+        if col in df.columns:
+            zero_or_neg = (df[col] <= 0).sum()
+            if zero_or_neg > 0:
+                issues.append(f"{col}: {zero_or_neg} нулевых/отрицательных значений")
+                # Заменяем на предыдущее значение
+                df[col] = df[col].replace([0, -np.inf], np.nan)
+                df[col] = df[col].ffill().bfill()
+    
+    # Проверка на отрицательные объемы
+    if "volume" in df.columns:
+        neg_vol = (df["volume"] < 0).sum()
+        if neg_vol > 0:
+            issues.append(f"volume: {neg_vol} отрицательных значений")
+            df["volume"] = df["volume"].clip(lower=0)
+    
+    # Проверка логической согласованности цен
+    if all(col in df.columns for col in ["high_price", "low_price", "open_price", "close_price"]):
+        invalid_high_low = (df["high_price"] < df["low_price"]).sum()
+        if invalid_high_low > 0:
+            issues.append(f"high_price < low_price: {invalid_high_low} случаев")
+            # Исправляем: high должен быть >= low
+            df["high_price"] = df[["high_price", "low_price"]].max(axis=1)
+        
+        invalid_ohlc = ((df["high_price"] < df["open_price"]) | 
+                       (df["high_price"] < df["close_price"]) |
+                       (df["low_price"] > df["open_price"]) |
+                       (df["low_price"] > df["close_price"])).sum()
+        if invalid_ohlc > 0:
+            issues.append(f"Несогласованность OHLC: {invalid_ohlc} случаев")
+            # Исправляем: high должен быть >= всех, low <= всех
+            df["high_price"] = df[["high_price", "open_price", "close_price"]].max(axis=1)
+            df["low_price"] = df[["low_price", "open_price", "close_price"]].min(axis=1)
+    
+    if issues:
+        logging.warning(f"Обнаружены проблемы в данных: {', '.join(issues)}")
+    
+    return df
+
+
+def clip_outliers(data, columns, method='iqr'):
+    """
+    Улучшенная обработка выбросов с использованием IQR или Z-score.
+    Вместо удаления выбросов (что разрывает временной ряд), обрезаем их.
+    
+    Parameters:
+    -----------
+    method : str
+        'iqr' - использует межквартильный размах (более устойчив к выбросам)
+        'zscore' - использует Z-score (более чувствителен)
+        'percentile' - использует перцентили (старый метод)
+    """
+    data = data.copy()
+    
     for col in columns:
-        Q1 = data[col].quantile(0.25)
-        Q3 = data[col].quantile(0.75)
-        IQR = Q3 - Q1
-        lower_bound = Q1 - 1.5 * IQR
-        upper_bound = Q3 + 1.5 * IQR
-        data = data[(data[col] >= lower_bound) & (data[col] <= upper_bound)]
+        if col not in data.columns:
+            continue
+            
+        col_data = data[col].dropna()
+        if len(col_data) == 0:
+            continue
+        
+        if method == 'iqr':
+            # Метод IQR: более устойчив к выбросам
+            Q1 = col_data.quantile(0.25)
+            Q3 = col_data.quantile(0.75)
+            IQR = Q3 - Q1
+            
+            if IQR > 0:
+                lower_bound = Q1 - 2.5 * IQR  # Более мягкая граница, чем стандартные 1.5
+                upper_bound = Q3 + 2.5 * IQR
+            else:
+                # Если IQR = 0, используем перцентили
+                lower_bound = col_data.quantile(0.01)
+                upper_bound = col_data.quantile(0.99)
+        
+        elif method == 'zscore':
+            # Метод Z-score
+            mean_val = col_data.mean()
+            std_val = col_data.std()
+            
+            if std_val > 0:
+                z_scores = np.abs((col_data - mean_val) / std_val)
+                # Обрезаем значения с |z-score| > 3.5
+                lower_bound = mean_val - 3.5 * std_val
+                upper_bound = mean_val + 3.5 * std_val
+            else:
+                # Если std = 0, используем перцентили
+                lower_bound = col_data.quantile(0.01)
+                upper_bound = col_data.quantile(0.99)
+        
+        else:  # method == 'percentile'
+            # Старый метод перцентилей
+            lower_bound = col_data.quantile(0.005)
+            upper_bound = col_data.quantile(0.995)
+        
+        # Обрезаем выбросы
+        data[col] = data[col].clip(lower=lower_bound, upper=upper_bound)
+    
     return data
 
 
@@ -180,14 +277,18 @@ def preprocessing_data(df):
         else:
             raise KeyError("Не найдена колонка 'date' в DataFrame.")
 
+    # Валидация данных перед обработкой
+    df = validate_data(df)
+
     df = df.sort_values("date").reset_index(drop=True)
     df["date_numeric"] = df["date"].apply(get_timestamp)
     df["news_hour_numeric"] = df["news_hour"].apply(get_timestamp)
     df["hour"] = pd.to_datetime(df["date"], unit="s").dt.hour
     df["dayofweek"] = pd.to_datetime(df["date"], unit="s").dt.dayofweek
 
+    # Улучшенная обработка выбросов с использованием IQR
     price_cols = ["open_price", "high_price", "low_price", "close_price"]
-    df = remove_outliers_iqr(df, price_cols)
+    df = clip_outliers(df, price_cols, method='iqr')
 
     volume_cols = ["volume"]
     numeric_cols = price_cols + volume_cols + ["date_numeric", "news_hour_numeric"]
@@ -208,11 +309,39 @@ def preprocessing_data(df):
     df_test = df_train_full.iloc[split_idx:].copy().reset_index(drop=True)
 
     train_medians = df_train[numeric_cols].median()
-    df_train[numeric_cols] = df_train[numeric_cols].fillna(train_medians)
-    df_test[numeric_cols] = df_test[numeric_cols].fillna(train_medians)
+    train_means = df_train[numeric_cols].mean()
+    
+    # Улучшенное заполнение пропусков для временных рядов
+    # Для ценовых данных используем forward-fill (последняя известная цена)
+    # Для индикаторов и других данных - интерполяция или медиана
+    
+    price_related_cols = [col for col in numeric_cols if 'price' in col.lower()]
+    indicator_cols = [col for col in numeric_cols if col not in price_related_cols]
+    
+    # Для ценовых данных: forward-fill, затем backward-fill
+    for col in price_related_cols:
+        if col in df_train.columns:
+            df_train[col] = df_train[col].ffill().bfill()
+        if col in df_test.columns:
+            df_test[col] = df_test[col].ffill().bfill()
+    
+    # Для индикаторов: линейная интерполяция для временных рядов, затем медиана
+    for col in indicator_cols:
+        if col in df_train.columns:
+            # Пробуем линейную интерполяцию (работает для временных рядов)
+            df_train[col] = df_train[col].interpolate(method='linear', limit_direction='both')
+            # Заполняем оставшиеся пропуски медианой
+            df_train[col] = df_train[col].fillna(train_medians.get(col, 0))
+        
+        if col in df_test.columns:
+            df_test[col] = df_test[col].interpolate(method='linear', limit_direction='both')
+            df_test[col] = df_test[col].fillna(train_medians.get(col, 0))
 
+    # Обработка бесконечных значений
     df_train[numeric_cols] = df_train[numeric_cols].replace([np.inf, -np.inf], np.nan)
     df_test[numeric_cols] = df_test[numeric_cols].replace([np.inf, -np.inf], np.nan)
+    
+    # Финальное заполнение оставшихся пропусков
     df_train[numeric_cols] = df_train[numeric_cols].fillna(train_medians)
     df_test[numeric_cols] = df_test[numeric_cols].fillna(train_medians)
 

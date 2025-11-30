@@ -5,16 +5,13 @@ import logging
 import warnings
 import numpy as np
 import pandas as pd
-import torch.nn.functional as F
 import xgboost as xgb
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier, early_stopping, log_evaluation
 from catboost import CatBoostClassifier
-from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from crypto_analysis.ml_models.tree_models import DataTransformer
-# Prophet удалён
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
 from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
@@ -22,12 +19,13 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
     get_param_grid,
     save_model_with_metadata,
+    remove_collinear_features,
+    remove_low_variance_features,
+    remove_unstable_features,
 )
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
-# Иногда sklearn-wrapper LightGBM выводит предупреждение при предсказаниях единичных сэмплов
-# через numpy-массивы. В нашем пайплайне мы передаем DataFrame, но заглушим сообщение для чистоты логов.
 warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
 
 logger = logging.getLogger(__name__)
@@ -57,7 +55,6 @@ def train_xgb(X, y, currency, horizon, use_top_features=False, sample_weight=Non
         param_grids={'xgb': get_param_grid("xgb")}
     )
     logger.info(f"⚙️ Лучшие параметры для XGBoost ({horizon}): {best_params}")
-    # Валидационный сплит без перемешивания
     val_size = max(int(0.10 * len(X)), 1)
     X_tr, X_val = X.iloc[:-val_size], X.iloc[-val_size:]
     y_tr, y_val = y.iloc[:-val_size], y.iloc[-val_size:]
@@ -74,7 +71,6 @@ def train_xgb(X, y, currency, horizon, use_top_features=False, sample_weight=Non
     if torch.cuda.is_available():
         xgb_extra["device"] = "cuda"
 
-    # Инициализация с совместимостью по версиям XGBoost (device vs gpu_hist)
     try:
         model = XGBClassifier(**{**best_params, **xgb_extra})
     except TypeError:
@@ -84,7 +80,6 @@ def train_xgb(X, y, currency, horizon, use_top_features=False, sample_weight=Non
             fallback_params["tree_method"] = "gpu_hist"
         model = XGBClassifier(**fallback_params)
     logger.info(f"🚀 Запуск обучения XGBoost для {currency}, горизонт {horizon}...")
-    # Совместимость с разными версиями XGBoost: callbacks / early_stopping_rounds / без ES
     try:
         model.fit(
             X_tr,
@@ -141,7 +136,7 @@ def train_xgb(X, y, currency, horizon, use_top_features=False, sample_weight=Non
     return model
 
 
-def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None):
+def train_lgb(X, y, currency, horizon, use_top_features=False, sample_weight=None):
     logger.info(
         f"🔍 Начинаем получение лучших параметров для LightGBM ({horizon}) для {currency}..."
     )
@@ -154,14 +149,17 @@ def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None
         param_grids={'lgb': get_param_grid("lgb")}
     )
     logger.info(f"⚙️ Лучшие параметры для LightGBM ({horizon}): {best_params}")
-    # Внутренний валидационный сплит без перемешивания (временной порядок сохраняем)
     X_tr, X_val, y_tr, y_val = train_test_split(
         X, y, test_size=0.1, shuffle=False
     )
+    
+    sw_tr = None
+    sw_val = None
+    if sample_weight is not None:
+        sw_tr, sw_val = train_test_split(sample_weight, test_size=0.1, shuffle=False)
 
     model = LGBMClassifier(
         **best_params,
-        class_weight=class_weight,
         force_col_wise=True,
         verbosity=-1,
     )
@@ -169,7 +167,9 @@ def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None
     model.fit(
         X_tr,
         y_tr,
+        sample_weight=sw_tr,
         eval_set=[(X_val, y_val)],
+        eval_sample_weight=[sw_val],
         eval_metric="multi_logloss",
         callbacks=[early_stopping(stopping_rounds=100), log_evaluation(period=0)],
     )
@@ -181,7 +181,9 @@ def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None
         model.fit(
             X_tr[top_features],
             y_tr,
+            sample_weight=sw_tr,
             eval_set=[(X_val[top_features], y_val)],
+            eval_sample_weight=[sw_val],
             eval_metric="multi_logloss",
             callbacks=[early_stopping(stopping_rounds=100), log_evaluation(period=0)],
         )
@@ -189,7 +191,7 @@ def train_lgb(X, y, currency, horizon, use_top_features=False, class_weight=None
     return model
 
 
-def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight=None):
+def train_catboost(X, y, currency, horizon, use_top_features=False, sample_weight=None):
     logger.info(
         f"🔍 Начинаем получение лучших параметров для CatBoost ({horizon}) для {currency}..."
     )
@@ -202,16 +204,20 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight
         param_grids={'catboost': get_param_grid("catboost")}
     )
     logger.info(f"⚙️ Лучшие параметры для CatBoost ({horizon}): {best_params}")
-    # Валидационный сплит без перемешивания
     val_size = max(int(0.10 * len(X)), 1)
     X_tr, X_val = X.iloc[:-val_size], X.iloc[-val_size:]
     y_tr, y_val = y.iloc[:-val_size], y.iloc[-val_size:]
+    
+    sw_tr = None
+    if sample_weight is not None:
+        sw_tr = sample_weight[:-val_size]
 
-    model = CatBoostClassifier(**best_params, class_weights=class_weight)
+    model = CatBoostClassifier(**best_params)
     logger.info(f"🚀 Запуск обучения CatBoost для {currency}, горизонт {horizon}...")
     model.fit(
         X_tr,
         y_tr,
+        sample_weight=sw_tr,
         eval_set=(X_val, y_val),
         use_best_model=True,
         verbose=False,
@@ -224,6 +230,7 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, class_weight
         model.fit(
             X_tr[top_features],
             y_tr,
+            sample_weight=sw_tr,
             eval_set=(X_val[top_features], y_val),
             use_best_model=True,
             verbose=False,
@@ -247,14 +254,83 @@ def train_all_models(
     future_price = df_unified_with_target["close_price"].shift(horizon_shift)
     price_change = (future_price - df_unified_with_target["close_price"]) / df_unified_with_target["close_price"]
     
-    threshold = 0.005
-    conditions = [price_change > threshold, price_change < -threshold]
+    # --- Улучшенный динамический порог с адаптивным k и учетом тренда ---
+    returns = df_unified_with_target["close_price"].pct_change()
+    horizon_hours = 1 if horizon == "1h" else 24
+    
+    # Улучшенная волатильность: используем EWMA для более стабильной оценки
+    volatility_window = 24
+    alpha = 0.1  # Коэффициент сглаживания для EWMA
+    ewma_volatility = returns.ewm(alpha=alpha, adjust=False).std()
+    rolling_volatility = returns.rolling(window=volatility_window).std()
+    # Комбинируем EWMA и rolling для баланса стабильности и отзывчивости
+    combined_volatility = 0.6 * ewma_volatility + 0.4 * rolling_volatility
+    
+    # Определение рыночного режима через ADX-подобный индикатор
+    # Используем разницу между быстрой и медленной EMA для определения тренда
+    ema_fast = df_unified_with_target["close_price"].ewm(span=12, adjust=False).mean()
+    ema_slow = df_unified_with_target["close_price"].ewm(span=26, adjust=False).mean()
+    trend_strength = abs(ema_fast - ema_slow) / df_unified_with_target["close_price"]
+    
+    # Нормализуем силу тренда (0 = флэт, 1 = сильный тренд)
+    trend_strength_normalized = (trend_strength - trend_strength.rolling(100).min()) / (
+        trend_strength.rolling(100).max() - trend_strength.rolling(100).min() + 1e-8
+    )
+    trend_strength_normalized = trend_strength_normalized.fillna(0.5)
+    
+    # Адаптивный коэффициент k: выше в тренде, ниже во флэте
+    # В тренде: k = 0.6-0.8, во флэте: k = 0.3-0.5
+    k_base = 0.5
+    k_trend_adjustment = trend_strength_normalized * 0.3  # Добавляем до 0.3 в тренде
+    k_adaptive = k_base + k_trend_adjustment
+    k_adaptive = k_adaptive.clip(lower=0.3, upper=0.8)
+    
+    # Асимметричные пороги: разные для роста и падения
+    # В тренде вверх более строгий порог для SHORT, в тренде вниз - для LONG
+    price_trend = (ema_fast - ema_slow) / df_unified_with_target["close_price"]
+    price_trend_normalized = np.tanh(price_trend * 100)  # Нормализуем к [-1, 1]
+    
+    # Базовые пороги
+    threshold_base = combined_volatility * np.sqrt(horizon_hours) * k_adaptive
+    
+    # Асимметричные корректировки
+    # Если тренд вверх (price_trend > 0), увеличиваем порог для SHORT (класс 0)
+    # Если тренд вниз (price_trend < 0), увеличиваем порог для LONG (класс 2)
+    threshold_long = threshold_base * (1 + 0.2 * np.maximum(0, -price_trend_normalized))
+    threshold_short = threshold_base * (1 + 0.2 * np.maximum(0, price_trend_normalized))
+    
+    # Значения по умолчанию и ограничители
+    default_threshold = 0.005 if horizon == "1h" else 0.015
+    min_threshold = 0.002 if horizon == "1h" else 0.005
+    max_threshold = 0.02 if horizon == "1h" else 0.10
+    
+    threshold_long = threshold_long.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
+    threshold_short = threshold_short.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
+    
+    logger.info(f"Применен улучшенный динамический порог:")
+    logger.info(f"  Средний порог LONG: {threshold_long.mean():.4f}")
+    logger.info(f"  Средний порог SHORT: {threshold_short.mean():.4f}")
+    logger.info(f"  Средний адаптивный k: {k_adaptive.mean():.4f}")
+    logger.info(f"  Средняя сила тренда: {trend_strength_normalized.mean():.4f}")
+
+    # Применяем асимметричные пороги
+    conditions = [
+        price_change > threshold_long,  # LONG: превышение порога роста
+        price_change < -threshold_short  # SHORT: превышение порога падения
+    ]
     choices = [2, 0]
     df_unified_with_target["target"] = np.select(conditions, choices, default=1)
 
+    # Сохраняем информацию о режиме рынка для использования в весах
+    df_unified_with_target["trend_strength"] = trend_strength_normalized
+    df_unified_with_target["market_regime"] = np.where(
+        trend_strength_normalized > 0.6, "trend",
+        np.where(trend_strength_normalized < 0.4, "flat", "mixed")
+    )
+
     df_processed_with_target = pd.merge(
         df_processed,
-        df_unified_with_target[["date", "target"]],
+        df_unified_with_target[["date", "target", "trend_strength", "market_regime"]],
         on="date",
         how="left"
     )
@@ -266,15 +342,70 @@ def train_all_models(
     df_enhanced = feature_engineer.engineer_features(df_processed_with_target)
     
     y = df_enhanced["target"]
-    X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h"], errors='ignore')
+    X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
 
     X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
-    logger.info(f"Размеры X: {X.shape}, y: {y.shape}")
+    # Улучшенный отбор признаков для предотвращения переобучения (менее агрессивный)
+    initial_feature_count = len(X.columns)
+    logger.info(f"🔍 Начальное количество признаков: {initial_feature_count}")
+    
+    logger.info("🔍 Удаление низковариативных признаков...")
+    X = remove_low_variance_features(X, variance_threshold=1e-6)  # Менее строгий порог
+    
+    logger.info("🔍 Удаление мультиколлинеарных признаков...")
+    X = remove_collinear_features(X, threshold=0.97, method='correlation')  # Менее строгий порог (0.97 вместо 0.95)
+    
+    logger.info("🔍 Удаление нестабильных признаков...")
+    # Пропускаем удаление нестабильных признаков, если признаков уже мало
+    if len(X.columns) > 30:
+        X = remove_unstable_features(X, y, stability_threshold=0.20, window_size=min(100, len(X) // 4))  # Менее строгий порог
+    
+    # Дополнительная фильтрация: удаление признаков с очень низкой корреляцией с целевой переменной
+    # Только если признаков все еще много
+    if len(X.columns) > 80:
+        logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
+        correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
+        low_corr_cols = correlations[correlations < 0.03].index.tolist()  # Более мягкий порог
+        if low_corr_cols and len(X.columns) - len(low_corr_cols) > 20:  # Оставляем минимум 20 признаков
+            logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
+            X = X.drop(columns=low_corr_cols)
+    
+    # Ограничение максимального количества признаков (если их слишком много)
+    max_features = 150  # Разумный лимит для tree-based моделей
+    if len(X.columns) > max_features:
+        logger.warning(f"⚠️ Слишком много признаков ({len(X.columns)}). Ограничиваем до {max_features} наиболее важных.")
+        # Используем простую корреляцию для выбора топ признаков
+        correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
+        top_features = correlations.nlargest(max_features).index.tolist()
+        X = X[top_features]
+    
+    # Проверка: если признаков слишком мало, используем исходные данные
+    if len(X.columns) < 10:
+        logger.warning(f"⚠️ После фильтрации осталось слишком мало признаков ({len(X.columns)}). Используем исходные данные без агрессивной фильтрации.")
+        # Восстанавливаем X из df_enhanced без агрессивной фильтрации
+        X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
+        X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
+        # Только базовая фильтрация
+        X = remove_low_variance_features(X, variance_threshold=1e-8)
+        X = remove_collinear_features(X, threshold=0.99, method='correlation')
+        # Ограничиваем до топ признаков по корреляции
+        if len(X.columns) > max_features:
+            correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
+            top_features = correlations.nlargest(max_features).index.tolist()
+            X = X[top_features]
+
+    logger.info(f"Размеры X после отбора признаков: {X.shape}, y: {y.shape}")
+    if len(X.columns) == 0:
+        raise ValueError("После фильтрации признаков не осталось ни одного признака! Проверьте данные и параметры фильтрации.")
 
     holdout_size = max(int(0.15 * len(X)), 200)
     X_train, X_holdout = X.iloc[:-holdout_size], X.iloc[-holdout_size:]
     y_train, y_holdout = y.iloc[:-holdout_size], y.iloc[-holdout_size:]
+    
+    # Получаем режимные данные для train set
+    train_regime = df_enhanced["market_regime"].iloc[:-holdout_size].values if "market_regime" in df_enhanced.columns else None
+    train_trend_strength = df_enhanced["trend_strength"].iloc[:-holdout_size].values if "trend_strength" in df_enhanced.columns else None
 
     logger.info("⚖️ Расчет весов классов для борьбы с дисбалансом...")
     classes = np.unique(y_train)
@@ -284,11 +415,49 @@ def train_all_models(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     class_weights_tensor = torch.tensor(weights, dtype=torch.float32).to(device)
 
-    sample_weights_xgb = y_train.map(class_weights_dict).values
+    sample_weights_base = y_train.map(class_weights_dict).values
+    
+    # --- Улучшенное временное затухание с режимно-зависимыми весами ---
+    n_samples = len(y_train)
+    # Используем экспоненциальную функцию для более плавного затухания
+    # Более свежие данные получают больший вес
+    time_decay = np.exp(np.linspace(-1, 0, n_samples))  # От ~0.37 до 1.0
+    time_decay = (time_decay - time_decay.min()) / (time_decay.max() - time_decay.min())  # Нормализуем к [0, 1]
+    time_decay = 0.6 + 0.4 * time_decay  # Масштабируем к [0.6, 1.0]
+    
+    # Режимно-зависимые веса: больше вес для трендовых периодов
+    regime_weights = np.ones(n_samples)
+    if train_regime is not None:
+        regime_weights = np.where(train_regime == "trend", 1.2, 
+                         np.where(train_regime == "flat", 0.9, 1.0))
+    
+    # Веса на основе силы тренда: более сильные тренды = более важные примеры
+    trend_weights = np.ones(n_samples)
+    if train_trend_strength is not None:
+        trend_weights = 0.8 + 0.4 * train_trend_strength  # От 0.8 до 1.2
+    
+    # Веса на основе качества сигнала: больше вес для четких сигналов (не HOLD)
+    signal_quality = np.where(y_train.values == 1, 0.9, 1.1)  # HOLD получает меньший вес
+    
+    # Комбинируем все веса
+    sample_weights_final = (sample_weights_base * 
+                           time_decay * 
+                           regime_weights * 
+                           trend_weights * 
+                           signal_quality)
+    
+    # Нормализуем веса, чтобы они не были слишком большими
+    sample_weights_final = sample_weights_final / sample_weights_final.mean()
+    
     logger.info(f"Веса для классов {classes}: {weights}")
+    logger.info(f"Диапазон финальных весов: [{sample_weights_final.min():.3f}, {sample_weights_final.max():.3f}]")
+
+    # Для transformer_tree нужны исходные данные с close_price, а не только признаки
+    # Используем df_enhanced (до удаления колонок), но только train часть
+    df_enhanced_train = df_enhanced.iloc[:-holdout_size].copy()
 
     transformer_tree = DataTransformer(standardize=False)
-    transformer_tree.fit(X_train)
+    transformer_tree.fit(df_enhanced_train)
     transformer_tree.save(os.path.join(model_dir, f"transformer_tree_{safe_currency}_{horizon}.joblib"))
 
     transformer_seq = DataTransformer(lookback=24, target_horizon=horizon, standardize=True)
@@ -296,13 +465,9 @@ def train_all_models(
     transformer_seq.save(os.path.join(model_dir, f"transformer_seq_{safe_currency}_{horizon}.joblib"))
 
     logger.info("\n--- Обучение базовых моделей ---")
-    xgb_model = train_xgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_xgb)
-    lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, class_weight=class_weights_dict)
-    cat_model = train_catboost(X_train, y_train, safe_currency, horizon, class_weight=list(class_weights_dict.values()))
-    
-    # Используем только деревья
-
-
+    xgb_model = train_xgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
+    lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
+    cat_model = train_catboost(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
 
     train_nn_models = False
     tft_model = None
@@ -313,8 +478,6 @@ def train_all_models(
     base_preds_holdout.append(xgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(lgb_model.predict_proba(X_holdout))
     base_preds_holdout.append(cat_model.predict_proba(X_holdout))
-
-    # без нейросетей
 
     min_len = min(len(p) for p in base_preds_holdout)
     base_preds_holdout_aligned = [p[:min_len] for p in base_preds_holdout]
@@ -342,9 +505,7 @@ def train_all_models(
     save_model_with_metadata(xgb_model, f"xgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(lgb_model, f"lgb_{horizon}", safe_currency, {"unified": df_unified})
     save_model_with_metadata(cat_model, f"catboost_{horizon}", safe_currency, {"unified": df_unified})
-    # Только деревья и стекинг
 
-    # TFT не сохраняем
     if stacking_model:
         save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
     if multi_level_stacking:
@@ -366,7 +527,6 @@ def train_all_models(
         if name == "TFT":
             proba = tft_proba[:min_len]
             preds = np.argmax(proba, axis=1)
-        # Prophet удален
 
         else:
             preds = model.predict(X_holdout_aligned_sklearn)

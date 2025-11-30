@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 def get_default_start_date():
-    start_date = datetime.now() - timedelta(days=2000)
+    start_date = datetime.now() - timedelta(days=2655)  # 7 years + 100 days
     return int(start_date.timestamp() * 1000)
 
 

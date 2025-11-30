@@ -15,12 +15,11 @@ from sklearn.model_selection import train_test_split
 from pytorch_forecasting.metrics import CrossEntropy
 from sklearn.metrics import log_loss, mean_squared_error
 from crypto_analysis.ml_models.tree_models import DataTransformer
- # TFT удалён из пайплайна
+
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost")
-# LightGBM / sklearn могут предупреждать про имена признаков при единичных предсказаниях – не критично
 warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
@@ -36,7 +35,6 @@ feature_cache = {}
 
 
 def _json_safe(obj):
-    """Recursively convert objects to JSON-serializable types."""
     try:
         import numpy as _np
         import pandas as _pd
@@ -58,7 +56,6 @@ def _json_safe(obj):
         return {str(_json_safe(k)): _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
         return [_json_safe(x) for x in obj]
-    # Fallback to string representation for unsupported types
     try:
         return obj.__repr__()
     except Exception:
@@ -143,6 +140,142 @@ def select_features_per_target(
     return selected_features
 
 
+def remove_low_variance_features(X, variance_threshold=1e-6):
+    """
+    Удаляет признаки с очень низкой дисперсией (почти константные).
+    
+    Parameters:
+    -----------
+    X : pd.DataFrame
+        DataFrame с признаками
+    variance_threshold : float
+        Минимальная дисперсия для сохранения признака
+    """
+    X_num = X.select_dtypes(include=[np.number])
+    if X_num.empty:
+        return X
+    
+    variances = X_num.var()
+    low_variance_cols = variances[variances < variance_threshold].index.tolist()
+    
+    if low_variance_cols:
+        logger.info(f"⚠️ Обнаружено {len(low_variance_cols)} низковариативных признаков. Удаляем: {low_variance_cols[:10]}...")
+        X = X.drop(columns=low_variance_cols)
+    
+    return X
+
+
+def remove_collinear_features(X, threshold=0.98, method='correlation'):
+    """
+    Улучшенное удаление мультиколлинеарных признаков.
+    
+    Parameters:
+    -----------
+    X : pd.DataFrame
+        DataFrame с признаками
+    threshold : float
+        Порог корреляции для удаления
+    method : str
+        'correlation' - использует корреляцию
+        'vif' - использует VIF (Variance Inflation Factor) - более точный метод
+    """
+    # Считаем только для числовых колонок
+    X_num = X.select_dtypes(include=[np.number])
+    if X_num.empty:
+        return X
+
+    if method == 'vif':
+        # Используем VIF для более точного определения мультиколлинеарности
+        try:
+            from statsmodels.stats.outliers_influence import variance_inflation_factor
+            
+            # Вычисляем VIF для каждого признака
+            vif_data = pd.DataFrame()
+            vif_data["Feature"] = X_num.columns
+            vif_data["VIF"] = [variance_inflation_factor(X_num.values, i) 
+                              for i in range(len(X_num.columns))]
+            
+            # Удаляем признаки с VIF > 10 (стандартный порог)
+            high_vif = vif_data[vif_data["VIF"] > 10]["Feature"].tolist()
+            
+            if high_vif:
+                logger.info(f"⚠️ Обнаружено {len(high_vif)} признаков с высоким VIF. Удаляем: {high_vif[:10]}...")
+                return X.drop(columns=high_vif)
+        except ImportError:
+            logger.warning("statsmodels не установлен, используем метод корреляции")
+            method = 'correlation'
+    
+    # Метод корреляции (по умолчанию)
+    if method == 'correlation':
+    corr_matrix = X_num.corr().abs()
+    upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+        
+        # Улучшенный алгоритм: удаляем признак с меньшей дисперсией из пары
+        to_drop = set()
+        for col in upper.columns:
+            if col in to_drop:
+                continue
+            high_corr = upper[col][upper[col] > threshold]
+            for other_col in high_corr.index:
+                if other_col in to_drop:
+                    continue
+                # Удаляем признак с меньшей дисперсией
+                if X_num[col].var() < X_num[other_col].var():
+                    to_drop.add(col)
+                    break
+                else:
+                    to_drop.add(other_col)
+        
+        to_drop = list(to_drop)
+
+    if to_drop:
+        logger.info(f"⚠️ Обнаружено {len(to_drop)} мультиколлинеарных признаков. Удаляем: {to_drop[:10]}...")
+        return X.drop(columns=to_drop)
+    
+    return X
+
+
+def remove_unstable_features(X, y, stability_threshold=0.1, window_size=100):
+    """
+    Удаляет признаки с нестабильной корреляцией с целевой переменной.
+    
+    Parameters:
+    -----------
+    X : pd.DataFrame
+        DataFrame с признаками
+    y : pd.Series
+        Целевая переменная
+    stability_threshold : float
+        Максимальное стандартное отклонение корреляции для сохранения признака
+    window_size : int
+        Размер окна для вычисления скользящей корреляции
+    """
+    X_num = X.select_dtypes(include=[np.number])
+    if X_num.empty or len(X_num) < window_size * 2:
+        return X
+    
+    unstable_features = []
+    
+    for col in X_num.columns:
+        # Вычисляем скользящую корреляцию с целевой переменной
+        rolling_corr = X_num[col].rolling(window=window_size).corr(y)
+        rolling_corr = rolling_corr.dropna()
+        
+        if len(rolling_corr) > 0:
+            # Вычисляем стандартное отклонение корреляции
+            corr_std = rolling_corr.std()
+            
+            # Если корреляция сильно колеблется, признак нестабилен
+            if corr_std > stability_threshold:
+                unstable_features.append(col)
+    
+    if unstable_features:
+        logger.info(f"⚠️ Обнаружено {len(unstable_features)} нестабильных признаков. Удаляем: {unstable_features[:10]}...")
+        return X.drop(columns=unstable_features)
+    
+    return X
+
+
 def save_model_with_metadata(
     model, name, currency, data, metrics=None, model_type=None
 ):
@@ -193,14 +326,11 @@ def save_model_with_metadata(
         metadata["top_features"] = model.top_features
     if model_type == "pytorch":
         arch_params = {}
-        # TFTWrapper is not a plain torch Module; handle via pytorch_forecasting branch elsewhere
-        # No GRU persistence anymore
 
         metadata["arch_params"] = arch_params
     elif model_type == "pytorch_forecasting":
         arch_params = {}
         try:
-            # Считываем гиперпараметры модели TFT
             arch_params['hidden_size'] = int(model.model.hparams.hidden_size)
             arch_params['attention_head_size'] = int(model.model.hparams.attention_head_size)
             arch_params['dropout'] = float(model.model.hparams.dropout)
@@ -209,7 +339,6 @@ def save_model_with_metadata(
         except Exception:
             pass
         metadata["arch_params"] = arch_params
-        # Сохраняем параметры датасета для воспроизводимого инференса
         if hasattr(model, 'dataset_params') and model.dataset_params is not None:
             try:
                 # dict с простыми типами
@@ -272,7 +401,7 @@ def get_best_params(
     currency,
     horizon,
     n_splits=5,
-    n_iter=60,
+    n_iter=100,
     nn_params=None,
     param_grids=None,
     class_weights_tensor=None,
@@ -350,11 +479,22 @@ def get_best_params(
             y_train_fold, y_val_fold = y_objective.iloc[train_idx], y_objective.iloc[val_idx]
 
             if model_type == "xgb":
+                # Проверяем, есть ли категориальные признаки для get_dummies
+                categorical_cols = X_train_fold.select_dtypes(include=['object', 'category']).columns
+                if len(categorical_cols) > 0:
                 X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
                 X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
+                else:
+                    # Если нет категориальных признаков, просто копируем
+                    X_train_fold = X_train_fold.copy()
+                    X_val_fold = X_val_fold.copy()
 
                 train_cols = X_train_fold.columns
                 val_cols = X_val_fold.columns
+                
+                # Проверка на пустые данные
+                if len(train_cols) == 0:
+                    raise ValueError(f"После обработки данных не осталось признаков для обучения. Исходное количество: {X_objective.shape[1]}")
 
                 missing_in_val = set(train_cols) - set(val_cols)
                 if missing_in_val:
@@ -401,13 +541,6 @@ def get_best_params(
     save_best_params(best_params, params_file)
     logging.info(f"✅ Лучшие параметры для {model_name_full}: {best_params}")
     return best_params
-
-
-# Удалены функции и импорты, связанные с GRU
-
-
- # Удалены тюнинги для TFT
-
 
 def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
     def objective(trial):
