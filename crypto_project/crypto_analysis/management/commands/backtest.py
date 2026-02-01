@@ -28,17 +28,16 @@ STOP_LOSS_STRONG = 0.05  # 5% стоп-лосс для сильного сигн
 STOP_LOSS_VERY_STRONG = 0.075  # 7.5% стоп-лосс для очень сильного сигнала (3 модели + ADX)
 TAKE_PROFIT_WEAK = 0.005  # 0.5% тейк-профит для слабого сигнала (1 модель + ADX)
 TAKE_PROFIT_STRONG = 0.015  # 1.5% тейк-профит для сильного сигнала (2 модели + ADX)
-TAKE_PROFIT_VERY_STRONG = 0.02  # 2% тейк-профит для очень сильного сигнала (3 модели + ADX) - оптимизировано для быстрого фикса прибыли
+TAKE_PROFIT_VERY_STRONG = 0.025  # 2.5% тейк-профит для очень сильного сигнала (3 модели) — даём больше места для роста
 MODEL_DIR = "models"
 
 # Дополнительные фильтры
 COOLDOWN_AFTER_LOSS = 3  # Пауза N свечей после убыточной сделки
 CONSECUTIVE_SIGNALS_REQUIRED = 1  # Требовать N одинаковых сигналов подряд для входа (1 = без подтверждения)
 
-# Максимальное время удержания (чтобы не зависнуть навечно)
-# Оптимизировано: прибыльные сделки закрываются в среднем за 20 свечей
+# Максимальное время удержания (прибыльные закрываются ~14 свечей, убыточные ~20 — уменьшаем таймаут)
 MAX_HOLDING_PERIODS = {
-    "1h": 20,   # Максимум 20 свечей для 1h сигнала (20 часов) - оптимизировано
+    "1h": 15,   # Максимум 15 свечей для 1h (15 ч) — быстрее отсекаем застрявшие сделки
     "24h": 72,  # Максимум 72 свечи для 24h сигнала (72 часа = 3 дня)
 }
 
@@ -181,16 +180,13 @@ def run_single_backtest(currency, horizon, lookback):
                 
                 # Проверяем, что все последние N сигналов одинаковые
                 if len(last_signals) < CONSECUTIVE_SIGNALS_REQUIRED:
-                    # Ещё недостаточно сигналов, ждём
                     i += 1
                     continue
                 if not all(s == signal for s in last_signals):
-                    # Сигналы не последовательные, ждём
                     i += 1
                     continue
                 # Сигнал подтверждён!
             else:
-                # HOLD - сбрасываем счётчик
                 last_signals = []
 
             if signal in ["LONG", "SHORT"]:
@@ -554,8 +550,17 @@ def run_single_backtest(currency, horizon, lookback):
             logging.info(f"  ADX 20-30 (средний): {len(adx_medium):3d} сделок, WR={adx_medium_wr:5.1f}%, Avg PnL={adx_medium_pnl:+.2f}%")
             logging.info(f"  ADX > 30 (сильный):  {len(adx_high):3d} сделок, WR={adx_high_wr:5.1f}%, Avg PnL={adx_high_pnl:+.2f}%")
             
-            # Рекомендации по ADX
-            best_adx = max([(adx_low_pnl, "< 20"), (adx_medium_pnl, "20-30"), (adx_high_pnl, "> 30")], key=lambda x: x[0])
+            # Рекомендации по ADX: при близком Avg PnL предпочитаем диапазон с большим числом сделок
+            candidates = [
+                (adx_low_pnl, "< 20", len(adx_low)),
+                (adx_medium_pnl, "20-30", len(adx_medium)),
+                (adx_high_pnl, "> 30", len(adx_high)),
+            ]
+            best_pnl = max(c[0] for c in candidates)
+            best_adx = max(
+                [c for c in candidates if c[0] >= best_pnl - 0.15],
+                key=lambda x: (x[2], x[0]),
+            )  # среди близких по PnL — больше сделок, затем PnL
             if best_adx[0] > 0:
                 logging.info(f"  💡 Лучшие результаты при ADX {best_adx[1]}")
     

@@ -201,29 +201,29 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         adx_value = None
         has_trend = True  # По умолчанию True, если не можем посчитать
         
+        # Лучшие результаты при ADX 20–30; при ADX > 30 WR ниже — ограничиваем сверху
+        ADX_MIN, ADX_MAX = 20, 35
         if precomputed_adx is not None and not pd.isna(precomputed_adx):
-            # Используем предвычисленный ADX (быстро)
             adx_value = precomputed_adx
-            has_trend = adx_value >= 20  # Оптимизировано: ADX >= 20 для лучшего WR (69.2% vs 43.6% при ADX < 20)
+            has_trend = ADX_MIN <= adx_value <= ADX_MAX
         elif 'high_price' in window.columns and 'low_price' in window.columns and len(window) >= 20:
-            # Вычисляем ADX (медленно, только если нет предвычисленного)
             try:
                 import ta
                 adx_indicator = ta.trend.ADXIndicator(
                     window['high_price'], window['low_price'], window['close_price'], window=14
                 )
                 adx_value = adx_indicator.adx().iloc[-1]
-                has_trend = adx_value >= 20  # Оптимизировано: ADX >= 20 для лучшего WR (69.2% vs 43.6% при ADX < 20)
+                has_trend = ADX_MIN <= adx_value <= ADX_MAX
             except Exception:
-                has_trend = True  # Если ошибка, не блокируем
+                has_trend = True
         
         # Количество согласных моделей
         num_agreeing_models = int(np.sum(base_predicted_classes == predicted_class))
         
-        # Условия для сигнала
-        min_signal_prob = 0.25       # Минимальная вероятность LONG/SHORT
-        min_advantage = 0.05         # Минимальное преимущество над противоположным сигналом
-        max_hold_dominance = 0.50    # HOLD может быть максимум на 50% больше LONG/SHORT
+        # Условия для сигнала (умеренный перевес в сторону LONG/SHORT)
+        min_signal_prob = 0.23       # Минимальная вероятность LONG/SHORT
+        min_advantage = 0.04         # Минимальное преимущество над противоположным
+        max_hold_dominance = 0.52    # HOLD может доминировать до 52% — всё равно даём LONG/SHORT
         
         long_advantage = proba_long - proba_short
         short_advantage = proba_short - proba_long
@@ -310,6 +310,47 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             signal_strength = "weak"
             effective_confidence = proba_short * agreement_factor
         
+        # Детализация причины HOLD для логов бэктеста
+        hold_detail_parts = []
+        if signal == "HOLD":
+            adx_str = f"ADX={float(adx_value):.1f}" if adx_value is not None else "ADX=?"
+            if not has_trend and adx_value is not None:
+                hold_detail_parts.append(f"{adx_str}<20" if adx_value < ADX_MIN else f"{adx_str}>35")
+            else:
+                hold_detail_parts.append(adx_str)
+            hold_detail_parts.append(f"S={proba_short:.2f} H={proba_hold:.2f} L={proba_long:.2f}")
+            hold_detail_parts.append(f"{num_agreeing_models}мод")
+            # Почему не LONG
+            if not long_conditions_weak:
+                why_not_long = []
+                if not has_trend:
+                    why_not_long.append("тренд")
+                if proba_long < min_signal_prob:
+                    why_not_long.append(f"L<{min_signal_prob}")
+                if long_vs_hold < -max_hold_dominance:
+                    why_not_long.append("L<<HOLD")
+                if long_advantage < min_advantage:
+                    why_not_long.append("L-S<0.05")
+                if num_agreeing_models < 1:
+                    why_not_long.append("0мод")
+                if why_not_long:
+                    hold_detail_parts.append("неL:" + ",".join(why_not_long))
+            # Почему не SHORT
+            if not short_conditions_weak:
+                why_not_short = []
+                if not has_trend:
+                    why_not_short.append("тренд")
+                if proba_short < min_signal_prob:
+                    why_not_short.append(f"S<{min_signal_prob}")
+                if short_vs_hold < -max_hold_dominance:
+                    why_not_short.append("S<<HOLD")
+                if short_advantage < min_advantage:
+                    why_not_short.append("S-L<0.05")
+                if num_agreeing_models < 1:
+                    why_not_short.append("0мод")
+                if why_not_short:
+                    hold_detail_parts.append("неS:" + ",".join(why_not_short))
+        
         results[horizon] = {
             "signal": signal,
             "confidence": float(effective_confidence),
@@ -321,6 +362,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             "adaptive_threshold": float(adaptive_threshold),
             "base_models_confidence": float(avg_base_confidence),
         }
+        if hold_detail_parts:
+            results[horizon]["hold_detail"] = " ".join(hold_detail_parts)
         
     return results
 

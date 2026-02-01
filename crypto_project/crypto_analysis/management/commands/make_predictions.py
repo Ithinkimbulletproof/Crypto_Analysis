@@ -4,6 +4,7 @@ import os
 import pandas as pd
 import numpy as np
 from django.core.management.base import BaseCommand
+from django.core.management import call_command
 from crypto_analysis.ml_models.predictions import make_predictions
 from crypto_analysis.management.commands.backtest import DEFAULT_LOOKBACK
 
@@ -17,6 +18,8 @@ class Command(BaseCommand):
                           help='Валюта (например, BTC_USDT). Если не указана, покажет все.')
         parser.add_argument('--horizon', type=str, default=None,
                           help='Горизонт: 1h или 24h. Если не указан, покажет оба.')
+        parser.add_argument('--no-prepare', action='store_true',
+                          help='Не вызывать prepare_data перед предсказанием (использовать уже загруженные данные).')
 
     def handle(self, *args, **options):
         # --- Инициализация и настройка ---
@@ -26,6 +29,16 @@ class Command(BaseCommand):
         DATA_DIR = "data_exports"
         PREDICTIONS_DIR = "predictions"
         os.makedirs(PREDICTIONS_DIR, exist_ok=True)
+
+        # Предзагрузка данных: обновление БД и CSV перед предсказанием
+        if not options.get('no_prepare', False):
+            logging.info("Обновление данных (prepare_data)...")
+            try:
+                call_command('prepare_data')
+            except Exception as e:
+                logging.warning(f"prepare_data завершился с ошибкой: {e}. Используем имеющиеся данные.")
+        else:
+            logging.info("Пропуск prepare_data (--no-prepare).")
 
         try:
             # --- Поиск и обработка файлов с унифицированными данными ---

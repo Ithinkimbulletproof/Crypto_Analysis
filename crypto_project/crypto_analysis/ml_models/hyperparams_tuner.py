@@ -207,8 +207,8 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
     
     # Метод корреляции (по умолчанию)
     if method == 'correlation':
-    corr_matrix = X_num.corr().abs()
-    upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+        corr_matrix = X_num.corr().abs()
+        upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
         
         # Улучшенный алгоритм: удаляем признак с меньшей дисперсией из пары
         to_drop = set()
@@ -228,9 +228,9 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
         
         to_drop = list(to_drop)
 
-    if to_drop:
-        logger.info(f"⚠️ Обнаружено {len(to_drop)} мультиколлинеарных признаков. Удаляем: {to_drop[:10]}...")
-        return X.drop(columns=to_drop)
+        if to_drop:
+            logger.info(f"⚠️ Обнаружено {len(to_drop)} мультиколлинеарных признаков. Удаляем: {to_drop[:10]}...")
+            return X.drop(columns=to_drop)
     
     return X
 
@@ -482,8 +482,8 @@ def get_best_params(
                 # Проверяем, есть ли категориальные признаки для get_dummies
                 categorical_cols = X_train_fold.select_dtypes(include=['object', 'category']).columns
                 if len(categorical_cols) > 0:
-                X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
-                X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
+                    X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
+                    X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
                 else:
                     # Если нет категориальных признаков, просто копируем
                     X_train_fold = X_train_fold.copy()
