@@ -138,7 +138,7 @@ class Command(BaseCommand):
                             logging.info(f"{'='*60}")
                             logging.info(f"❌ НЕТ СИГНАЛА (HOLD)")
                             logging.info(f"   Вероятности: SHORT={proba[0]:.1%}, HOLD={proba[1]:.1%}, LONG={proba[2]:.1%}")
-                            logging.info(f"   ADX: {adx_text} {'(тренд слабый, ADX < 20)' if adx_value is not None and not pd.isna(adx_value) and adx_value < 20 else ''}")
+                            logging.info(f"   ADX: {adx_text} {'(тренд слабый, ADX < 25)' if adx_value is not None and not pd.isna(adx_value) and adx_value < 25 else ''}")
                             logging.info(f"{'='*60}\n")
                         else:
                             # Определяем SL/TP в зависимости от силы сигнала
@@ -168,7 +168,7 @@ class Command(BaseCommand):
                             logging.info(f"   Сила: {strength_text}")
                             logging.info(f"   Уверенность: {confidence:.1%}")
                             logging.info(f"   Вероятности: SHORT={proba[0]:.1%}, HOLD={proba[1]:.1%}, LONG={proba[2]:.1%}")
-                            logging.info(f"   ADX: {adx_text} {'✅ (тренд сильный)' if adx_value is not None and not pd.isna(adx_value) and adx_value >= 20 else '⚠️ (тренд слабый)' if adx_value is not None and not pd.isna(adx_value) else ''}")
+                            logging.info(f"   ADX: {adx_text} {'✅ (тренд сильный)' if adx_value is not None and not pd.isna(adx_value) and adx_value >= 25 else '⚠️ (тренд слабый)' if adx_value is not None and not pd.isna(adx_value) else ''}")
                             logging.info(f"")
                             logging.info(f"💡 РЕКОМЕНДАЦИИ:")
                             logging.info(f"   Стоп-лосс: {sl_pct:.1f}%")

@@ -101,7 +101,7 @@ def run_single_backtest(currency, horizon, lookback):
         )
         adx_series = adx_indicator.adx()
     except Exception:
-        adx_series = pd.Series([20.0] * len(history))  # Если ошибка, считаем что тренд есть
+        adx_series = pd.Series([30.0] * len(history))  # Если ошибка, считаем что тренд есть (>= 25)
 
     total_iterations = len(history) - lookback - max_holding_period
     start_time = time.time()
@@ -532,10 +532,10 @@ def run_single_backtest(currency, horizon, lookback):
     if "adx" in trades_df.columns:
         trades_with_adx = trades_df[trades_df["adx"].notna() & (trades_df["adx"] > 0)]
         if len(trades_with_adx) > 0:
-            # Разбиваем по уровням ADX
-            adx_low = trades_with_adx[trades_with_adx["adx"] < 20]
-            adx_medium = trades_with_adx[(trades_with_adx["adx"] >= 20) & (trades_with_adx["adx"] < 30)]
-            adx_high = trades_with_adx[trades_with_adx["adx"] >= 30]
+            # Разбиваем по уровням ADX (порог входа >= 25)
+            adx_low = trades_with_adx[trades_with_adx["adx"] < 25]
+            adx_medium = trades_with_adx[(trades_with_adx["adx"] >= 25) & (trades_with_adx["adx"] < 40)]
+            adx_high = trades_with_adx[trades_with_adx["adx"] >= 40]
             
             adx_low_wr = (adx_low["pnl_pct"] > 0).mean() * 100 if len(adx_low) > 0 else 0
             adx_medium_wr = (adx_medium["pnl_pct"] > 0).mean() * 100 if len(adx_medium) > 0 else 0
@@ -546,15 +546,15 @@ def run_single_backtest(currency, horizon, lookback):
             adx_high_pnl = adx_high["pnl_pct"].mean() if len(adx_high) > 0 else 0
             
             logging.info(f"По уровню ADX (сила тренда):")
-            logging.info(f"  ADX < 20 (слабый):   {len(adx_low):3d} сделок, WR={adx_low_wr:5.1f}%, Avg PnL={adx_low_pnl:+.2f}%")
-            logging.info(f"  ADX 20-30 (средний): {len(adx_medium):3d} сделок, WR={adx_medium_wr:5.1f}%, Avg PnL={adx_medium_pnl:+.2f}%")
-            logging.info(f"  ADX > 30 (сильный):  {len(adx_high):3d} сделок, WR={adx_high_wr:5.1f}%, Avg PnL={adx_high_pnl:+.2f}%")
+            logging.info(f"  ADX < 25 (слабый):   {len(adx_low):3d} сделок, WR={adx_low_wr:5.1f}%, Avg PnL={adx_low_pnl:+.2f}%")
+            logging.info(f"  ADX 25-40 (средний): {len(adx_medium):3d} сделок, WR={adx_medium_wr:5.1f}%, Avg PnL={adx_medium_pnl:+.2f}%")
+            logging.info(f"  ADX > 40 (сильный):  {len(adx_high):3d} сделок, WR={adx_high_wr:5.1f}%, Avg PnL={adx_high_pnl:+.2f}%")
             
             # Рекомендации по ADX: при близком Avg PnL предпочитаем диапазон с большим числом сделок
             candidates = [
-                (adx_low_pnl, "< 20", len(adx_low)),
-                (adx_medium_pnl, "20-30", len(adx_medium)),
-                (adx_high_pnl, "> 30", len(adx_high)),
+                (adx_low_pnl, "< 25", len(adx_low)),
+                (adx_medium_pnl, "25-40", len(adx_medium)),
+                (adx_high_pnl, "> 40", len(adx_high)),
             ]
             best_pnl = max(c[0] for c in candidates)
             best_adx = max(

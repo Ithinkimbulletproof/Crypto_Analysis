@@ -201,11 +201,11 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         adx_value = None
         has_trend = True  # По умолчанию True, если не можем посчитать
         
-        # Лучшие результаты при ADX 20–30; при ADX > 30 WR ниже — ограничиваем сверху
-        ADX_MIN, ADX_MAX = 20, 35
+        # ADX >= 25 — стандартный порог (20 даёт много ложных сигналов); верхний предел убран
+        ADX_MIN = 25
         if precomputed_adx is not None and not pd.isna(precomputed_adx):
             adx_value = precomputed_adx
-            has_trend = ADX_MIN <= adx_value <= ADX_MAX
+            has_trend = adx_value >= ADX_MIN
         elif 'high_price' in window.columns and 'low_price' in window.columns and len(window) >= 20:
             try:
                 import ta
@@ -213,7 +213,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                     window['high_price'], window['low_price'], window['close_price'], window=14
                 )
                 adx_value = adx_indicator.adx().iloc[-1]
-                has_trend = ADX_MIN <= adx_value <= ADX_MAX
+                has_trend = adx_value >= ADX_MIN
             except Exception:
                 has_trend = True
         
@@ -315,7 +315,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         if signal == "HOLD":
             adx_str = f"ADX={float(adx_value):.1f}" if adx_value is not None else "ADX=?"
             if not has_trend and adx_value is not None:
-                hold_detail_parts.append(f"{adx_str}<20" if adx_value < ADX_MIN else f"{adx_str}>35")
+                hold_detail_parts.append(f"{adx_str}<25")
             else:
                 hold_detail_parts.append(adx_str)
             hold_detail_parts.append(f"S={proba_short:.2f} H={proba_hold:.2f} L={proba_long:.2f}")
