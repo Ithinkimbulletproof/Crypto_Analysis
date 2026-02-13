@@ -23,12 +23,6 @@ FUNDING_INTERVAL_HOURS = 8  # Funding rate каждые 8 часов
 
 DEFAULT_LOOKBACK = 48
 POSITION_SIZE = 0.10  # 10% от баланса на сделку
-STOP_LOSS_WEAK = 0.02  # 2% стоп-лосс для слабого сигнала (1 модель + ADX)
-STOP_LOSS_STRONG = 0.05  # 5% стоп-лосс для сильного сигнала (2 модели + ADX)
-STOP_LOSS_VERY_STRONG = 0.075  # 7.5% стоп-лосс для очень сильного сигнала (3 модели + ADX)
-TAKE_PROFIT_WEAK = 0.005  # 0.5% тейк-профит для слабого сигнала (1 модель + ADX)
-TAKE_PROFIT_STRONG = 0.015  # 1.5% тейк-профит для сильного сигнала (2 модели + ADX)
-TAKE_PROFIT_VERY_STRONG = 0.025  # 2.5% тейк-профит для очень сильного сигнала (3 модели) — даём больше места для роста
 MODEL_DIR = "models"
 
 # Дополнительные фильтры
@@ -42,11 +36,30 @@ MAX_HOLDING_PERIODS = {
 }
 
 
+# --- Адаптивные SL/TP множители (ATR-based) ---
+# Начальные множители: SL = ATR * mult, TP = ATR * mult
+ADAPTIVE_SL_MULTIPLIERS = {
+    "weak": 1.5,
+    "strong": 2.5,
+    "very_strong": 3.0,
+}
+ADAPTIVE_TP_MULTIPLIERS = {
+    "weak": 1.0,
+    "strong": 1.5,
+    "very_strong": 2.0,
+}
+# Границы безопасности для адаптивных SL/TP
+ADAPTIVE_SL_MIN = 0.005   # 0.5%
+ADAPTIVE_SL_MAX = 0.05    # 5%
+ADAPTIVE_TP_MIN = 0.003   # 0.3%
+ADAPTIVE_TP_MAX = 0.08    # 8%
+
+
 def run_single_backtest(currency, horizon, lookback):
     """
     Бэктест под стратегию ручного управления фьючерсами:
     - Получаем сигнал LONG/SHORT
-    - Открываем позицию
+    - Открываем позицию с адаптивными SL/TP (ATR × множитель)
     - Держим до SL или TP (или максимум N свечей)
     - Закрываем и фиксируем результат
     """
@@ -201,16 +214,19 @@ def run_single_backtest(currency, horizon, lookback):
                 entry_adx_value = entry_adx  # Сохраняем ADX
                 entry_fee_rate = entry_fee
                 
-                # Динамический SL/TP в зависимости от силы сигнала
-                if signal_strength == "very_strong":
-                    stop_loss_pct = STOP_LOSS_VERY_STRONG  # 7.5% для очень сильного сигнала (3 модели)
-                    take_profit_pct = TAKE_PROFIT_VERY_STRONG  # 2.5% для очень сильного сигнала (3 модели)
-                elif signal_strength == "strong":
-                    stop_loss_pct = STOP_LOSS_STRONG  # 5% для сильного сигнала (2 модели)
-                    take_profit_pct = TAKE_PROFIT_STRONG  # 1.5% для сильного сигнала (2 модели)
-                else:  # weak
-                    stop_loss_pct = STOP_LOSS_WEAK  # 2% для слабого сигнала (1 модель)
-                    take_profit_pct = TAKE_PROFIT_WEAK  # 0.5% для слабого сигнала (1 модель)
+                # Адаптивный SL/TP через ATR × множитель (зависит от силы сигнала)
+                current_atr = atr_series.iloc[i]
+                if pd.isna(current_atr) or current_atr <= 0:
+                    current_atr = atr_series.iloc[max(0, i-1)]
+                
+                sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(signal_strength, 2.0)
+                tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(signal_strength, 1.5)
+                
+                sl_from_atr = (current_atr * sl_mult) / current_price
+                tp_from_atr = (current_atr * tp_mult) / current_price
+                
+                stop_loss_pct = max(ADAPTIVE_SL_MIN, min(ADAPTIVE_SL_MAX, sl_from_atr))
+                take_profit_pct = max(ADAPTIVE_TP_MIN, min(ADAPTIVE_TP_MAX, tp_from_atr))
                 
                 # Установка SL/TP уровней
                 if position == "LONG":
@@ -300,6 +316,8 @@ def run_single_backtest(currency, horizon, lookback):
                     "adx": entry_adx_value,  # ADX при входе
                     "bars_held": bars_held,
                     "exit_reason": exit_reason,
+                    "sl_pct": stop_loss_pct * 100,
+                    "tp_pct": take_profit_pct * 100,
                 })
                 
                 # Cooldown после убыточной сделки
@@ -423,14 +441,12 @@ def run_single_backtest(currency, horizon, lookback):
     time_trades = trades_df[trades_df["exit_reason"] == "TIME"]
     
     logging.info(f"\n{'='*50}")
-    logging.info(f"📊 РЕЗУЛЬТАТЫ {currency} ({horizon})")
+    logging.info(f"📊 РЕЗУЛЬТАТЫ {currency} ({horizon}) [ADAPTIVE ATR]")
     logging.info(f"{'='*50}")
     logging.info(f"Условия Bybit:")
     logging.info(f"  Комиссия: {'Maker' if USE_MAKER_ORDERS else 'Taker'} ({MAKER_FEE*100 if USE_MAKER_ORDERS else TAKER_FEE*100:.2f}% вход, {TAKER_FEE*100:.2f}% выход)")
     logging.info(f"  Funding: {FUNDING_RATE*100:.3f}% каждые {FUNDING_INTERVAL_HOURS}ч")
-    logging.info(f"  SL/TP (слабый): {STOP_LOSS_WEAK*100:.1f}% / {TAKE_PROFIT_WEAK*100:.1f}% (1 модель)")
-    logging.info(f"  SL/TP (сильный): {STOP_LOSS_STRONG*100:.1f}% / {TAKE_PROFIT_STRONG*100:.1f}% (2 модели)")
-    logging.info(f"  SL/TP (очень сильный): {STOP_LOSS_VERY_STRONG*100:.1f}% / {TAKE_PROFIT_VERY_STRONG*100:.1f}% (3 модели)")
+    logging.info(f"  SL/TP: АДАПТИВНЫЙ (ATR × множитель, границы SL={ADAPTIVE_SL_MIN*100:.1f}%-{ADAPTIVE_SL_MAX*100:.1f}%, TP={ADAPTIVE_TP_MIN*100:.1f}%-{ADAPTIVE_TP_MAX*100:.1f}%)")
     logging.info(f"{'='*50}")
     logging.info(f"Общий доход:     {total_return:+.2f}%")
     logging.info(f"Макс. просадка:  {max_drawdown:.2f}%")
@@ -505,9 +521,11 @@ def run_single_backtest(currency, horizon, lookback):
         logging.info(f"  Убыточные:  {len(timeout_negative)} (avg={timeout_neg_avg:+.2f}%, min={timeout_neg_min:+.2f}%)")
         
         # Рекомендации
-        if timeout_pos_avg > TAKE_PROFIT_STRONG * 100:
-            logging.info(f"  💡 Рекомендация: Увеличить TP или время удержания (прибыльные TIMEOUT > текущего TP)")
-        if abs(timeout_neg_avg) > STOP_LOSS_WEAK * 100 and len(timeout_negative) > len(timeout_positive):
+        avg_tp = trades_df["tp_pct"].mean() if "tp_pct" in trades_df.columns else 1.5
+        avg_sl = trades_df["sl_pct"].mean() if "sl_pct" in trades_df.columns else 2.0
+        if timeout_pos_avg > avg_tp:
+            logging.info(f"  💡 Рекомендация: Увеличить TP или время удержания (прибыльные TIMEOUT > среднего TP)")
+        if abs(timeout_neg_avg) > avg_sl and len(timeout_negative) > len(timeout_positive):
             logging.info(f"  💡 Рекомендация: Уменьшить SL или время удержания (убытки накапливаются)")
     
     logging.info(f"")
@@ -528,6 +546,13 @@ def run_single_backtest(currency, horizon, lookback):
     
     logging.info(f"")
     
+    # Статистика по адаптивным SL/TP
+    if "sl_pct" in trades_df.columns:
+        logging.info(f"Адаптивные SL/TP (фактически использованные):")
+        logging.info(f"  SL: min={trades_df['sl_pct'].min():.2f}%, max={trades_df['sl_pct'].max():.2f}%, avg={trades_df['sl_pct'].mean():.2f}%")
+        logging.info(f"  TP: min={trades_df['tp_pct'].min():.2f}%, max={trades_df['tp_pct'].max():.2f}%, avg={trades_df['tp_pct'].mean():.2f}%")
+        logging.info(f"")
+
     # Анализ ADX
     if "adx" in trades_df.columns:
         trades_with_adx = trades_df[trades_df["adx"].notna() & (trades_df["adx"] > 0)]
@@ -575,7 +600,7 @@ class Command(BaseCommand):
         parser.add_argument('--horizon', type=str, default=None)
         
     def handle(self, *args, **options):
-        logging.info("🚀 Запуск бэктеста (стратегия: SL/TP)")
+        logging.info("🚀 Запуск бэктеста (стратегия: адаптивные SL/TP через ATR)")
 
         # Поиск доступных моделей
         available_models = defaultdict(set)
@@ -619,9 +644,7 @@ class Command(BaseCommand):
             for horizon in sorted(list(horizons)):
                 current_backtest += 1
                 logging.info(f"\n--- Бэктест {current_backtest}/{total_backtests}: {currency} ({horizon}) ---")
-                logging.info(f"    Стратегия (слабый): SL={STOP_LOSS_WEAK*100:.0f}% / TP={TAKE_PROFIT_WEAK*100:.1f}% (1 модель)")
-                logging.info(f"    Стратегия (сильный): SL={STOP_LOSS_STRONG*100:.0f}% / TP={TAKE_PROFIT_STRONG*100:.1f}% (2 модели)")
-                logging.info(f"    Стратегия (очень сильный): SL={STOP_LOSS_VERY_STRONG*100:.1f}% / TP={TAKE_PROFIT_VERY_STRONG*100:.1f}% (3 модели)")
+                logging.info(f"    SL/TP: АДАПТИВНЫЙ (ATR × множитель)")
                 logging.info(f"    Макс. удержание: {MAX_HOLDING_PERIODS.get(horizon, 24)} свечей")
                 logging.info(f"    Комиссии Bybit: Maker={MAKER_FEE*100:.2f}%, Taker={TAKER_FEE*100:.2f}%")
                 try:

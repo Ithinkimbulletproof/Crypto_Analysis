@@ -351,6 +351,27 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                 if why_not_short:
                     hold_detail_parts.append("неS:" + ",".join(why_not_short))
         
+        # --- Вычисление ATR и волатильности для адаптивных SL/TP ---
+        atr_value = None
+        volatility_value = None
+        if 'high_price' in window.columns and 'low_price' in window.columns and len(window) >= 14:
+            try:
+                high_low = window['high_price'] - window['low_price']
+                high_close = (window['high_price'] - window['close_price'].shift()).abs()
+                low_close = (window['low_price'] - window['close_price'].shift()).abs()
+                tr = pd.DataFrame({'hl': high_low, 'hc': high_close, 'lc': low_close}).max(axis=1)
+                atr_value = float(tr.rolling(14, min_periods=1).mean().iloc[-1])
+            except Exception:
+                pass
+
+        if 'close_price' in window.columns and len(window) >= 24:
+            try:
+                ret = window['close_price'].pct_change().dropna()
+                if len(ret) > 0:
+                    volatility_value = float(ret.rolling(min(24, len(ret))).std().iloc[-1])
+            except Exception:
+                pass
+
         results[horizon] = {
             "signal": signal,
             "confidence": float(effective_confidence),
@@ -358,9 +379,11 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             "agreement_ratio": float(agreement_ratio),
             "num_agreeing_models": int(num_agreeing_models),
             "adx_value": float(adx_value) if adx_value is not None else None,
-            "signal_strength": signal_strength,  # "weak" или "strong"
+            "signal_strength": signal_strength,  # "weak", "strong" или "very_strong"
             "adaptive_threshold": float(adaptive_threshold),
             "base_models_confidence": float(avg_base_confidence),
+            "atr_value": atr_value,
+            "volatility": volatility_value,
         }
         if hold_detail_parts:
             results[horizon]["hold_detail"] = " ".join(hold_detail_parts)

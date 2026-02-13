@@ -131,3 +131,13 @@ LOGGING = {
 }
 
 MARKET_WINDOWS = [7, 14, 30]
+
+# Telegram уведомления
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+# Live Monitor настройки
+LIVE_MONITOR_INTERVAL = 3600  # Интервал мониторинга в секундах (1 час)
+DEGRADATION_THRESHOLD_WARNING = 0.3
+DEGRADATION_THRESHOLD_CRITICAL = 0.5
+DEGRADATION_THRESHOLD_STOP = 0.7
