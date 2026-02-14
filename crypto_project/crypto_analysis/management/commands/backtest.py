@@ -10,13 +10,14 @@ import traceback
 from crypto_analysis.ml_models.predictions import (
     load_model_and_transformer,
     make_predictions,
+    precompute_signals_bulk,
 )
 
 # --- Константы для бэктестирования (Bybit Futures) ---
 # Комиссии Bybit:
 MAKER_FEE = 0.0001  # 0.01% для лимитных ордеров (maker)
 TAKER_FEE = 0.0006  # 0.06% для рыночных ордеров (taker)
-USE_MAKER_ORDERS = True  # Использовать лимитные ордера (ниже комиссия)
+USE_MAKER_ORDERS = False  # False = Market ордера (taker), как в live_monitor
 DEFAULT_SLIPPAGE = 0.0002  # 0.02% проскальзывание (минимальное для лимитных ордеров)
 FUNDING_RATE = 0.0001  # 0.01% каждые 8 часов (среднее значение, может быть +/-)
 FUNDING_INTERVAL_HOURS = 8  # Funding rate каждые 8 часов
@@ -26,27 +27,53 @@ POSITION_SIZE = 0.10  # 10% от баланса на сделку
 MODEL_DIR = "models"
 
 # Дополнительные фильтры
-COOLDOWN_AFTER_LOSS = 3  # Пауза N свечей после убыточной сделки
+COOLDOWN_AFTER_LOSS = 0  # 0 = без паузы. Кулдаун 2 ухудшал результат (пропуск прибыльных входов после убытка).
 CONSECUTIVE_SIGNALS_REQUIRED = 1  # Требовать N одинаковых сигналов подряд для входа (1 = без подтверждения)
 
-# Максимальное время удержания (прибыльные закрываются ~14 свечей, убыточные ~20 — уменьшаем таймаут)
+# Максимальное время удержания (по результатам бэктеста: прибыльные закрываются быстрее)
 MAX_HOLDING_PERIODS = {
-    "1h": 15,   # Максимум 15 свечей для 1h (15 ч) — быстрее отсекаем застрявшие сделки
-    "24h": 72,  # Максимум 72 свечи для 24h сигнала (72 часа = 3 дня)
+    "1h": 12,   # 12 ч (бэктест: прибыльные ~10 баров)
+    "24h": 36,  # 36 баров. Сокращение до 24 ухудшало результат (TIMEOUT WR 73% → 58%).
+}
+
+# Для 1h и 24h не входить по слабому сигналу (1 модель)
+# 1h: weak даёт 1496 сделок с WR 40.3%, avg PnL -0.16% → отключаем weak
+MIN_STRENGTH_FOR_1H = ("strong", "very_strong")
+MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
+# На 24h SHORT точность 37.8% — требуем very_strong для SHORT
+MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
+
+# --- Per-currency фильтры для бэктеста ---
+# Каждый ключ — currency, внутри — dict по horizon с параметрами:
+#   hmm_states: list допустимых HMM-режимов (None = все кроме заблокированных)
+#   min_adx: минимальный ADX для входа (None = нет ограничения)
+# BTC_USDT 1h: medium-vol (HMM=1) + ADX>40 по результатам бэктеста (+8.43%)
+# Новые монеты стартуют без дополнительных фильтров (только strong + HMM block state 0)
+BACKTEST_FILTERS = {
+    "BTC_USDT": {
+        "1h": {"hmm_states": [1], "min_adx": 40},
+        "24h": {},
+    },
+    # Новые пары — без дополнительных фильтров, подберём после бэктеста
+    "ETH_USDT": {"1h": {}, "24h": {}},
+    "BNB_USDT": {"1h": {}, "24h": {}},
+    "ADA_USDT": {"1h": {}, "24h": {}},
+    "SOL_USDT": {"1h": {}, "24h": {}},
+    "XRP_USDT": {"1h": {}, "24h": {}},
 }
 
 
 # --- Адаптивные SL/TP множители (ATR-based) ---
-# Начальные множители: SL = ATR * mult, TP = ATR * mult
+# TP > SL для положительного R/R при ~50% WR
 ADAPTIVE_SL_MULTIPLIERS = {
-    "weak": 1.5,
-    "strong": 2.5,
-    "very_strong": 3.0,
-}
-ADAPTIVE_TP_MULTIPLIERS = {
     "weak": 1.0,
     "strong": 1.5,
     "very_strong": 2.0,
+}
+ADAPTIVE_TP_MULTIPLIERS = {
+    "weak": 1.5,
+    "strong": 2.5,
+    "very_strong": 3.0,
 }
 # Границы безопасности для адаптивных SL/TP
 ADAPTIVE_SL_MIN = 0.005   # 0.5%
@@ -55,7 +82,7 @@ ADAPTIVE_TP_MIN = 0.003   # 0.3%
 ADAPTIVE_TP_MAX = 0.08    # 8%
 
 
-def run_single_backtest(currency, horizon, lookback):
+def run_single_backtest(currency, horizon, lookback, verbose=False):
     """
     Бэктест под стратегию ручного управления фьючерсами:
     - Получаем сигнал LONG/SHORT
@@ -98,6 +125,11 @@ def run_single_backtest(currency, horizon, lookback):
     # Дополнительные фильтры
     cooldown_until = 0  # Индекс, до которого не торгуем (после убытка)
     last_signals = []  # Последние N сигналов для проверки последовательности
+
+    # Счётчики для verbose (почему нет входа)
+    skip_atr = 0
+    skip_hold = 0
+    skip_consecutive = 0
     
     # Предвычисление ATR для всего датасета (ускорение)
     high_low = history["high_price"] - history["low_price"]
@@ -116,6 +148,25 @@ def run_single_backtest(currency, horizon, lookback):
     except Exception:
         adx_series = pd.Series([30.0] * len(history))  # Если ошибка, считаем что тренд есть (>= 25)
 
+    # Предвычисление rolling volatility для circuit breaker
+    # Если rolling vol за 5 баров > 3× исторической средней — не входим (экстрим: FTX и т.д.)
+    returns_series = history['close_price'].pct_change()
+    CIRCUIT_BREAKER_WINDOW = 5
+    CIRCUIT_BREAKER_MULT = 3.0
+    rolling_vol_cb = returns_series.rolling(CIRCUIT_BREAKER_WINDOW, min_periods=1).std()
+    expanding_vol_cb = returns_series.expanding(min_periods=CIRCUIT_BREAKER_WINDOW).std()
+
+    # --- Предвычисление ВСЕХ сигналов разом (основное ускорение) ---
+    logging.info("  Предвычисление сигналов для всего датасета...")
+    precomp_start = time.time()
+    signals_df = precompute_signals_bulk(
+        history, models, transformers,
+        horizon=horizon, currency=currency, lookback=lookback,
+        adx_series=adx_series
+    )
+    precomp_elapsed = time.time() - precomp_start
+    logging.info(f"  Предвычисление завершено за {precomp_elapsed:.1f}с")
+
     total_iterations = len(history) - lookback - max_holding_period
     start_time = time.time()
     last_log_time = start_time
@@ -127,9 +178,9 @@ def run_single_backtest(currency, horizon, lookback):
         current_iteration = i - lookback + 1
         progress_pct = (current_iteration / total_iterations) * 100
         
-        # Логирование прогресса каждые 2%
+        # Логирование прогресса каждые 10%
         current_time = time.time()
-        should_log = (int(progress_pct) // 2 > int(last_log_pct) // 2) or (current_time - last_log_time) >= 60
+        should_log = (int(progress_pct) // 10 > int(last_log_pct) // 10) or (current_time - last_log_time) >= 60
         
         if should_log:
             elapsed_time = current_time - start_time
@@ -141,12 +192,14 @@ def run_single_backtest(currency, horizon, lookback):
                            f"Время: {int(elapsed_time//60)}м {int(elapsed_time%60)}с | "
                            f"ETA: {int(eta_seconds//60)}м {int(eta_seconds%60)}с | "
                            f"Сделок: {len(trades)} | Баланс: {balance:.4f}")
+            if verbose and current_iteration > 0:
+                total_iters = i - lookback + 1
+                logging.info(f"  [verbose] Пропуски: ATR={skip_atr}, HOLD={skip_hold}, consec={skip_consecutive} (итераций без позиции: {total_iters})")
             last_log_time = current_time
             last_log_pct = progress_pct
         
-        window = history.iloc[i - lookback : i + 1].copy()
-        current_price = window["close_price"].iloc[-1]
-        current_date = window["date"].iloc[-1]
+        current_price = history["close_price"].iloc[i]
+        current_date = history["date"].iloc[i]
 
         # Если нет позиции — ищем сигнал
         if position is None:
@@ -167,22 +220,32 @@ def run_single_backtest(currency, horizon, lookback):
             
             if pd.isna(atr) or atr < min_volatility:
                 last_signals = []  # Сбрасываем при низкой волатильности
+                skip_atr += 1
                 i += 1
                 continue
-            
-            # Получаем предвычисленный ADX
-            precomputed_adx = adx_series.iloc[i] if i < len(adx_series) else None
 
-            results = make_predictions(
-                window, lookback=lookback, 
-                loaded_models=models, loaded_transformers=transformers, 
-                currency=currency, horizons_to_predict=[horizon],
-                precomputed_adx=precomputed_adx
-            )
-            signal = results[horizon]["signal"]
-            confidence = results[horizon]["confidence"]
-            signal_strength = results[horizon].get("signal_strength", "weak")  # "weak", "strong" или "very_strong"
-            entry_adx = precomputed_adx if precomputed_adx is not None else 0
+            # Circuit breaker: не входим при экстремальной волатильности (FTX-подобные события)
+            cur_rolling_vol = rolling_vol_cb.iloc[i]
+            cur_hist_vol = expanding_vol_cb.iloc[i]
+            if not pd.isna(cur_rolling_vol) and not pd.isna(cur_hist_vol) and cur_hist_vol > 0:
+                if cur_rolling_vol > CIRCUIT_BREAKER_MULT * cur_hist_vol:
+                    skip_atr += 1
+                    i += 1
+                    continue
+
+            # Берём предвычисленный сигнал
+            row = signals_df.iloc[i]
+            signal = row["signal"]
+            confidence = row["confidence"]
+            signal_strength = row["signal_strength"]
+            entry_adx = row["adx_value"]
+            entry_proba_long = row.get("proba_long", 0)
+            entry_proba_hold = row.get("proba_hold", 0)
+            entry_proba_short = row.get("proba_short", 0)
+            entry_xgb_pred = row.get("xgb_pred", "HOLD")
+            entry_lgb_pred = row.get("lgb_pred", "HOLD")
+            entry_catboost_pred = row.get("catboost_pred", "HOLD")
+            entry_hmm_state = int(row.get("hmm_state", -1))
             
             # Проверка последовательных сигналов
             if signal in ["LONG", "SHORT"]:
@@ -193,14 +256,56 @@ def run_single_backtest(currency, horizon, lookback):
                 
                 # Проверяем, что все последние N сигналов одинаковые
                 if len(last_signals) < CONSECUTIVE_SIGNALS_REQUIRED:
+                    skip_consecutive += 1
                     i += 1
                     continue
                 if not all(s == signal for s in last_signals):
+                    skip_consecutive += 1
                     i += 1
                     continue
                 # Сигнал подтверждён!
             else:
                 last_signals = []
+                skip_hold += 1
+
+            # Не входим по слабому сигналу (1 модель): на 1h и 24h weak даёт отрицательный avg PnL
+            min_strength = MIN_STRENGTH_FOR_1H if horizon == "1h" else MIN_STRENGTH_FOR_24H
+            if signal in ["LONG", "SHORT"] and signal_strength not in min_strength:
+                skip_hold += 1
+                i += 1
+                continue
+
+            # Для 24h SHORT требуем very_strong (точность SHORT 37.8% — хуже случайного)
+            if signal == "SHORT" and horizon == "24h" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
+                skip_hold += 1
+                i += 1
+                continue
+
+            # Фильтр уверенности для «сильных» сигналов на 24h:
+            # «сильный» (2 модели) на 24h в среднем −0.20%, но при proba >= 0.28 результат лучше
+            MIN_PROBA_FOR_STRONG_24H = 0.28
+            if signal in ["LONG", "SHORT"] and horizon == "24h" and signal_strength == "strong":
+                sig_proba = entry_proba_long if signal == "LONG" else entry_proba_short
+                if sig_proba < MIN_PROBA_FOR_STRONG_24H:
+                    skip_hold += 1
+                    i += 1
+                    continue
+
+            # Per-currency фильтр (HMM state + ADX) из BACKTEST_FILTERS
+            if signal in ["LONG", "SHORT"]:
+                currency_filters = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                allowed_hmm = currency_filters.get("hmm_states")  # None = без ограничения
+                min_adx_filter = currency_filters.get("min_adx")  # None = без ограничения
+                if allowed_hmm is not None and entry_hmm_state not in allowed_hmm:
+                    skip_hold += 1
+                    i += 1
+                    continue
+                if min_adx_filter is not None:
+                    adx_ok = (entry_adx is not None and not pd.isna(entry_adx) and float(entry_adx) > min_adx_filter)
+                    if not adx_ok:
+                        skip_hold += 1
+                        i += 1
+                        continue
 
             if signal in ["LONG", "SHORT"]:
                 position = signal
@@ -245,22 +350,31 @@ def run_single_backtest(currency, horizon, lookback):
             exit_reason = None
             exit_price = None
             
-            # Проверка SL/TP (приоритет над временем)
+            # Проверка SL/TP по high/low (внутри свечи, как на бирже)
+            candle_high = history["high_price"].iloc[i]
+            candle_low = history["low_price"].iloc[i]
+
+            # Трейлинг стоп ОТКЛЮЧЁН:
+            # На таймфрейме 24h (дневные свечи) подтяжка SL к безубытку при 50% до TP
+            # приводит к массовому закрытию по SL после нормальных откатов.
+            # Средний выигрыш падает с +2.23% до +0.89%, 96% сделок закрываются по SL.
+            # Для крипто-фьючерсов с высокой волатильностью фиксированный SL/TP лучше.
+
             if position == "LONG":
-                if current_price <= stop_loss_price:
+                if candle_low <= stop_loss_price:
                     should_close = True
                     exit_reason = "SL"
                     exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
-                elif current_price >= take_profit_price:
+                elif candle_high >= take_profit_price:
                     should_close = True
                     exit_reason = "TP"
                     exit_price = take_profit_price * (1 - DEFAULT_SLIPPAGE)
             else:  # SHORT
-                if current_price >= stop_loss_price:
+                if candle_high >= stop_loss_price:
                     should_close = True
                     exit_reason = "SL"
                     exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
-                elif current_price <= take_profit_price:
+                elif candle_low <= take_profit_price:
                     should_close = True
                     exit_reason = "TP"
                     exit_price = take_profit_price * (1 + DEFAULT_SLIPPAGE)
@@ -304,6 +418,12 @@ def run_single_backtest(currency, horizon, lookback):
                 trade_size = balance * POSITION_SIZE
                 balance += pnl_pct * trade_size
                 
+                # Фактическое движение цены в направлении сигнала
+                if position == "LONG":
+                    actual_move_pct = (exit_price - entry_price) / entry_price * 100
+                else:
+                    actual_move_pct = (entry_price - exit_price) / entry_price * 100
+
                 trades.append({
                     "entry_time": entry_date,
                     "exit_time": current_date,
@@ -311,13 +431,21 @@ def run_single_backtest(currency, horizon, lookback):
                     "entry_price": entry_price,
                     "exit_price": exit_price,
                     "pnl_pct": pnl_pct * 100,
+                    "actual_move_pct": actual_move_pct,
                     "confidence": entry_confidence,
-                    "signal_strength": entry_signal_strength,  # Сила сигнала (weak/strong/very_strong)
-                    "adx": entry_adx_value,  # ADX при входе
+                    "signal_strength": entry_signal_strength,
+                    "adx": entry_adx_value,
                     "bars_held": bars_held,
                     "exit_reason": exit_reason,
                     "sl_pct": stop_loss_pct * 100,
                     "tp_pct": take_profit_pct * 100,
+                    "proba_long": entry_proba_long,
+                    "proba_hold": entry_proba_hold,
+                    "proba_short": entry_proba_short,
+                    "xgb_pred": entry_xgb_pred,
+                    "lgb_pred": entry_lgb_pred,
+                    "catboost_pred": entry_catboost_pred,
+                    "hmm_state": entry_hmm_state,
                 })
                 
                 # Cooldown после убыточной сделки
@@ -340,32 +468,34 @@ def run_single_backtest(currency, horizon, lookback):
         exit_price = None
         
         while exit_idx < len(history):
-            check_price = history["close_price"].iloc[exit_idx]
-            
+            check_high = history["high_price"].iloc[exit_idx]
+            check_low = history["low_price"].iloc[exit_idx]
+            check_close = history["close_price"].iloc[exit_idx]
+
             if position == "LONG":
-                if check_price <= stop_loss_price:
+                if check_low <= stop_loss_price:
                     exit_reason = "SL"
                     exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
                     break
-                elif check_price >= take_profit_price:
+                elif check_high >= take_profit_price:
                     exit_reason = "TP"
                     exit_price = take_profit_price * (1 - DEFAULT_SLIPPAGE)
                     break
             else:  # SHORT
-                if check_price >= stop_loss_price:
+                if check_high >= stop_loss_price:
                     exit_reason = "SL"
                     exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
                     break
-                elif check_price <= take_profit_price:
+                elif check_low <= take_profit_price:
                     exit_reason = "TP"
                     exit_price = take_profit_price * (1 + DEFAULT_SLIPPAGE)
                     break
-            
+
             # Если достигли максимального времени удержания
             if exit_idx - entry_idx >= max_holding_period:
-                exit_price = check_price * (1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE)
+                exit_price = check_close * (1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE)
                 break
-            
+
             exit_idx += 1
         
         # Если не закрыли выше, закрываем по последней цене
@@ -398,6 +528,11 @@ def run_single_backtest(currency, horizon, lookback):
         trade_size = balance * POSITION_SIZE
         balance += pnl_pct * trade_size
         
+        if position == "LONG":
+            actual_move_pct = (exit_price - entry_price) / entry_price * 100
+        else:
+            actual_move_pct = (entry_price - exit_price) / entry_price * 100
+
         trades.append({
             "entry_time": entry_date,
             "exit_time": history["date"].iloc[exit_idx],
@@ -405,16 +540,30 @@ def run_single_backtest(currency, horizon, lookback):
             "entry_price": entry_price,
             "exit_price": exit_price,
             "pnl_pct": pnl_pct * 100,
+            "actual_move_pct": actual_move_pct,
             "confidence": entry_confidence,
-            "signal_strength": entry_signal_strength,  # Сила сигнала (weak/strong/very_strong)
-            "adx": entry_adx_value,  # ADX при входе
+            "signal_strength": entry_signal_strength,
+            "adx": entry_adx_value,
             "bars_held": exit_idx - entry_idx,
             "exit_reason": exit_reason,
+            "sl_pct": stop_loss_pct * 100 if 'stop_loss_pct' in dir() else 0,
+            "tp_pct": take_profit_pct * 100 if 'take_profit_pct' in dir() else 0,
+            "proba_long": entry_proba_long if 'entry_proba_long' in dir() else 0,
+            "proba_hold": entry_proba_hold if 'entry_proba_hold' in dir() else 0,
+            "proba_short": entry_proba_short if 'entry_proba_short' in dir() else 0,
+            "xgb_pred": entry_xgb_pred if 'entry_xgb_pred' in dir() else "HOLD",
+            "lgb_pred": entry_lgb_pred if 'entry_lgb_pred' in dir() else "HOLD",
+            "catboost_pred": entry_catboost_pred if 'entry_catboost_pred' in dir() else "HOLD",
+            "hmm_state": entry_hmm_state if 'entry_hmm_state' in dir() else -1,
         })
 
     # --- Статистика ---
     trades_df = pd.DataFrame(trades)
     equity_df = pd.DataFrame(equity_curve)
+
+    if verbose:
+        total_no_position = skip_atr + skip_hold + skip_consecutive
+        logging.info(f"  [verbose] Итого пропусков: ATR={skip_atr}, HOLD={skip_hold}, consec={skip_consecutive} (всего итераций без позиции: {total_no_position})")
     
     if len(trades_df) == 0:
         logging.warning("Нет сделок для анализа")
@@ -588,7 +737,199 @@ def run_single_backtest(currency, horizon, lookback):
             )  # среди близких по PnL — больше сделок, затем PnL
             if best_adx[0] > 0:
                 logging.info(f"  💡 Лучшие результаты при ADX {best_adx[1]}")
-    
+
+    # ==================================================================
+    # 🔬 ДИАГНОСТИКА: Подробный анализ просадок и качества сигналов
+    # ==================================================================
+    logging.info(f"\n{'='*50}")
+    logging.info(f"🔬 ДИАГНОСТИКА СИГНАЛОВ {currency} ({horizon})")
+    logging.info(f"{'='*50}")
+
+    # --- 1. Точность направления: предсказали LONG, цена пошла вверх? ---
+    if "actual_move_pct" in trades_df.columns:
+        direction_correct = (trades_df["actual_move_pct"] > 0).sum()
+        direction_wrong = (trades_df["actual_move_pct"] <= 0).sum()
+        direction_acc = direction_correct / num_trades * 100 if num_trades > 0 else 0
+        logging.info(f"\nТочность направления (цена пошла в сторону сигнала):")
+        logging.info(f"  Верно: {direction_correct} ({direction_acc:.1f}%)")
+        logging.info(f"  Неверно: {direction_wrong} ({100 - direction_acc:.1f}%)")
+
+        # По типам
+        for ttype in ["LONG", "SHORT"]:
+            tt = trades_df[trades_df["type"] == ttype]
+            if len(tt) > 0:
+                tt_correct = (tt["actual_move_pct"] > 0).sum()
+                tt_acc = tt_correct / len(tt) * 100
+                avg_correct_move = tt[tt["actual_move_pct"] > 0]["actual_move_pct"].mean() if tt_correct > 0 else 0
+                avg_wrong_move = tt[tt["actual_move_pct"] <= 0]["actual_move_pct"].mean() if (len(tt) - tt_correct) > 0 else 0
+                logging.info(f"  {ttype}: {tt_correct}/{len(tt)} верно ({tt_acc:.1f}%), "
+                           f"avg верных={avg_correct_move:+.2f}%, avg неверных={avg_wrong_move:+.2f}%")
+
+    # --- 2. Анализ базовых моделей: кто чаще ошибается ---
+    if "xgb_pred" in trades_df.columns:
+        logging.info(f"\nТочность базовых моделей (предсказание совпало с направлением цены):")
+        for model_name, col in [("XGBoost", "xgb_pred"), ("LightGBM", "lgb_pred"), ("CatBoost", "catboost_pred")]:
+            if col not in trades_df.columns:
+                continue
+            # Модель предсказала LONG/SHORT, и это совпало с фактическим направлением
+            model_trades = trades_df[trades_df[col].isin(["LONG", "SHORT"])]
+            if len(model_trades) == 0:
+                logging.info(f"  {model_name}: нет LONG/SHORT предсказаний")
+                continue
+
+            # Модель предсказала X, и цена пошла в сторону X
+            model_correct = 0
+            model_wrong_to_signal = 0  # модель ≠ стекинг, и стекинг проиграл
+            model_agree_to_signal = 0  # модель = стекинг
+            for _, tr in trades_df.iterrows():
+                model_pred = tr[col]
+                trade_type = tr["type"]
+                actual = tr.get("actual_move_pct", 0)
+
+                if model_pred == trade_type:
+                    model_agree_to_signal += 1
+                    if actual > 0:
+                        model_correct += 1
+                else:
+                    model_wrong_to_signal += 1
+
+            # Сколько раз модель была права среди сделок где она совпала со стекингом
+            agree_acc = model_correct / model_agree_to_signal * 100 if model_agree_to_signal > 0 else 0
+            disagree_pct = model_wrong_to_signal / num_trades * 100 if num_trades > 0 else 0
+
+            # Когда модель не согласна со стекингом — какой PnL у этих сделок?
+            disagree_trades = trades_df[trades_df[col] != trades_df["type"]]
+            disagree_pnl = disagree_trades["pnl_pct"].mean() if len(disagree_trades) > 0 else 0
+            agree_trades = trades_df[trades_df[col] == trades_df["type"]]
+            agree_pnl = agree_trades["pnl_pct"].mean() if len(agree_trades) > 0 else 0
+
+            logging.info(f"  {model_name}:")
+            logging.info(f"    Согласен со стекингом: {model_agree_to_signal}/{num_trades} "
+                       f"({model_agree_to_signal/num_trades*100:.0f}%), направление верно: {agree_acc:.1f}%, avg PnL={agree_pnl:+.2f}%")
+            logging.info(f"    НЕ согласен:           {model_wrong_to_signal}/{num_trades} "
+                       f"({disagree_pct:.0f}%), avg PnL этих сделок={disagree_pnl:+.2f}%")
+
+    # --- 3. Вероятности при убыточных vs прибыльных сделках ---
+    if "proba_long" in trades_df.columns:
+        logging.info(f"\nВероятности стекинга при входе:")
+        winners = trades_df[trades_df["pnl_pct"] > 0]
+        losers = trades_df[trades_df["pnl_pct"] <= 0]
+
+        if len(winners) > 0:
+            w_plong = winners["proba_long"].mean()
+            w_phold = winners["proba_hold"].mean()
+            w_pshort = winners["proba_short"].mean()
+            logging.info(f"  Прибыльные ({len(winners)}): L={w_plong:.3f} H={w_phold:.3f} S={w_pshort:.3f}")
+        if len(losers) > 0:
+            l_plong = losers["proba_long"].mean()
+            l_phold = losers["proba_hold"].mean()
+            l_pshort = losers["proba_short"].mean()
+            logging.info(f"  Убыточные  ({len(losers)}):  L={l_plong:.3f} H={l_phold:.3f} S={l_pshort:.3f}")
+
+        if len(winners) > 0 and len(losers) > 0:
+            # Определяем максимальную вероятность для сигнала
+            w_max_signal = winners.apply(lambda r: r["proba_long"] if r["type"] == "LONG" else r["proba_short"], axis=1)
+            l_max_signal = losers.apply(lambda r: r["proba_long"] if r["type"] == "LONG" else r["proba_short"], axis=1)
+            logging.info(f"  Avg вероятность сигнала: прибыльные={w_max_signal.mean():.3f}, убыточные={l_max_signal.mean():.3f}")
+
+            diff = w_max_signal.mean() - l_max_signal.mean()
+            if abs(diff) < 0.02:
+                logging.info(f"  ⚠️ Вероятности прибыльных и убыточных сделок почти не отличаются — модель слабо различает!")
+
+    # --- 4. TOP-10 худших сделок ---
+    logging.info(f"\n📉 TOP-10 убыточных сделок:")
+    worst = trades_df.nsmallest(10, "pnl_pct")
+    for _, tr in worst.iterrows():
+        entry_t = pd.Timestamp(tr["entry_time"]).strftime("%Y-%m-%d %H:%M") if pd.notna(tr.get("entry_time")) else "?"
+        logging.info(
+            f"  {entry_t} | {tr['type']:5s} | PnL={tr['pnl_pct']:+.2f}% | "
+            f"move={tr.get('actual_move_pct', 0):+.2f}% | "
+            f"conf={tr.get('confidence', 0):.2f} | {tr.get('signal_strength', '?')} | "
+            f"exit={tr.get('exit_reason', '?')} | bars={tr.get('bars_held', 0)} | "
+            f"SL={tr.get('sl_pct', 0):.1f}% TP={tr.get('tp_pct', 0):.1f}% | "
+            f"L={tr.get('proba_long', 0):.2f} H={tr.get('proba_hold', 0):.2f} S={tr.get('proba_short', 0):.2f} | "
+            f"xgb={tr.get('xgb_pred', '?')} lgb={tr.get('lgb_pred', '?')} cat={tr.get('catboost_pred', '?')} | "
+            f"hmm={int(tr.get('hmm_state', -1))}"
+        )
+
+    # --- 5. Помесячный PnL ---
+    if "entry_time" in trades_df.columns:
+        logging.info(f"\n📅 Помесячный PnL:")
+        entry_times = pd.to_datetime(trades_df["entry_time"])
+        if entry_times.dt.tz is not None:
+            entry_times = entry_times.dt.tz_localize(None)
+        trades_df["month"] = entry_times.dt.to_period("M")
+        monthly = trades_df.groupby("month").agg(
+            count=("pnl_pct", "count"),
+            total_pnl=("pnl_pct", "sum"),
+            avg_pnl=("pnl_pct", "mean"),
+            win_rate=("pnl_pct", lambda x: (x > 0).mean() * 100),
+        )
+        for month, row in monthly.iterrows():
+            bar = "+" * int(max(0, row["total_pnl"] / 0.5)) + "-" * int(max(0, -row["total_pnl"] / 0.5))
+            logging.info(
+                f"  {month} | {int(row['count']):3d} сделок | "
+                f"Total={row['total_pnl']:+6.2f}% | Avg={row['avg_pnl']:+.2f}% | "
+                f"WR={row['win_rate']:.0f}% | {bar}"
+            )
+        trades_df.drop(columns=["month"], inplace=True, errors="ignore")
+
+    # --- 6. Серии убытков ---
+    logging.info(f"\nСерии подряд убыточных сделок:")
+    is_loss = (trades_df["pnl_pct"] <= 0).values
+    max_streak = 0
+    current_streak = 0
+    streaks = []
+    for loss in is_loss:
+        if loss:
+            current_streak += 1
+        else:
+            if current_streak > 0:
+                streaks.append(current_streak)
+            current_streak = 0
+    if current_streak > 0:
+        streaks.append(current_streak)
+
+    if streaks:
+        max_streak = max(streaks)
+        avg_streak = sum(streaks) / len(streaks)
+        logging.info(f"  Макс. серия убытков подряд: {max_streak}")
+        logging.info(f"  Средняя серия убытков: {avg_streak:.1f}")
+        logging.info(f"  Кол-во серий: {len(streaks)}")
+    else:
+        logging.info(f"  Нет убыточных серий")
+
+    # --- 7. Risk/Reward анализ ---
+    logging.info(f"\n⚖️ Risk/Reward анализ:")
+    if avg_win > 0 and avg_loss < 0:
+        rr_ratio = avg_win / abs(avg_loss)
+        logging.info(f"  Avg Win / Avg Loss = {rr_ratio:.2f}")
+        expected_value = (win_rate / 100) * avg_win + ((100 - win_rate) / 100) * avg_loss
+        logging.info(f"  Математическое ожидание на сделку: {expected_value:+.3f}%")
+        if rr_ratio < 1.0:
+            logging.info(f"  ⚠️ R/R < 1.0: убытки в среднем БОЛЬШЕ выигрышей. Нужен WR > {1/(1+rr_ratio)*100:.0f}% для прибыли.")
+        if expected_value < 0:
+            logging.info(f"  ❌ Отрицательное мат. ожидание: стратегия убыточна на текущих параметрах.")
+            if avg_loss < -2.5:
+                logging.info(f"  💡 SL слишком далеко (avg loss={avg_loss:+.2f}%). Рассмотрите уменьшение SL множителей.")
+            if avg_win < 1.5:
+                logging.info(f"  💡 TP слишком близко (avg win={avg_win:+.2f}%). Рассмотрите увеличение TP множителей.")
+
+    # --- 8. Анализ по HMM-режимам ---
+    if "hmm_state" in trades_df.columns:
+        hmm_trades = trades_df[trades_df["hmm_state"] >= 0]
+        if len(hmm_trades) > 0:
+            state_names = {0: "low-vol (боковик)", 1: "medium-vol (норма)", 2: "high-vol (сильный)"}
+            logging.info(f"\n🧠 По HMM-режимам:")
+            for st in sorted(hmm_trades["hmm_state"].unique()):
+                st_trades = hmm_trades[hmm_trades["hmm_state"] == st]
+                st_wr = (st_trades["pnl_pct"] > 0).mean() * 100
+                st_avg = st_trades["pnl_pct"].mean()
+                st_total = st_trades["pnl_pct"].sum()
+                st_name = state_names.get(int(st), f"state {int(st)}")
+                logging.info(f"  {st_name}: {len(st_trades)} сделок, WR={st_wr:.1f}%, "
+                           f"Avg PnL={st_avg:+.2f}%, Total={st_total:+.2f}%")
+
     logging.info(f"{'='*50}")
 
 
@@ -598,6 +939,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('currency', nargs='?', type=str, default=None)
         parser.add_argument('--horizon', type=str, default=None)
+        parser.add_argument('--verbose', action='store_true', help='Логировать причины пропусков (ATR, HOLD, consec)')
         
     def handle(self, *args, **options):
         logging.info("🚀 Запуск бэктеста (стратегия: адаптивные SL/TP через ATR)")
@@ -652,6 +994,7 @@ class Command(BaseCommand):
                         currency=currency,
                         horizon=horizon,
                         lookback=DEFAULT_LOOKBACK,
+                        verbose=options.get('verbose', False),
                     )
                 except Exception as e:
                     logging.error(f"Ошибка: {e}")

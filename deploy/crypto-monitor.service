@@ -1,0 +1,29 @@
+[Unit]
+Description=Crypto Analysis Live Monitor
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=crypto
+Group=crypto
+WorkingDirectory=/home/crypto/Crypto_Analysis/crypto_project
+EnvironmentFile=/home/crypto/Crypto_Analysis/crypto_project/.env
+ExecStart=/home/crypto/Crypto_Analysis/.venv/bin/python manage.py live_monitor --interval 3600
+Restart=always
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=crypto-monitor
+
+# Лимиты
+LimitNOFILE=65536
+MemoryMax=2G
+
+# Безопасность
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/crypto/Crypto_Analysis
+
+[Install]
+WantedBy=multi-user.target

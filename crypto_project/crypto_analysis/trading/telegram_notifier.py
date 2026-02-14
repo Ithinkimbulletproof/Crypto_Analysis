@@ -2,12 +2,12 @@
 Telegram-уведомления для торговой системы.
 
 Типы сообщений:
-  1. Сигнал на вход (LONG/SHORT)
-  2. Сделка закрыта (PnL, причина)
-  3. Ежедневный отчёт (WR, PnL, drawdown, здоровье)
-  4. Алерт деградации (degradation_score пересёк порог)
-  5. Смена режима (новый режим, рекомендации)
-  6. Рекомендация переобучения
+  1. Ордер выставлен — сигнал + все характеристики ордера
+  2. Сделка закрыта — PnL, причина
+  3. Мониторинг здоровья — алерт при деградации модели
+  4. Heartbeat — если нет ордеров за 24ч, отчёт «система жива»
+
+HOLD сигналы — без уведомлений.
 
 Конфигурация через .env:
   TELEGRAM_BOT_TOKEN=...
@@ -15,40 +15,23 @@ Telegram-уведомления для торговой системы.
 """
 
 import logging
-import os
-from datetime import datetime
 from typing import Optional
+
+from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-# Конфигурация
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+# Конфигурация — единый источник из Django settings
+TELEGRAM_BOT_TOKEN = settings.TELEGRAM_BOT_TOKEN
+TELEGRAM_CHAT_ID = settings.TELEGRAM_CHAT_ID
 
-# Эмодзи для сообщений
-EMOJI = {
-    "signal_long": "\U0001F7E2",      # Зелёный круг
-    "signal_short": "\U0001F534",      # Красный круг
-    "closed_win": "\U00002705",        # Галочка
-    "closed_loss": "\U0000274C",       # Крестик
-    "report": "\U0001F4CA",            # Диаграмма
-    "warning": "\U000026A0",           # Предупреждение
-    "critical": "\U0001F6A8",          # Сирена
-    "stop": "\U0001F6D1",             # Стоп
-    "regime": "\U0001F300",            # Циклон
-    "retrain": "\U0001F527",           # Гаечный ключ
-    "rocket": "\U0001F680",            # Ракета
-    "money": "\U0001F4B0",             # Мешок денег
-    "chart_up": "\U0001F4C8",          # Графит вверх
-    "chart_down": "\U0001F4C9",        # График вниз
-}
-
+# Словари
 REGIME_NAMES = {
-    "trending_up": "Тренд вверх",
-    "trending_down": "Тренд вниз",
-    "ranging": "Боковик",
-    "volatile": "Высокая волатильность",
-    "transition": "Переходный",
+    "trending_up": "Тренд вверх ↑",
+    "trending_down": "Тренд вниз ↓",
+    "ranging": "Боковик ↔",
+    "volatile": "Высокая волат. ⚡",
+    "transition": "Переходный 🔄",
 }
 
 STRENGTH_NAMES = {
@@ -93,14 +76,15 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
         import asyncio
         try:
             loop = asyncio.get_running_loop()
-            # Если уже в async контексте, создаём задачу
             loop.create_task(_send_message_async(text, parse_mode))
             return True
         except RuntimeError:
-            # Нет запущенного event loop — создаём новый
             return asyncio.run(_send_message_async(text, parse_mode))
     except ImportError:
-        logger.warning("[TG] python-telegram-bot не установлен. pip install python-telegram-bot")
+        logger.warning(
+            "[TG] python-telegram-bot не установлен. "
+            "pip install python-telegram-bot"
+        )
         return False
     except Exception as e:
         logger.error(f"[TG] Ошибка отправки: {e}")
@@ -108,45 +92,58 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
 
 
 # ============================================================
-# Форматирование сообщений
+# 1. Сигнал → Ордер выставлен
 # ============================================================
 
-def notify_signal(
+def notify_order_placed(
     currency: str,
     horizon: str,
     direction: str,
     signal_strength: str,
     confidence: float,
+    entry_price: float,
+    sl_price: float,
+    tp_price: float,
     sl_percent: float,
     tp_percent: float,
-    entry_price: float,
+    qty: str,
+    order_size_usd: float,
+    order_id: str,
     adx_value: float | None = None,
     regime: str | None = None,
 ) -> bool:
-    """Уведомление о новом сигнале на вход."""
-    emoji = EMOJI["signal_long"] if direction == "LONG" else EMOJI["signal_short"]
+    """Уведомление: получен сигнал → выставлен ордер."""
+    emoji = "🟢" if direction == "LONG" else "🔴"
     strength_name = STRENGTH_NAMES.get(signal_strength, signal_strength)
     regime_name = REGIME_NAMES.get(regime, regime) if regime else "—"
 
     text = (
-        f"{emoji} <b>СИГНАЛ: {direction}</b>\n"
+        f"{emoji} <b>СИГНАЛ → ОРДЕР: {direction}</b>\n"
         f"\n"
         f"<b>Валюта:</b> {currency}\n"
         f"<b>Горизонт:</b> {horizon}\n"
-        f"<b>Сила:</b> {strength_name}\n"
+        f"<b>Сила сигнала:</b> {strength_name}\n"
         f"<b>Уверенность:</b> {confidence:.1%}\n"
-        f"<b>Цена входа:</b> {entry_price:.2f}\n"
-        f"\n"
-        f"{EMOJI['money']} <b>Параметры:</b>\n"
-        f"  Стоп-лосс: {sl_percent*100:.1f}%\n"
-        f"  Тейк-профит: {tp_percent*100:.1f}%\n"
     )
     if adx_value is not None:
-        text += f"  ADX: {adx_value:.1f}\n"
-    text += f"  Режим: {regime_name}\n"
+        text += f"<b>ADX:</b> {adx_value:.1f}\n"
+    text += (
+        f"<b>Режим рынка:</b> {regime_name}\n"
+        f"\n"
+        f"💰 <b>Ордер:</b>\n"
+        f"  Цена входа: {entry_price:.2f}\n"
+        f"  Размер: ${order_size_usd:.0f} (qty={qty})\n"
+        f"  Стоп-лосс: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
+        f"  Тейк-профит: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
+        f"  Order ID: <code>{order_id}</code>\n"
+    )
 
     return send_message(text)
 
+
+# ============================================================
+# 2. Сделка закрыта
+# ============================================================
 
 def notify_trade_closed(
     currency: str,
@@ -160,22 +157,19 @@ def notify_trade_closed(
 ) -> bool:
     """Уведомление о закрытой сделке."""
     is_win = pnl_percent > 0
-    emoji = EMOJI["closed_win"] if is_win else EMOJI["closed_loss"]
+    emoji = "✅" if is_win else "❌"
     pnl_sign = "+" if pnl_percent > 0 else ""
 
     reason_names = {
         "SL": "Стоп-лосс",
         "TP": "Тейк-профит",
         "TIMEOUT": "Таймаут",
-        "MANUAL": "Ручное",
-        "SIGNAL": "Обратный сигнал",
     }
     reason_name = reason_names.get(exit_reason, exit_reason)
 
     text = (
-        f"{emoji} <b>Сделка закрыта: {direction}</b>\n"
+        f"{emoji} <b>Сделка закрыта: {direction} {currency}</b>\n"
         f"\n"
-        f"<b>Валюта:</b> {currency} ({horizon})\n"
         f"<b>PnL:</b> {pnl_sign}{pnl_percent:.2f}%\n"
         f"<b>Причина:</b> {reason_name}\n"
         f"<b>Удержание:</b> {bars_held} свечей\n"
@@ -185,85 +179,28 @@ def notify_trade_closed(
     return send_message(text)
 
 
-def notify_daily_report(
-    currency: str,
-    win_rate_24h: float | None,
-    win_rate_7d: float | None,
-    total_pnl_24h: float | None,
-    total_pnl_7d: float | None,
-    trades_count_24h: int,
-    max_drawdown_7d: float | None,
-    degradation_score: float,
-    regime: str | None = None,
-) -> bool:
-    """Ежедневный отчёт."""
-    regime_name = REGIME_NAMES.get(regime, regime) if regime else "—"
+# ============================================================
+# 3. Мониторинг здоровья моделей
+# ============================================================
 
-    # Иконка в зависимости от PnL
-    if total_pnl_24h is not None:
-        pnl_emoji = EMOJI["chart_up"] if total_pnl_24h > 0 else EMOJI["chart_down"]
-    else:
-        pnl_emoji = EMOJI["report"]
-
-    # Форматирование
-    wr_24h = f"{win_rate_24h:.0%}" if win_rate_24h is not None else "—"
-    wr_7d = f"{win_rate_7d:.0%}" if win_rate_7d is not None else "—"
-    pnl_24h = f"{total_pnl_24h:+.2f}%" if total_pnl_24h is not None else "—"
-    pnl_7d = f"{total_pnl_7d:+.2f}%" if total_pnl_7d is not None else "—"
-    dd_7d = f"{max_drawdown_7d:.1f}%" if max_drawdown_7d is not None else "—"
-
-    # Здоровье модели
-    if degradation_score < 0.3:
-        health_emoji = "\U00002705"
-        health_text = "OK"
-    elif degradation_score < 0.5:
-        health_emoji = EMOJI["warning"]
-        health_text = "Внимание"
-    elif degradation_score < 0.7:
-        health_emoji = EMOJI["critical"]
-        health_text = "Переобучение!"
-    else:
-        health_emoji = EMOJI["stop"]
-        health_text = "СТОП"
-
-    text = (
-        f"{EMOJI['report']} <b>Ежедневный отчёт: {currency}</b>\n"
-        f"\n"
-        f"{pnl_emoji} <b>Результаты:</b>\n"
-        f"  PnL 24ч: {pnl_24h}\n"
-        f"  PnL 7д:  {pnl_7d}\n"
-        f"  WR 24ч:  {wr_24h}\n"
-        f"  WR 7д:   {wr_7d}\n"
-        f"  Сделок за 24ч: {trades_count_24h}\n"
-        f"\n"
-        f"  Drawdown 7д: {dd_7d}\n"
-        f"  Режим: {regime_name}\n"
-        f"\n"
-        f"{health_emoji} <b>Здоровье моделей:</b> {health_text} ({degradation_score:.2f})\n"
-    )
-
-    return send_message(text)
-
-
-def notify_degradation_alert(
+def notify_health_alert(
     currency: str,
     horizon: str,
     degradation_score: float,
     alert_level: str,
     reason: str | None = None,
     retrain_recommended: bool = False,
-    stop_trading: bool = False,
 ) -> bool:
     """Алерт деградации модели."""
     if alert_level == "warning":
-        emoji = EMOJI["warning"]
-        title = "ВНИМАНИЕ: модель деградирует"
+        emoji = "⚠️"
+        title = "Модель деградирует"
     elif alert_level == "critical":
-        emoji = EMOJI["critical"]
-        title = "РЕКОМЕНДУЕТСЯ ПЕРЕОБУЧЕНИЕ"
+        emoji = "🚨"
+        title = "Рекомендуется переобучение"
     elif alert_level == "stopped":
-        emoji = EMOJI["stop"]
-        title = "СТОП: модель деградировала"
+        emoji = "🛑"
+        title = "Модель деградировала"
     else:
         return False  # Не отправляем для "ok"
 
@@ -271,77 +208,93 @@ def notify_degradation_alert(
         f"{emoji} <b>{title}</b>\n"
         f"\n"
         f"<b>Модель:</b> {currency}/{horizon}\n"
-        f"<b>Degradation Score:</b> {degradation_score:.2f}\n"
+        f"<b>Degradation:</b> {degradation_score:.2f}\n"
     )
     if reason:
         text += f"<b>Причина:</b> {reason}\n"
     if retrain_recommended:
-        text += f"\n{EMOJI['retrain']} Рекомендуется переобучение моделей\n"
-    if stop_trading:
-        text += f"\n{EMOJI['stop']} Торговля по этой модели приостановлена\n"
+        text += (
+            f"\n🔧 Рекомендуется переобучение:\n"
+            f"<code>python manage.py train_models {currency}</code>\n"
+        )
 
     return send_message(text)
 
 
-def notify_regime_change(
-    currency: str,
-    old_regime: str | None,
-    new_regime: str,
-    confidence: float,
-    signals: dict | None = None,
-) -> bool:
-    """Уведомление о смене рыночного режима."""
-    old_name = REGIME_NAMES.get(old_regime, old_regime) if old_regime else "—"
-    new_name = REGIME_NAMES.get(new_regime, new_regime)
+# ============================================================
+# 4. Торговля приостановлена / возобновлена
+# ============================================================
 
-    text = (
-        f"{EMOJI['regime']} <b>Смена режима: {currency}</b>\n"
-        f"\n"
-        f"<b>Было:</b> {old_name}\n"
-        f"<b>Стало:</b> {new_name}\n"
-        f"<b>Уверенность:</b> {confidence:.0%}\n"
-    )
-
-    if signals:
-        text += f"\n<b>Сигналы:</b>\n"
-        text += f"  Окно режимов: {'Да' if signals.get('window_based') else 'Нет'}\n"
-        text += f"  CUSUM: {'Да' if signals.get('cusum') else 'Нет'}\n"
-        text += f"  Волатильность: {'Да' if signals.get('volatility') else 'Нет'}\n"
-
-    # Рекомендации по режиму
-    recommendations = {
-        "volatile": "Рекомендуется сузить SL/TP, уменьшить размер позиции",
-        "ranging": "Осторожно: боковик плох для трендовых стратегий",
-        "trending_up": "Приоритет LONG сигналам",
-        "trending_down": "Приоритет SHORT сигналам",
-        "transition": "Рекомендуется воздержаться от новых сделок",
-    }
-    rec = recommendations.get(new_regime)
-    if rec:
-        text += f"\n<b>Рекомендация:</b> {rec}\n"
-
-    return send_message(text)
-
-
-def notify_retrain_needed(
-    currency: str,
-    horizons: list[str],
+def notify_trading_paused(
     reason: str,
-    degradation_score: float,
+    degradation_details: dict | None = None,
 ) -> bool:
-    """Рекомендация к переобучению моделей."""
-    horizons_str = ", ".join(horizons)
+    """Уведомление: торговля остановлена из-за деградации модели."""
+    text = (
+        f"🛑 <b>ТОРГОВЛЯ ПРИОСТАНОВЛЕНА</b>\n"
+        f"\n"
+        f"<b>Причина:</b> {reason}\n"
+    )
+    if degradation_details:
+        for key, val in degradation_details.items():
+            text += f"  • {key}: degradation={val['score']:.2f}\n"
+    text += (
+        f"\n"
+        f"<b>Что делать:</b>\n"
+        f"1. Переобучить модели локально\n"
+        f"2. Загрузить новые файлы моделей на сервер\n"
+        f"3. Перезапустить live_monitor\n"
+        f"\n"
+        f"Система продолжит мониторинг открытых позиций, "
+        f"но новые ордера НЕ будут выставляться."
+    )
+    return send_message(text)
+
+
+def notify_trading_resumed(
+    model_version: str,
+    balance: str | None = None,
+) -> bool:
+    """Уведомление: торговля возобновлена после обновления моделей."""
+    text = (
+        f"✅ <b>ТОРГОВЛЯ ВОЗОБНОВЛЕНА</b>\n"
+        f"\n"
+        f"Обнаружены новые модели.\n"
+        f"Версия: <code>{model_version}</code>\n"
+    )
+    if balance:
+        text += f"Баланс: {balance}\n"
+    text += f"\nСистема начинает торговать."
+    return send_message(text)
+
+
+# ============================================================
+# 5. Heartbeat — система жива
+# ============================================================
+
+def notify_heartbeat(
+    hours_since_last_order: float,
+    open_positions: int,
+    balance: str,
+    cycle_count: int,
+    regimes: dict | None = None,
+) -> bool:
+    """Отчёт: система работает, но сигналов нет."""
+    regimes_text = ""
+    if regimes:
+        for cur, reg in regimes.items():
+            reg_name = REGIME_NAMES.get(reg, reg)
+            regimes_text += f"  {cur}: {reg_name}\n"
 
     text = (
-        f"{EMOJI['retrain']} <b>Требуется переобучение</b>\n"
+        f"💚 <b>Система работает</b>\n"
         f"\n"
-        f"<b>Валюта:</b> {currency}\n"
-        f"<b>Горизонты:</b> {horizons_str}\n"
-        f"<b>Degradation:</b> {degradation_score:.2f}\n"
-        f"<b>Причина:</b> {reason}\n"
-        f"\n"
-        f"Команда:\n"
-        f"<code>python manage.py train_models {currency}</code>\n"
+        f"Последний ордер: {hours_since_last_order:.0f}ч назад\n"
+        f"Открытых позиций: {open_positions}\n"
+        f"Баланс: {balance}\n"
+        f"Циклов выполнено: {cycle_count}\n"
     )
+    if regimes_text:
+        text += f"\n<b>Режимы рынка:</b>\n{regimes_text}"
 
     return send_message(text)

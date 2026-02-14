@@ -114,18 +114,18 @@ class Command(BaseCommand):
                         continue
 
                     # --- Логирование и сохранение результатов предсказаний ---
+                    from crypto_analysis.management.commands.backtest import (
+                        ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
+                        ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
+                        ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
+                        MAX_HOLDING_PERIODS,
+                    )
+
                     for horizon, res in results.items():
                         signal = res['signal']
                         confidence = res['confidence']
                         signal_strength = res.get('signal_strength', 'unknown')
                         proba = res.get('probabilities', [0, 0, 0])
-                        
-                        # Импортируем константы из backtest для синхронизации
-                        from crypto_analysis.management.commands.backtest import (
-                            STOP_LOSS_WEAK, STOP_LOSS_STRONG, STOP_LOSS_VERY_STRONG,
-                            TAKE_PROFIT_WEAK, TAKE_PROFIT_STRONG, TAKE_PROFIT_VERY_STRONG,
-                            MAX_HOLDING_PERIODS
-                        )
                         
                         # Получаем ADX значение из результатов
                         adx_value = res.get('adx_value', None)
@@ -141,20 +141,27 @@ class Command(BaseCommand):
                             logging.info(f"   ADX: {adx_text} {'(тренд слабый, ADX < 25)' if adx_value is not None and not pd.isna(adx_value) and adx_value < 25 else ''}")
                             logging.info(f"{'='*60}\n")
                         else:
-                            # Определяем SL/TP в зависимости от силы сигнала
+                            # Адаптивные SL/TP через ATR
+                            atr_value = res.get('atr_value')
+                            current_price = float(window['close_price'].iloc[-1])
+                            
+                            if atr_value and atr_value > 0 and current_price > 0:
+                                sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(signal_strength, 2.0)
+                                tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(signal_strength, 1.5)
+                                sl_pct = max(ADAPTIVE_SL_MIN, min(ADAPTIVE_SL_MAX, (atr_value * sl_mult) / current_price)) * 100
+                                tp_pct = max(ADAPTIVE_TP_MIN, min(ADAPTIVE_TP_MAX, (atr_value * tp_mult) / current_price)) * 100
+                            else:
+                                # Fallback если ATR недоступен
+                                sl_pct = 2.0
+                                tp_pct = 1.5
+
                             if signal_strength == "very_strong":
-                                sl_pct = STOP_LOSS_VERY_STRONG * 100
-                                tp_pct = TAKE_PROFIT_VERY_STRONG * 100
                                 strength_emoji = "🔥🔥🔥"
                                 strength_text = "ОЧЕНЬ СИЛЬНЫЙ (3 модели)"
                             elif signal_strength == "strong":
-                                sl_pct = STOP_LOSS_STRONG * 100
-                                tp_pct = TAKE_PROFIT_STRONG * 100
                                 strength_emoji = "🔥🔥"
                                 strength_text = "СИЛЬНЫЙ (2 модели)"
                             else:  # weak
-                                sl_pct = STOP_LOSS_WEAK * 100
-                                tp_pct = TAKE_PROFIT_WEAK * 100
                                 strength_emoji = "🔥"
                                 strength_text = "СЛАБЫЙ (1 модель)"
                             
@@ -170,7 +177,7 @@ class Command(BaseCommand):
                             logging.info(f"   Вероятности: SHORT={proba[0]:.1%}, HOLD={proba[1]:.1%}, LONG={proba[2]:.1%}")
                             logging.info(f"   ADX: {adx_text} {'✅ (тренд сильный)' if adx_value is not None and not pd.isna(adx_value) and adx_value >= 25 else '⚠️ (тренд слабый)' if adx_value is not None and not pd.isna(adx_value) else ''}")
                             logging.info(f"")
-                            logging.info(f"💡 РЕКОМЕНДАЦИИ:")
+                            logging.info(f"💡 РЕКОМЕНДАЦИИ (адаптивные ATR):")
                             logging.info(f"   Стоп-лосс: {sl_pct:.1f}%")
                             logging.info(f"   Тейк-профит: {tp_pct:.1f}%")
                             logging.info(f"   Макс. удержание: {max_holding} свечей ({horizon})")

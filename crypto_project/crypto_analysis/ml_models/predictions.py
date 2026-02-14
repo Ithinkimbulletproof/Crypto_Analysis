@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from crypto_analysis.ml_models.tree_models import DataTransformer
+from crypto_analysis.ml_models.hmm_regime import load_hmm, predict_regime, predict_regime_features, predict_regime_features_bulk, _prepare_features as hmm_prepare_features
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -41,6 +42,10 @@ def load_model_and_transformer(currency, horizon):
     if os.path.exists(stacking_path):
         models['stacking'] = joblib.load(stacking_path)
 
+    hmm_model = load_hmm(currency, horizon, MODEL_DIR)
+    if hmm_model is not None:
+        models['hmm'] = hmm_model
+
     transformers = {}
     tree_path = os.path.join(MODEL_DIR, f"transformer_tree_{currency}_{horizon}.joblib")
     if os.path.exists(tree_path):
@@ -59,6 +64,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
     results = {}
     
     horizons = horizons_to_predict if horizons_to_predict is not None else HORIZONS
+
+    base_model_names = ["xgb", "lgb", "catboost"]
 
     for horizon in horizons:
         if loaded_models is None or loaded_transformers is None:
@@ -135,12 +142,14 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                 base_preds.append(pred_proba)
 
         # Prophet и TFT исключены
-
-        if 'stacking' not in models or len(base_preds) != len(models) - 1:
-            logging.error(f"Ошибка стэкинга для {currency} {horizon}: к-во предсказаний ({len(base_preds)}) не совпадает с к-вом базовых моделей ({len(models) - 1}).")
+        n_base = sum(1 for n in base_model_names if n in models)
+        if 'stacking' not in models or len(base_preds) != n_base:
+            logging.error(f"Ошибка стэкинга для {currency} {horizon}: к-во предсказаний ({len(base_preds)}) не совпадает с к-вом базовых моделей ({n_base}).")
             continue
 
         stacking_input = np.array(base_preds).reshape(1, -1)
+        # HMM НЕ добавляется в стекинг — используется как независимый фильтр ниже
+
         final_proba = models['stacking'].predict_proba(stacking_input)[0]
 
         highest_proba = np.max(final_proba)
@@ -169,26 +178,19 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         else:
             adaptive_threshold = CONFIDENCE_THRESHOLD
         
-        # --- Фильтрация по согласованности базовых моделей ---
+        # --- Голоса базовых моделей: считаем LONG и SHORT отдельно ---
         base_preds_array = np.array(base_preds)
         base_predicted_classes = np.argmax(base_preds_array, axis=1)
         
-        # Вычисляем согласованность: сколько моделей предсказывают тот же класс
-        agreement_ratio = np.sum(base_predicted_classes == predicted_class) / len(base_predicted_classes)
+        # Считаем голоса за каждое направление
+        num_long_votes = int(np.sum(base_predicted_classes == 2))   # class 2 = LONG
+        num_short_votes = int(np.sum(base_predicted_classes == 0))  # class 0 = SHORT
         
-        # Вычисляем среднюю уверенность базовых моделей для предсказанного класса
-        base_confidences = base_preds_array[:, predicted_class]
-        avg_base_confidence = np.mean(base_confidences)
+        # Средняя уверенность базовых моделей
+        avg_base_confidence = np.mean(np.max(base_preds_array, axis=1))
         
-        # Комбинированный confidence: учитываем и финальную вероятность, и согласованность
-        # При низкой согласованности снижаем confidence, но не блокируем сигнал
-        agreement_factor = 0.7 + 0.3 * agreement_ratio  # От 0.7 до 1.0
-        combined_confidence = highest_proba * agreement_factor
-        
-        # Определяем сигнал с учетом адаптивного порога и относительной уверенности
         # proba[0] = SHORT, proba[1] = HOLD, proba[2] = LONG
         signal = "HOLD"
-        effective_confidence = combined_confidence
         
         proba_short = final_proba[0]
         proba_hold = final_proba[1]
@@ -217,98 +219,89 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             except Exception:
                 has_trend = True
         
-        # Количество согласных моделей
-        num_agreeing_models = int(np.sum(base_predicted_classes == predicted_class))
+        # Условия для сигнала: зависят от горизонта (1h — мягче, 24h — строже)
+        if horizon == "1h":
+            min_signal_prob = 0.20
+            min_advantage = 0.02
+            max_hold_dominance = 0.60
+        else:
+            min_signal_prob = 0.23
+            min_advantage = 0.04
+            max_hold_dominance = 0.52
         
-        # Условия для сигнала (умеренный перевес в сторону LONG/SHORT)
-        min_signal_prob = 0.23       # Минимальная вероятность LONG/SHORT
-        min_advantage = 0.04         # Минимальное преимущество над противоположным
-        max_hold_dominance = 0.52    # HOLD может доминировать до 52% — всё равно даём LONG/SHORT
+        # --- HMM Regime Filter (независимый фильтр, зависит от горизонта) ---
+        # 1h: state 0 НЕ блокируется (слишком мало сделок), только повышенные голоса
+        # 24h: state 0 блокируется полностью
+        hmm_min_votes = 1
+        hmm_prob_boost = 0.0
+        hmm_block_trade = False
+        if 'hmm' in models:
+            try:
+                regime_result = predict_regime(models['hmm'], window)
+                hmm_state = regime_result['state']
+                # low-vol (state 0) блокируем на обоих горизонтах (на 1h даёт WR ~33%, -34% total)
+                HMM_BLOCK_TRADE_STATES = (0,)
+                HMM_MIN_VOTES_MAP = {0: 2, 1: 1, 2: 2}
+                HMM_PROB_BOOST_MAP = {0: 0.03, 1: 0.0, 2: 0.02}
+                hmm_block_trade = hmm_state in HMM_BLOCK_TRADE_STATES
+                hmm_min_votes = HMM_MIN_VOTES_MAP.get(hmm_state, 1)
+                hmm_prob_boost = HMM_PROB_BOOST_MAP.get(hmm_state, 0.0)
+            except Exception:
+                pass
+        
+        adj_min_signal_prob = min_signal_prob + hmm_prob_boost
         
         long_advantage = proba_long - proba_short
         short_advantage = proba_short - proba_long
         long_vs_hold = proba_long - proba_hold
         short_vs_hold = proba_short - proba_hold
         
-        # Условия для LONG:
-        # - 1 модель + ADX >= 15 (слабый сигнал, TP 0.5%, SL 2%)
-        # - 2 модели + ADX >= 15 (сильный сигнал, TP 1.5%, SL 5%)
-        # - 3 модели + ADX >= 15 (очень сильный сигнал, TP 2.5%, SL 7.5%)
-        long_conditions_weak = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_long >= min_signal_prob and            # Достаточная вероятность
-            long_vs_hold >= -max_hold_dominance and      # LONG не намного меньше HOLD
-            long_advantage >= min_advantage and         # Явное преимущество над SHORT
-            num_agreeing_models >= 1                      # Минимум 1 модель согласна
-        )
+        # Базовые условия по вероятностям стекинга
+        long_prob_ok = (has_trend and proba_long >= adj_min_signal_prob and
+                        long_vs_hold >= -max_hold_dominance and long_advantage >= min_advantage)
+        short_prob_ok = (has_trend and proba_short >= adj_min_signal_prob and
+                         short_vs_hold >= -max_hold_dominance and short_advantage >= min_advantage)
         
-        long_conditions_strong = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_long >= min_signal_prob and            # Достаточная вероятность
-            long_vs_hold >= -max_hold_dominance and      # LONG не намного меньше HOLD
-            long_advantage >= min_advantage and          # Явное преимущество над SHORT
-            num_agreeing_models >= 2                     # Минимум 2 модели согласны
-        )
+        # Условия для LONG: используем num_long_votes + HMM regime filter
+        long_conditions_weak = long_prob_ok and num_long_votes >= 1 and num_long_votes >= hmm_min_votes
+        long_conditions_strong = long_prob_ok and num_long_votes >= 2 and num_long_votes >= hmm_min_votes
+        long_conditions_very_strong = long_prob_ok and num_long_votes >= 3 and num_long_votes >= hmm_min_votes
         
-        long_conditions_very_strong = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_long >= min_signal_prob and            # Достаточная вероятность
-            long_vs_hold >= -max_hold_dominance and      # LONG не намного меньше HOLD
-            long_advantage >= min_advantage and          # Явное преимущество над SHORT
-            num_agreeing_models >= 3                     # Все 3 модели согласны
-        )
-        
-        # Условия для SHORT
-        short_conditions_weak = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_short >= min_signal_prob and           # Достаточная вероятность
-            short_vs_hold >= -max_hold_dominance and     # SHORT не намного меньше HOLD
-            short_advantage >= min_advantage and         # Явное преимущество над LONG
-            num_agreeing_models >= 1                     # Минимум 1 модель согласна
-        )
-        
-        short_conditions_strong = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_short >= min_signal_prob and           # Достаточная вероятность
-            short_vs_hold >= -max_hold_dominance and     # SHORT не намного меньше HOLD
-            short_advantage >= min_advantage and         # Явное преимущество над LONG
-            num_agreeing_models >= 2                     # Минимум 2 модели согласны
-        )
-        
-        short_conditions_very_strong = (
-            has_trend and                                # Есть тренд (ADX >= 15)
-            proba_short >= min_signal_prob and           # Достаточная вероятность
-            short_vs_hold >= -max_hold_dominance and     # SHORT не намного меньше HOLD
-            short_advantage >= min_advantage and         # Явное преимущество над LONG
-            num_agreeing_models >= 3                     # Все 3 модели согласны
-        )
+        # Условия для SHORT: используем num_short_votes + HMM regime filter
+        short_conditions_weak = short_prob_ok and num_short_votes >= 1 and num_short_votes >= hmm_min_votes
+        short_conditions_strong = short_prob_ok and num_short_votes >= 2 and num_short_votes >= hmm_min_votes
+        short_conditions_very_strong = short_prob_ok and num_short_votes >= 3 and num_short_votes >= hmm_min_votes
         
         signal_strength = "weak"  # По умолчанию слабый
+        num_agreeing_models = 0
         
         if long_conditions_very_strong:
-            signal = "LONG"
-            signal_strength = "very_strong"
-            effective_confidence = proba_long * agreement_factor
+            signal, signal_strength, num_agreeing_models = "LONG", "very_strong", num_long_votes
         elif long_conditions_strong:
-            signal = "LONG"
-            signal_strength = "strong"
-            effective_confidence = proba_long * agreement_factor
+            signal, signal_strength, num_agreeing_models = "LONG", "strong", num_long_votes
         elif long_conditions_weak:
-            signal = "LONG"
-            signal_strength = "weak"
-            effective_confidence = proba_long * agreement_factor
+            signal, signal_strength, num_agreeing_models = "LONG", "weak", num_long_votes
         elif short_conditions_very_strong:
-            signal = "SHORT"
-            signal_strength = "very_strong"
-            effective_confidence = proba_short * agreement_factor
+            signal, signal_strength, num_agreeing_models = "SHORT", "very_strong", num_short_votes
         elif short_conditions_strong:
-            signal = "SHORT"
-            signal_strength = "strong"
-            effective_confidence = proba_short * agreement_factor
+            signal, signal_strength, num_agreeing_models = "SHORT", "strong", num_short_votes
         elif short_conditions_weak:
-            signal = "SHORT"
-            signal_strength = "weak"
+            signal, signal_strength, num_agreeing_models = "SHORT", "weak", num_short_votes
+
+        # В режиме low-vol (боковик) не торгуем
+        if hmm_block_trade and signal != "HOLD":
+            signal, signal_strength, num_agreeing_models = "HOLD", "weak", 0
+
+        # Confidence на основе голосов базовых моделей в сторону сигнала
+        n_base_total = len(base_preds)
+        agreement_ratio = num_agreeing_models / n_base_total if n_base_total > 0 else 0
+        agreement_factor = 0.7 + 0.3 * agreement_ratio
+        if signal == "LONG":
+            effective_confidence = proba_long * agreement_factor
+        elif signal == "SHORT":
             effective_confidence = proba_short * agreement_factor
+        else:
+            effective_confidence = highest_proba * 0.7
         
         # Детализация причины HOLD для логов бэктеста
         hold_detail_parts = []
@@ -319,7 +312,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             else:
                 hold_detail_parts.append(adx_str)
             hold_detail_parts.append(f"S={proba_short:.2f} H={proba_hold:.2f} L={proba_long:.2f}")
-            hold_detail_parts.append(f"{num_agreeing_models}мод")
+            hold_detail_parts.append(f"L_votes={num_long_votes} S_votes={num_short_votes}")
             # Почему не LONG
             if not long_conditions_weak:
                 why_not_long = []
@@ -331,8 +324,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                     why_not_long.append("L<<HOLD")
                 if long_advantage < min_advantage:
                     why_not_long.append("L-S<0.05")
-                if num_agreeing_models < 1:
-                    why_not_long.append("0мод")
+                if num_long_votes < 1:
+                    why_not_long.append("0Lмод")
                 if why_not_long:
                     hold_detail_parts.append("неL:" + ",".join(why_not_long))
             # Почему не SHORT
@@ -346,8 +339,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                     why_not_short.append("S<<HOLD")
                 if short_advantage < min_advantage:
                     why_not_short.append("S-L<0.05")
-                if num_agreeing_models < 1:
-                    why_not_short.append("0мод")
+                if num_short_votes < 1:
+                    why_not_short.append("0Sмод")
                 if why_not_short:
                     hold_detail_parts.append("неS:" + ",".join(why_not_short))
         
@@ -389,6 +382,240 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             results[horizon]["hold_detail"] = " ".join(hold_detail_parts)
         
     return results
+
+
+def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: dict,
+                            horizon: str, currency: str, lookback: int = 48,
+                            adx_series=None):
+    """
+    Предвычислить сигналы для ВСЕХ баров history разом (для бэктеста).
+
+    Возвращает DataFrame длиной len(history) с колонками:
+        signal, confidence, signal_strength, num_agreeing_models, adx_value
+    Для строк с индексом < lookback — signal="HOLD".
+    """
+    import ta
+
+    n = len(history)
+    base_model_names = ["xgb", "lgb", "catboost"]
+
+    # --- Результат ---
+    out = pd.DataFrame({
+        "signal": ["HOLD"] * n,
+        "confidence": [0.0] * n,
+        "signal_strength": ["weak"] * n,
+        "num_agreeing_models": [0] * n,
+        "adx_value": [0.0] * n,
+        "proba_long": [0.0] * n,
+        "proba_hold": [0.0] * n,
+        "proba_short": [0.0] * n,
+        "xgb_pred": ["HOLD"] * n,
+        "lgb_pred": ["HOLD"] * n,
+        "catboost_pred": ["HOLD"] * n,
+    }, index=history.index)
+
+    # --- 1. Трансформируем весь датасет один раз ---
+    transformer_tree = transformers["tree"]
+    X_all = transformer_tree.transform(history.copy())
+    if not isinstance(X_all, pd.DataFrame):
+        X_all = pd.DataFrame(X_all)
+    X_all = X_all.fillna(0)
+
+    # --- 2. Получаем feature order и predict_proba для каждой базовой модели ---
+    all_base_proba = []  # list of (n, 3)
+    for name in base_model_names:
+        if name not in models:
+            continue
+        model_obj = models[name]['model'] if isinstance(models[name], dict) else models[name]
+
+        # Feature order
+        required_features = None
+        if name == "catboost":
+            if hasattr(model_obj, 'feature_names_'):
+                required_features = list(model_obj.feature_names_)
+            elif hasattr(model_obj, 'get_feature_names'):
+                required_features = model_obj.get_feature_names()
+        elif name == "xgb":
+            try:
+                if hasattr(model_obj, 'get_booster'):
+                    booster = model_obj.get_booster()
+                    required_features = list(booster.feature_names) if booster is not None else None
+            except Exception:
+                required_features = None
+        elif name == "lgb":
+            if hasattr(model_obj, 'feature_name_'):
+                required_features = list(getattr(model_obj, 'feature_name_'))
+            elif hasattr(model_obj, 'feature_names_in_'):
+                required_features = list(getattr(model_obj, 'feature_names_in_'))
+
+        if required_features is None:
+            required_features = list(getattr(transformer_tree, 'feature_cols_', X_all.columns))
+
+        X_model = X_all.copy()
+        missing_cols = [c for c in required_features if c not in X_model.columns]
+        if missing_cols:
+            for c in missing_cols:
+                X_model[c] = 0
+        X_model = X_model[required_features].apply(pd.to_numeric, errors='coerce').fillna(0)
+
+        proba = model_obj.predict_proba(X_model)  # (n, 3)
+        all_base_proba.append(proba)
+
+    if len(all_base_proba) == 0 or 'stacking' not in models:
+        logging.warning(f"precompute_signals_bulk: нет моделей или стекинга для {currency}/{horizon}")
+        return out
+
+    # Имена загруженных базовых моделей (для записи в колонки)
+    loaded_base_names = [name for name in base_model_names if name in models]
+
+    # all_base_proba: list of K arrays (n, 3)
+    base_stack = np.stack(all_base_proba, axis=1)  # (n, K, 3)
+    K = base_stack.shape[1]
+    stacking_input = base_stack.reshape(n, K * 3)  # (n, K*3)
+
+    # HMM НЕ добавляется в стекинг — используется как независимый фильтр в signal logic
+
+    # --- 3. Stacking predict_proba (только base probs, без HMM) ---
+    final_proba_all = models['stacking'].predict_proba(stacking_input)  # (n, 3)
+
+    # --- 4. HMM regime (независимый фильтр) ---
+    hmm_states = np.ones(n, dtype=int)  # default = state 1 (medium-vol)
+    if 'hmm' in models:
+        try:
+            X_hmm = hmm_prepare_features(history)
+            hmm_state_proba = models['hmm'].predict_proba(X_hmm)
+            hmm_decoded = np.argmax(hmm_state_proba, axis=1)
+            # Выравниваем: X_hmm может быть короче history из-за dropna
+            pad = n - len(hmm_decoded)
+            if pad > 0:
+                hmm_states[pad:] = hmm_decoded
+            else:
+                hmm_states = hmm_decoded[:n]
+        except Exception as e:
+            logging.debug(f"HMM bulk regime не вычислен: {e}")
+
+    # --- 5. ADX ---
+    if adx_series is None:
+        try:
+            adx_indicator = ta.trend.ADXIndicator(
+                history['high_price'], history['low_price'], history['close_price'], window=14
+            )
+            adx_series = adx_indicator.adx()
+        except Exception:
+            adx_series = pd.Series(30.0, index=history.index)
+
+    # --- 6. Rolling volatility (для адаптивного порога) ---
+    returns = history['close_price'].pct_change()
+    rolling_vol = returns.rolling(24, min_periods=1).std()
+    hist_vol = returns.expanding(min_periods=24).std()
+
+    # --- 7. Вычисляем сигналы для каждой строки ---
+    # Пороги зависят от горизонта: 1h более мягкие (иначе слишком мало сделок)
+    ADX_MIN = 25
+    if horizon == "1h":
+        min_signal_prob = 0.20
+        min_advantage = 0.02
+        max_hold_dominance = 0.60
+    else:  # 24h и другие
+        min_signal_prob = 0.23
+        min_advantage = 0.04
+        max_hold_dominance = 0.52
+
+    # HMM regime filter: low-vol (state 0) блокируем на обоих горизонтах
+    # На 1h при разблокировке было 167 сделок в low-vol с WR 33.5%, -34.30% total
+    HMM_BLOCK_TRADE_STATES = (0,)
+    HMM_MIN_VOTES = {0: 2, 1: 1, 2: 2}
+    HMM_PROB_BOOST = {0: 0.03, 1: 0.0, 2: 0.02}
+
+    out["hmm_state"] = -1  # добавляем колонку для отладки
+
+    for idx in range(lookback, n):
+        row_idx = history.index[idx]
+        fp = final_proba_all[idx]  # (3,)
+        proba_short, proba_hold, proba_long = fp[0], fp[1], fp[2]
+
+        highest_proba = np.max(fp)
+        predicted_class = np.argmax(fp)
+
+        # Голоса базовых моделей: считаем LONG и SHORT отдельно
+        base_pred_classes = np.argmax(base_stack[idx], axis=1)  # (K,)
+        num_long_votes = int(np.sum(base_pred_classes == 2))   # class 2 = LONG
+        num_short_votes = int(np.sum(base_pred_classes == 0))  # class 0 = SHORT
+
+        # ADX
+        adx_val = adx_series.iloc[idx] if idx < len(adx_series) else 30.0
+        if pd.isna(adx_val):
+            adx_val = 0.0
+        has_trend = adx_val >= ADX_MIN
+
+        # HMM regime filter
+        regime = int(hmm_states[idx]) if idx < len(hmm_states) else 1
+        min_votes_regime = HMM_MIN_VOTES.get(regime, 1)
+        prob_boost = HMM_PROB_BOOST.get(regime, 0.0)
+        adj_min_signal_prob = min_signal_prob + prob_boost
+
+        long_advantage = proba_long - proba_short
+        short_advantage = proba_short - proba_long
+        long_vs_hold = proba_long - proba_hold
+        short_vs_hold = proba_short - proba_hold
+
+        # Определяем сигнал
+        signal = "HOLD"
+        signal_strength = "weak"
+        num_agreeing = 0
+
+        # LONG conditions — используем num_long_votes + HMM regime filter
+        long_base = (has_trend and proba_long >= adj_min_signal_prob and
+                     long_vs_hold >= -max_hold_dominance and long_advantage >= min_advantage)
+        # SHORT conditions — используем num_short_votes + HMM regime filter
+        short_base = (has_trend and proba_short >= adj_min_signal_prob and
+                      short_vs_hold >= -max_hold_dominance and short_advantage >= min_advantage)
+
+        if long_base and num_long_votes >= 3 and num_long_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "LONG", "very_strong", num_long_votes
+        elif long_base and num_long_votes >= 2 and num_long_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "LONG", "strong", num_long_votes
+        elif long_base and num_long_votes >= 1 and num_long_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "LONG", "weak", num_long_votes
+        elif short_base and num_short_votes >= 3 and num_short_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "SHORT", "very_strong", num_short_votes
+        elif short_base and num_short_votes >= 2 and num_short_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "SHORT", "strong", num_short_votes
+        elif short_base and num_short_votes >= 1 and num_short_votes >= min_votes_regime:
+            signal, signal_strength, num_agreeing = "SHORT", "weak", num_short_votes
+
+        # В режиме low-vol (боковик) не торгуем — принудительно HOLD
+        if regime in HMM_BLOCK_TRADE_STATES and signal != "HOLD":
+            signal, signal_strength, num_agreeing = "HOLD", "weak", 0
+
+        # confidence на основе голосов в сторону сигнала
+        agreement_ratio = num_agreeing / K if num_agreeing > 0 else 0
+        agreement_factor = 0.7 + 0.3 * agreement_ratio
+        if signal == "LONG":
+            effective_confidence = proba_long * agreement_factor
+        elif signal == "SHORT":
+            effective_confidence = proba_short * agreement_factor
+        else:
+            effective_confidence = highest_proba * 0.7
+
+        out.at[row_idx, "signal"] = signal
+        out.at[row_idx, "confidence"] = effective_confidence
+        out.at[row_idx, "signal_strength"] = signal_strength
+        out.at[row_idx, "num_agreeing_models"] = num_agreeing
+        out.at[row_idx, "adx_value"] = adx_val
+        out.at[row_idx, "proba_long"] = proba_long
+        out.at[row_idx, "proba_hold"] = proba_hold
+        out.at[row_idx, "proba_short"] = proba_short
+        out.at[row_idx, "hmm_state"] = regime
+
+        # Индивидуальные предсказания базовых моделей
+        class_map = {0: "SHORT", 1: "HOLD", 2: "LONG"}
+        for k_idx, bname in enumerate(loaded_base_names):
+            col = f"{bname}_pred"
+            if col in out.columns:
+                out.at[row_idx, col] = class_map.get(int(base_pred_classes[k_idx]), "HOLD")
+
+    return out
 
 
 def run_predictions(lookback=24):

@@ -159,7 +159,7 @@ async def fetch_and_store_data(exchange, symbol, since, timeframe):
     await store_data_bulk(all_data)
 
 
-async def process_exchange(exchange, symbols, default_start_date, timeframe):
+async def process_exchange(exchange, symbols, default_start_date, timeframe, last_dates):
     logger.info(f"Обработка биржи: {exchange.id}")
 
     try:
@@ -169,7 +169,7 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe):
             fetch_and_store_data(
                 exchange,
                 symbol,
-                get_since(await get_last_date(symbol), default_start_date),
+                get_since(last_dates.get(symbol), default_start_date),
                 timeframe,
             )
             for symbol in symbols
@@ -186,15 +186,20 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe):
 
 async def fetch_crypto_data():
     exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
-    symbols = os.getenv("CRYPTOPAIRS").split(",")
+    symbols = [s.strip() for s in os.getenv("CRYPTOPAIRS", "").split(",") if s.strip()]
     timeframe = "1h"
     default_start_date = get_default_start_date()
 
     logger.info(f"Загрузка криптовалютных данных для пар: {symbols}")
 
+    # Последняя дата по каждой паре — один раз (иначе лог x2 из-за двух бирж)
+    last_dates = {}
+    for symbol in symbols:
+        last_dates[symbol] = await get_last_date(symbol)
+
     await asyncio.gather(
         *[
-            process_exchange(exchange, symbols, default_start_date, timeframe)
+            process_exchange(exchange, symbols, default_start_date, timeframe, last_dates)
             for exchange in exchanges
         ]
     )

@@ -13,7 +13,11 @@ from typing import List, Tuple, Any
 logger = logging.getLogger(__name__)
 
 class AverageMetaModel(BaseEstimator, ClassifierMixin):
-    """Мета-модель для простого или взвешенного усреднения предсказаний"""
+    """Мета-модель для простого или взвешенного усреднения предсказаний.
+    
+    Работает только с base_probs (первые n_models × n_classes столбцов),
+    дополнительные фичи (HMM regime и т.д.) игнорируются.
+    """
     
     def __init__(self, n_models=3, n_classes=3, weighted=False):
         self.n_models = n_models
@@ -21,23 +25,20 @@ class AverageMetaModel(BaseEstimator, ClassifierMixin):
         self.weighted = weighted
         self.weights = None
         self.classes_ = None
+        self._base_cols = n_models * n_classes  # сколько столбцов — base probs
         
+    def _extract_base(self, X):
+        """Извлечь только base_probs из X (первые n_models*n_classes столбцов)."""
+        return X[:, :self._base_cols]
+
     def fit(self, X, y):
-        # Сохраняем классы для совместимости с sklearn
         self.classes_ = np.unique(y)
+        X_base = self._extract_base(X)
         
         if self.weighted:
-            # Вычисляем веса на основе точности каждой модели
-            n_samples = X.shape[0]
-            expected_cols = self.n_models * self.n_classes
-            if X.shape[1] != expected_cols:
-                actual_models = X.shape[1] // self.n_classes
-                reshaped = X.reshape(n_samples, actual_models, self.n_classes)
-            else:
-                reshaped = X.reshape(n_samples, self.n_models, self.n_classes)
+            n_samples = X_base.shape[0]
+            reshaped = X_base.reshape(n_samples, self.n_models, self.n_classes)
             
-            # Вычисляем точность каждой модели через кросс-валидацию
-            from sklearn.model_selection import cross_val_predict
             from sklearn.metrics import accuracy_score
             
             model_accuracies = []
@@ -46,7 +47,6 @@ class AverageMetaModel(BaseEstimator, ClassifierMixin):
                 acc = accuracy_score(y, model_preds)
                 model_accuracies.append(acc)
             
-            # Нормализуем веса (более точные модели получают больший вес)
             model_accuracies = np.array(model_accuracies)
             if model_accuracies.sum() > 0:
                 self.weights = model_accuracies / model_accuracies.sum()
@@ -60,22 +60,15 @@ class AverageMetaModel(BaseEstimator, ClassifierMixin):
         return np.argmax(self.predict_proba(X), axis=1)
         
     def predict_proba(self, X):
-        n_samples = X.shape[0]
-        expected_cols = self.n_models * self.n_classes
-        if X.shape[1] != expected_cols:
-            # Пытаемся адаптироваться, если число моделей отличается
-            actual_models = X.shape[1] // self.n_classes
-            reshaped = X.reshape(n_samples, actual_models, self.n_classes)
-        else:
-            reshaped = X.reshape(n_samples, self.n_models, self.n_classes)
+        X_base = self._extract_base(X)
+        n_samples = X_base.shape[0]
+        reshaped = X_base.reshape(n_samples, self.n_models, self.n_classes)
         
         if self.weighted and self.weights is not None:
-            # Взвешенное усреднение
             weights_expanded = self.weights.reshape(1, -1, 1)
             weighted_proba = (reshaped * weights_expanded).sum(axis=1)
             return weighted_proba
         else:
-            # Простое усреднение
             return reshaped.mean(axis=1)
     
     def get_params(self, deep=True):
@@ -162,11 +155,13 @@ class AdvancedStacking:
     
     def fit(self, X_stacking: np.ndarray, y_true: np.ndarray) -> 'AdvancedStacking':
         # Вычисляем веса базовых моделей на основе их уверенности и точности
+        # Используем только base_probs часть (первые n_base_models * n_classes столбцов)
         n_samples = X_stacking.shape[0]
-        n_base_models = X_stacking.shape[1] // self.n_classes
+        base_cols = self.n_base_models * self.n_classes
+        X_base = X_stacking[:, :base_cols]
         
         # Извлекаем предсказания каждой базовой модели
-        base_predictions = X_stacking.reshape(n_samples, n_base_models, self.n_classes)
+        base_predictions = X_base.reshape(n_samples, self.n_base_models, self.n_classes)
         
         # Вычисляем уверенность каждой модели (максимальная вероятность)
         model_confidences = np.max(base_predictions, axis=2).mean(axis=0)
@@ -174,7 +169,7 @@ class AdvancedStacking:
         # Вычисляем точность каждой модели
         from sklearn.metrics import accuracy_score
         model_accuracies = []
-        for i in range(n_base_models):
+        for i in range(self.n_base_models):
             model_preds = np.argmax(base_predictions[:, i, :], axis=1)
             acc = accuracy_score(y_true, model_preds)
             model_accuracies.append(acc)
@@ -187,7 +182,7 @@ class AdvancedStacking:
         if combined_scores.sum() > 0:
             self.base_model_weights = combined_scores / combined_scores.sum()
         else:
-            self.base_model_weights = np.ones(n_base_models) / n_base_models
+            self.base_model_weights = np.ones(self.n_base_models) / self.n_base_models
         
         logger.info(f"Веса базовых моделей: {self.base_model_weights}")
         

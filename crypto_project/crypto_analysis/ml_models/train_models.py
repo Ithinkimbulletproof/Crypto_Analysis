@@ -14,6 +14,9 @@ from sklearn.utils.class_weight import compute_class_weight
 from crypto_analysis.ml_models.tree_models import DataTransformer
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
+from crypto_analysis.ml_models.hmm_regime import (
+    fit_hmm, predict_regime_features_bulk, save_hmm,
+)
 from sklearn.metrics import f1_score, precision_score, confusion_matrix, recall_score, roc_auc_score
 from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
@@ -279,11 +282,11 @@ def train_all_models(
     trend_strength_normalized = trend_strength_normalized.fillna(0.5)
     
     # Адаптивный коэффициент k: выше в тренде, ниже во флэте
-    # В тренде: k = 0.6-0.8, во флэте: k = 0.3-0.5
-    k_base = 0.5
-    k_trend_adjustment = trend_strength_normalized * 0.3  # Добавляем до 0.3 в тренде
+    # Уменьшен диапазон (было 0.3-0.8) для сокращения HOLD-зоны с ~70% до ~50%
+    k_base = 0.35
+    k_trend_adjustment = trend_strength_normalized * 0.15  # Добавляем до 0.15 в тренде
     k_adaptive = k_base + k_trend_adjustment
-    k_adaptive = k_adaptive.clip(lower=0.3, upper=0.8)
+    k_adaptive = k_adaptive.clip(lower=0.2, upper=0.5)
     
     # Асимметричные пороги: разные для роста и падения
     # В тренде вверх более строгий порог для SHORT, в тренде вниз - для LONG
@@ -299,10 +302,10 @@ def train_all_models(
     threshold_long = threshold_base * (1 + 0.2 * np.maximum(0, -price_trend_normalized))
     threshold_short = threshold_base * (1 + 0.2 * np.maximum(0, price_trend_normalized))
     
-    # Значения по умолчанию и ограничители
-    default_threshold = 0.005 if horizon == "1h" else 0.015
-    min_threshold = 0.002 if horizon == "1h" else 0.005
-    max_threshold = 0.02 if horizon == "1h" else 0.10
+    # Значения по умолчанию и ограничители (снижены для уменьшения HOLD-зоны)
+    default_threshold = 0.003 if horizon == "1h" else 0.010
+    min_threshold = 0.001 if horizon == "1h" else 0.003
+    max_threshold = 0.015 if horizon == "1h" else 0.06
     
     threshold_long = threshold_long.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
     threshold_short = threshold_short.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
@@ -312,6 +315,7 @@ def train_all_models(
     logger.info(f"  Средний порог SHORT: {threshold_short.mean():.4f}")
     logger.info(f"  Средний адаптивный k: {k_adaptive.mean():.4f}")
     logger.info(f"  Средняя сила тренда: {trend_strength_normalized.mean():.4f}")
+    logger.info(f"  Default threshold: {default_threshold}, min: {min_threshold}, max: {max_threshold}")
 
     # Применяем асимметричные пороги
     conditions = [
@@ -320,6 +324,14 @@ def train_all_models(
     ]
     choices = [2, 0]
     df_unified_with_target["target"] = np.select(conditions, choices, default=1)
+
+    # Логируем распределение классов
+    target_counts = df_unified_with_target["target"].value_counts().sort_index()
+    total = len(df_unified_with_target["target"].dropna())
+    logger.info(f"  Распределение целевой переменной:")
+    for cls_val, cnt in target_counts.items():
+        cls_name = {0: "SHORT", 1: "HOLD", 2: "LONG"}.get(cls_val, f"class_{cls_val}")
+        logger.info(f"    {cls_name}: {cnt} ({cnt/total*100:.1f}%)")
 
     # Сохраняем информацию о режиме рынка для использования в весах
     df_unified_with_target["trend_strength"] = trend_strength_normalized
@@ -403,9 +415,39 @@ def train_all_models(
     X_train, X_holdout = X.iloc[:-holdout_size], X.iloc[-holdout_size:]
     y_train, y_holdout = y.iloc[:-holdout_size], y.iloc[-holdout_size:]
     
-    # Получаем режимные данные для train set
-    train_regime = df_enhanced["market_regime"].iloc[:-holdout_size].values if "market_regime" in df_enhanced.columns else None
-    train_trend_strength = df_enhanced["trend_strength"].iloc[:-holdout_size].values if "trend_strength" in df_enhanced.columns else None
+    # --- Undersampling HOLD класса для сокращения дисбаланса ---
+    # Если HOLD > 50%, случайно уменьшаем его до среднего LONG+SHORT
+    hold_mask = (y_train == 1)
+    long_count = (y_train == 2).sum()
+    short_count = (y_train == 0).sum()
+    hold_count = hold_mask.sum()
+    target_hold_count = int((long_count + short_count) / 2 * 1.2)  # 1.2x от среднего (небольшой перевес HOLD)
+    
+    if hold_count > target_hold_count:
+        logger.info(f"📉 Undersampling HOLD: {hold_count} → {target_hold_count} "
+                    f"(SHORT={short_count}, LONG={long_count})")
+        hold_indices = y_train.index[hold_mask]
+        np.random.seed(42)
+        keep_hold = np.random.choice(hold_indices, size=target_hold_count, replace=False)
+        non_hold_indices = y_train.index[~hold_mask]
+        keep_indices = np.sort(np.concatenate([non_hold_indices, keep_hold]))
+        X_train = X_train.loc[keep_indices]
+        y_train = y_train.loc[keep_indices]
+        logger.info(f"  Train set после undersampling: {len(y_train)} samples")
+    else:
+        logger.info(f"  HOLD не доминирует ({hold_count}/{len(y_train)}), undersampling не нужен")
+
+    # Получаем режимные данные для train set (после undersampling)
+    if "market_regime" in df_enhanced.columns:
+        train_regime = df_enhanced["market_regime"].iloc[:-holdout_size]
+        train_regime = train_regime.loc[train_regime.index.isin(y_train.index)].values
+    else:
+        train_regime = None
+    if "trend_strength" in df_enhanced.columns:
+        train_trend_strength = df_enhanced["trend_strength"].iloc[:-holdout_size]
+        train_trend_strength = train_trend_strength.loc[train_trend_strength.index.isin(y_train.index)].values
+    else:
+        train_trend_strength = None
 
     logger.info("⚖️ Расчет весов классов для борьбы с дисбалансом...")
     classes = np.unique(y_train)
@@ -485,6 +527,19 @@ def train_all_models(
     
     X_stacking = np.concatenate(base_preds_holdout_aligned, axis=1)
     X_stacking = np.nan_to_num(X_stacking)
+
+    # --- HMM Regime Detector ---
+    # HMM обучается и сохраняется, но НЕ добавляется в стекинг.
+    # Используется как независимый фильтр режима в signal logic.
+    logger.info("\n--- Обучение HMM Regime Detector ---")
+    hmm_model = None
+    try:
+        hmm_model = fit_hmm(df_unified, n_states=3)
+        save_hmm(hmm_model, safe_currency, horizon, model_dir)
+        logger.info(f"✅ HMM обучен и сохранён (используется как фильтр, не в стекинге)")
+    except Exception as e:
+        logger.warning(f"⚠️ HMM не обучен (не критично): {e}")
+    logger.info(f"  Стекинг-вход: {X_stacking.shape[1]} фичей (только base probs)")
 
     logger.info("\n--- Обучение продвинутого стекинга ---")
     stacking_model = None
