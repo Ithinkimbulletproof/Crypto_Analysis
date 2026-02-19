@@ -32,34 +32,22 @@ CONSECUTIVE_SIGNALS_REQUIRED = 1  # Требовать N одинаковых с
 
 # Максимальное время удержания (по результатам бэктеста: прибыльные закрываются быстрее)
 MAX_HOLDING_PERIODS = {
-    "1h": 12,   # 12 ч (бэктест: прибыльные ~10 баров)
     "24h": 36,  # 36 баров. Сокращение до 24 ухудшало результат (TIMEOUT WR 73% → 58%).
 }
 
-# Для 1h и 24h не входить по слабому сигналу (1 модель)
-# 1h: weak даёт 1496 сделок с WR 40.3%, avg PnL -0.16% → отключаем weak
-MIN_STRENGTH_FOR_1H = ("strong", "very_strong")
+# Не входить по слабому сигналу (1 модель): weak даёт отрицательный avg PnL
 MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
 # На 24h SHORT точность 37.8% — требуем very_strong для SHORT
 MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 
-# --- Per-currency фильтры для бэктеста ---
+# --- Per-currency фильтры для бэктеста (только 24h) ---
 # Каждый ключ — currency, внутри — dict по horizon с параметрами:
 #   hmm_states: list допустимых HMM-режимов (None = все кроме заблокированных)
 #   min_adx: минимальный ADX для входа (None = нет ограничения)
-# BTC_USDT 1h: medium-vol (HMM=1) + ADX>40 по результатам бэктеста (+8.43%)
-# Новые монеты стартуют без дополнительных фильтров (только strong + HMM block state 0)
 BACKTEST_FILTERS = {
-    "BTC_USDT": {
-        "1h": {"hmm_states": [1], "min_adx": 40},
-        "24h": {},
-    },
-    # Новые пары — без дополнительных фильтров, подберём после бэктеста
-    "ETH_USDT": {"1h": {}, "24h": {}},
-    "BNB_USDT": {"1h": {}, "24h": {}},
-    "ADA_USDT": {"1h": {}, "24h": {}},
-    "SOL_USDT": {"1h": {}, "24h": {}},
-    "XRP_USDT": {"1h": {}, "24h": {}},
+    "BTC_USDT": {"24h": {}},
+    "SOL_USDT": {"24h": {}},
+    "XRP_USDT": {"24h": {}},
 }
 
 
@@ -268,8 +256,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 last_signals = []
                 skip_hold += 1
 
-            # Не входим по слабому сигналу (1 модель): на 1h и 24h weak даёт отрицательный avg PnL
-            min_strength = MIN_STRENGTH_FOR_1H if horizon == "1h" else MIN_STRENGTH_FOR_24H
+            # Не входим по слабому сигналу (1 модель): weak даёт отрицательный avg PnL
+            min_strength = MIN_STRENGTH_FOR_24H
             if signal in ["LONG", "SHORT"] and signal_strength not in min_strength:
                 skip_hold += 1
                 i += 1
@@ -399,8 +387,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 pnl_pct -= (entry_fee_rate + exit_fee)
                 
                 # Funding rate (каждые 8 часов)
-                # Предполагаем, что каждая свеча = 1 час для 1h, или 24 часа для 24h
-                hours_held = bars_held * (1 if horizon == "1h" else 24)
+                # Каждая свеча = 24 часа
+                hours_held = bars_held * 24
                 funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
                 
                 if funding_periods > 0:
@@ -516,7 +504,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         
         # Funding rate
         bars_held = exit_idx - entry_idx
-        hours_held = bars_held * (1 if horizon == "1h" else 24)
+        hours_held = bars_held * 24
         funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
         if funding_periods > 0:
             funding_cost = funding_periods * FUNDING_RATE
@@ -933,59 +921,613 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"{'='*50}")
 
 
+# =====================================================================
+# Ранг силы сигнала для приоритизации (синхрон с live_monitor)
+# =====================================================================
+STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
+
+
+def _select_best_signal(candidates: list[dict]) -> dict | None:
+    """
+    Выбрать лучший сигнал из кандидатов от разных монет.
+    Ранжирование: signal_strength → confidence → ADX → ликвидность (BTC).
+    Полная синхронизация с live_monitor._select_best_signal.
+    """
+    if not candidates:
+        return None
+
+    def sort_key(c):
+        sr = STRENGTH_RANK.get(c["signal_strength"], 0)
+        conf = c["confidence"]
+        adx = c["adx_value"] if c["adx_value"] is not None and not pd.isna(c["adx_value"]) else 0
+        is_btc = 1 if c["currency"] == "BTC_USDT" else 0
+        return (sr, conf, adx, is_btc)
+
+    return max(candidates, key=sort_key)
+
+
+# =====================================================================
+# ПОРТФЕЛЬНЫЙ БЭКТЕСТ — воспроизводит логику live_monitor:
+#   - Каждый бар: собрать сигналы со всех монет
+#   - Выбрать один лучший (strength > confidence > ADX > BTC)
+#   - Одна позиция за раз
+# =====================================================================
+def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
+    """
+    Портфельный бэктест: одна позиция за раз, выбор лучшего сигнала
+    среди всех монет — как в live_monitor.
+    """
+    currencies = list(BACKTEST_FILTERS.keys())
+    horizon = "24h"
+    max_holding_period = MAX_HOLDING_PERIODS.get(horizon, 36)
+
+    # ===================== Phase 1: Загрузка и предвычисление ===========
+    logging.info(f"📦 Загрузка данных и моделей для {len(currencies)} монет: {currencies}")
+    currency_data = {}
+
+    for currency in currencies:
+        history_file = os.path.join("data_exports", f"unified_data_{currency}.csv")
+        if not os.path.exists(history_file):
+            logging.warning(f"  Файл не найден: {history_file}, пропускаем {currency}")
+            continue
+
+        history = pd.read_csv(history_file)
+        if np.issubdtype(history["date"].dtype, np.number):
+            history["date"] = pd.to_datetime(history["date"], unit="s")
+        else:
+            history["date"] = pd.to_datetime(history["date"])
+
+        if len(history) < lookback + max_holding_period:
+            logging.warning(f"  Недостаточно данных для {currency} ({len(history)} строк)")
+            continue
+
+        # Модели
+        try:
+            models, transformers = load_model_and_transformer(currency, horizon=horizon)
+        except Exception as e:
+            logging.error(f"  Ошибка загрузки моделей {currency}: {e}")
+            continue
+
+        # ATR
+        high_low = history["high_price"] - history["low_price"]
+        high_close = np.abs(history["high_price"] - history["close_price"].shift())
+        low_close = np.abs(history["low_price"] - history["close_price"].shift())
+        tr = pd.DataFrame({"hl": high_low, "hc": high_close, "lc": low_close}).max(axis=1)
+        atr_series = tr.rolling(14, min_periods=1).mean()
+
+        # ADX
+        try:
+            import ta
+            adx_indicator = ta.trend.ADXIndicator(
+                history["high_price"], history["low_price"],
+                history["close_price"], window=14,
+            )
+            adx_series = adx_indicator.adx()
+        except Exception:
+            adx_series = pd.Series([30.0] * len(history))
+
+        # Circuit breaker volatility
+        returns_series = history["close_price"].pct_change()
+        rolling_vol_cb = returns_series.rolling(5, min_periods=1).std()
+        expanding_vol_cb = returns_series.expanding(min_periods=5).std()
+
+        # Предвычисление сигналов
+        logging.info(f"  Предвычисление сигналов {currency}...")
+        t0 = time.time()
+        signals_df = precompute_signals_bulk(
+            history, models, transformers,
+            horizon=horizon, currency=currency, lookback=lookback,
+            adx_series=adx_series,
+        )
+        logging.info(f"  {currency} готов за {time.time() - t0:.1f}с ({len(history)} баров)")
+
+        # Маппинг дата → индекс
+        date_to_idx = {}
+        for i, d in enumerate(history["date"]):
+            date_to_idx[d] = i
+
+        currency_data[currency] = {
+            "history": history,
+            "signals": signals_df,
+            "atr": atr_series,
+            "adx": adx_series,
+            "rolling_vol": rolling_vol_cb,
+            "expanding_vol": expanding_vol_cb,
+            "date_to_idx": date_to_idx,
+        }
+
+    if not currency_data:
+        logging.error("Нет данных ни по одной монете.")
+        return
+
+    # ===================== Phase 2: Общий диапазон дат ==================
+    all_date_sets = [set(cd["history"]["date"]) for cd in currency_data.values()]
+    common_dates = sorted(set.intersection(*all_date_sets))
+
+    # Оставляем даты, где у КАЖДОЙ монеты idx >= lookback
+    valid_dates = []
+    for d in common_dates:
+        ok = True
+        for cd in currency_data.values():
+            idx = cd["date_to_idx"].get(d)
+            if idx is None or idx < lookback:
+                ok = False
+                break
+        if ok:
+            valid_dates.append(d)
+
+    if len(valid_dates) < max_holding_period + 1:
+        logging.error(f"Слишком мало общих дат ({len(valid_dates)}) для бэктеста.")
+        return
+
+    logging.info(f"📅 Общий диапазон: {valid_dates[0].date()} → {valid_dates[-1].date()}, "
+                 f"{len(valid_dates)} дат")
+
+    # ===================== Phase 3: Основной цикл ======================
+    # Режим "несколько ордеров": по одному на каждый сильный/очень сильный сигнал (макс. 1 позиция на монету)
+    balance = 1.0
+    open_positions = []  # список позиций: каждая dict с currency, type, entry_*, sl/tp, trade_size, row
+    trades = []
+    equity_curve = []
+    cooldown_until_i = 0
+
+    skip_atr = 0
+    skip_hold = 0
+    skip_filter = 0
+
+    total_iterations = len(valid_dates)
+    start_time = time.time()
+    last_log_pct = -1
+
+    for date_i, current_date in enumerate(valid_dates):
+        progress_pct = date_i / total_iterations * 100
+        if int(progress_pct) // 10 > int(last_log_pct) // 10:
+            elapsed = time.time() - start_time
+            eta = elapsed / max(date_i, 1) * (total_iterations - date_i)
+            logging.info(
+                f"  Прогресс: {progress_pct:.0f}% | "
+                f"Время: {int(elapsed//60)}м{int(elapsed%60)}с | "
+                f"ETA: {int(eta//60)}м{int(eta%60)}с | "
+                f"Сделок: {len(trades)} | Позиций: {len(open_positions)} | Баланс: {balance:.4f}"
+            )
+            last_log_pct = progress_pct
+
+        # ------ A. Закрытие позиций по SL/TP/TIMEOUT ------
+        still_open = []
+        for pos in open_positions:
+            pos_cur = pos["currency"]
+            cd = currency_data.get(pos_cur)
+            if cd is None:
+                still_open.append(pos)
+                continue
+            idx = cd["date_to_idx"].get(current_date)
+            if idx is None:
+                still_open.append(pos)
+                continue
+
+            bars_held = date_i - pos["entry_date_i"]
+            candle_high = cd["history"]["high_price"].iloc[idx]
+            candle_low = cd["history"]["low_price"].iloc[idx]
+            current_price = cd["history"]["close_price"].iloc[idx]
+
+            should_close = False
+            exit_reason = None
+            exit_price = None
+
+            if pos["type"] == "LONG":
+                if candle_low <= pos["sl_price"]:
+                    should_close, exit_reason = True, "SL"
+                    exit_price = pos["sl_price"] * (1 - DEFAULT_SLIPPAGE)
+                elif candle_high >= pos["tp_price"]:
+                    should_close, exit_reason = True, "TP"
+                    exit_price = pos["tp_price"] * (1 - DEFAULT_SLIPPAGE)
+            else:
+                if candle_high >= pos["sl_price"]:
+                    should_close, exit_reason = True, "SL"
+                    exit_price = pos["sl_price"] * (1 + DEFAULT_SLIPPAGE)
+                elif candle_low <= pos["tp_price"]:
+                    should_close, exit_reason = True, "TP"
+                    exit_price = pos["tp_price"] * (1 + DEFAULT_SLIPPAGE)
+
+            if not should_close and bars_held >= max_holding_period:
+                should_close, exit_reason = True, "TIMEOUT"
+                exit_price = current_price * (
+                    1 - DEFAULT_SLIPPAGE if pos["type"] == "LONG" else 1 + DEFAULT_SLIPPAGE
+                )
+
+            if should_close:
+                exit_fee = TAKER_FEE if exit_reason in ("SL", "TP") else (
+                    MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
+                )
+                if pos["type"] == "LONG":
+                    pnl_pct = (exit_price - pos["entry_price"]) / pos["entry_price"]
+                else:
+                    pnl_pct = (pos["entry_price"] - exit_price) / pos["entry_price"]
+                pnl_pct -= (pos["entry_fee_rate"] + exit_fee)
+                hours_held = bars_held * 24
+                funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
+                if funding_periods > 0:
+                    funding_cost = funding_periods * FUNDING_RATE
+                    if pos["type"] == "LONG":
+                        pnl_pct -= funding_cost
+                    else:
+                        pnl_pct += funding_cost
+
+                trade_size = pos["trade_size"]
+                balance += pnl_pct * trade_size
+
+                if pos["type"] == "LONG":
+                    actual_move = (exit_price - pos["entry_price"]) / pos["entry_price"] * 100
+                else:
+                    actual_move = (pos["entry_price"] - exit_price) / pos["entry_price"] * 100
+                row = pos["row"]
+                trades.append({
+                    "currency": pos["currency"],
+                    "entry_time": pos["entry_date"],
+                    "exit_time": current_date,
+                    "type": pos["type"],
+                    "entry_price": pos["entry_price"],
+                    "exit_price": exit_price,
+                    "pnl_pct": pnl_pct * 100,
+                    "actual_move_pct": actual_move,
+                    "confidence": pos["confidence"],
+                    "signal_strength": pos["signal_strength"],
+                    "adx": pos["adx_value"],
+                    "bars_held": bars_held,
+                    "exit_reason": exit_reason,
+                    "sl_pct": pos["sl_pct"] * 100,
+                    "tp_pct": pos["tp_pct"] * 100,
+                    "proba_long": row.get("proba_long", 0),
+                    "proba_hold": row.get("proba_hold", 0),
+                    "proba_short": row.get("proba_short", 0),
+                    "hmm_state": int(row.get("hmm_state", -1)),
+                })
+                if pnl_pct < 0 and COOLDOWN_AFTER_LOSS > 0:
+                    cooldown_until_i = date_i + COOLDOWN_AFTER_LOSS
+            else:
+                still_open.append(pos)
+
+        open_positions = still_open
+
+        # ------ B. Новые сигналы: по одному ордеру на каждый сильный (макс. 1 на монету) ------
+        if date_i < cooldown_until_i:
+            equity_curve.append({"date": current_date, "balance": balance})
+            continue
+
+        open_currencies = {p["currency"] for p in open_positions}
+        candidates = []
+
+        for currency, cd in currency_data.items():
+            if currency in open_currencies:
+                continue
+            idx = cd["date_to_idx"][current_date]
+            current_price = cd["history"]["close_price"].iloc[idx]
+            atr = cd["atr"].iloc[idx]
+
+            estimated_fee = (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE) * 2
+            breakeven_move = current_price * (estimated_fee + 2 * DEFAULT_SLIPPAGE)
+            if pd.isna(atr) or atr < breakeven_move * 2.0:
+                skip_atr += 1
+                continue
+
+            rv = cd["rolling_vol"].iloc[idx]
+            ev = cd["expanding_vol"].iloc[idx]
+            if not pd.isna(rv) and not pd.isna(ev) and ev > 0:
+                if rv > 3.0 * ev:
+                    skip_atr += 1
+                    continue
+
+            row = cd["signals"].iloc[idx]
+            signal = row["signal"]
+            if signal not in ("LONG", "SHORT"):
+                skip_hold += 1
+                continue
+
+            signal_strength = row["signal_strength"]
+            confidence = row["confidence"]
+            entry_adx = row["adx_value"]
+            entry_hmm_state = int(row.get("hmm_state", -1))
+
+            if signal_strength not in MIN_STRENGTH_FOR_24H:
+                skip_filter += 1
+                continue
+            if signal == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
+                skip_filter += 1
+                continue
+            if signal_strength == "strong":
+                sig_proba = row.get("proba_long", 0) if signal == "LONG" else row.get("proba_short", 0)
+                if sig_proba < 0.28:
+                    skip_filter += 1
+                    continue
+
+            cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+            allowed_hmm = cf.get("hmm_states")
+            min_adx_f = cf.get("min_adx")
+            if allowed_hmm is not None and entry_hmm_state not in allowed_hmm:
+                skip_filter += 1
+                continue
+            if min_adx_f is not None:
+                if entry_adx is None or pd.isna(entry_adx) or float(entry_adx) <= min_adx_f:
+                    skip_filter += 1
+                    continue
+
+            candidates.append({
+                "currency": currency,
+                "signal": signal,
+                "signal_strength": signal_strength,
+                "confidence": confidence,
+                "adx_value": entry_adx,
+                "idx": idx,
+                "current_price": current_price,
+                "atr": atr,
+                "row": row,
+            })
+
+        # Открываем по одной позиции на каждый прошедший фильтры сигнал (разные монеты)
+        for best in candidates:
+            cur = best["currency"]
+            sig = best["signal"]
+            cprice = best["current_price"]
+            sig_strength = best["signal_strength"]
+
+            entry_price = cprice * (1 + DEFAULT_SLIPPAGE if sig == "LONG" else 1 - DEFAULT_SLIPPAGE)
+            entry_fee = MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
+
+            cur_atr = best["atr"]
+            sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(sig_strength, 2.0)
+            tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(sig_strength, 1.5)
+            sl_from_atr = (cur_atr * sl_mult) / cprice
+            tp_from_atr = (cur_atr * tp_mult) / cprice
+            stop_loss_pct = max(ADAPTIVE_SL_MIN, min(ADAPTIVE_SL_MAX, sl_from_atr))
+            take_profit_pct = max(ADAPTIVE_TP_MIN, min(ADAPTIVE_TP_MAX, tp_from_atr))
+
+            if sig == "LONG":
+                sl_price = entry_price * (1 - stop_loss_pct)
+                tp_price = entry_price * (1 + take_profit_pct)
+            else:
+                sl_price = entry_price * (1 + stop_loss_pct)
+                tp_price = entry_price * (1 - take_profit_pct)
+
+            trade_size = balance * POSITION_SIZE
+            open_positions.append({
+                "currency": cur,
+                "type": sig,
+                "entry_price": entry_price,
+                "entry_date": current_date,
+                "entry_date_i": date_i,
+                "entry_fee_rate": entry_fee,
+                "sl_price": sl_price,
+                "tp_price": tp_price,
+                "sl_pct": stop_loss_pct,
+                "tp_pct": take_profit_pct,
+                "signal_strength": sig_strength,
+                "confidence": best["confidence"],
+                "adx_value": best["adx_value"],
+                "row": best["row"],
+                "trade_size": trade_size,
+            })
+
+        equity_curve.append({"date": current_date, "balance": balance})
+
+    # ===================== Phase 4: Статистика ==========================
+    trades_df = pd.DataFrame(trades)
+    equity_df = pd.DataFrame(equity_curve)
+
+    if verbose:
+        logging.info(f"  [verbose] Пропуски: ATR={skip_atr}, HOLD={skip_hold}, Filter={skip_filter}")
+
+    if len(trades_df) == 0:
+        logging.warning("Нет сделок для анализа")
+        return
+
+    total_return = (balance - 1.0) * 100
+    max_drawdown = (
+        (equity_df["balance"].cummax() - equity_df["balance"]).max()
+        / equity_df["balance"].cummax().max()
+    ) * 100
+    num_trades = len(trades_df)
+    win_rate = (trades_df["pnl_pct"] > 0).mean() * 100
+    avg_win = trades_df[trades_df["pnl_pct"] > 0]["pnl_pct"].mean() if (trades_df["pnl_pct"] > 0).any() else 0
+    avg_loss = trades_df[trades_df["pnl_pct"] < 0]["pnl_pct"].mean() if (trades_df["pnl_pct"] < 0).any() else 0
+
+    logging.info(f"\n{'='*60}")
+    logging.info(f"📊 РЕЗУЛЬТАТЫ ПОРТФЕЛЬНОГО БЭКТЕСТА [ADAPTIVE ATR]")
+    logging.info(f"Режим:           несколько ордеров (по одному на каждый сильный сигнал, макс. 1 на монету)")
+    logging.info(f"{'='*60}")
+    logging.info(f"Монеты:          {', '.join(currency_data.keys())}")
+    logging.info(f"Горизонт:        {horizon}")
+    logging.info(f"Период:          {valid_dates[0].date()} → {valid_dates[-1].date()}")
+    logging.info(f"{'='*60}")
+    logging.info(f"Общий доход:     {total_return:+.2f}%")
+    logging.info(f"Макс. просадка:  {max_drawdown:.2f}%")
+    logging.info(f"Всего сделок:    {num_trades}")
+    logging.info(f"Win Rate:        {win_rate:.1f}%")
+    logging.info(f"Средний выигрыш: {avg_win:+.2f}%")
+    logging.info(f"Средний проигрыш:{avg_loss:+.2f}%")
+    if avg_win > 0 and avg_loss < 0:
+        rr = avg_win / abs(avg_loss)
+        me = (win_rate / 100) * avg_win + ((100 - win_rate) / 100) * avg_loss
+        logging.info(f"R/R:             {rr:.2f}")
+        logging.info(f"Мат. ожидание:   {me:+.3f}% на сделку")
+
+    # --- По монетам ---
+    logging.info(f"\n{'='*60}")
+    logging.info(f"📈 РАЗБИВКА ПО МОНЕТАМ")
+    logging.info(f"{'='*60}")
+    logging.info(f"{'Монета':<12} {'Сделки':>6} {'WR':>6} {'Avg PnL':>9} {'Total PnL':>10} {'Avg Bars':>9}")
+    logging.info(f"{'-'*60}")
+    for cur in sorted(currency_data.keys()):
+        ct = trades_df[trades_df["currency"] == cur]
+        if len(ct) == 0:
+            logging.info(f"{cur:<12} {'0':>6}")
+            continue
+        c_wr = (ct["pnl_pct"] > 0).mean() * 100
+        c_avg = ct["pnl_pct"].mean()
+        c_total = ct["pnl_pct"].sum()
+        c_bars = ct["bars_held"].mean()
+        logging.info(f"{cur:<12} {len(ct):>6} {c_wr:>5.1f}% {c_avg:>+8.2f}% {c_total:>+9.2f}% {c_bars:>8.1f}")
+
+    # --- По типам ---
+    long_trades = trades_df[trades_df["type"] == "LONG"]
+    short_trades = trades_df[trades_df["type"] == "SHORT"]
+    long_wr = (long_trades["pnl_pct"] > 0).mean() * 100 if len(long_trades) > 0 else 0
+    short_wr = (short_trades["pnl_pct"] > 0).mean() * 100 if len(short_trades) > 0 else 0
+    logging.info(f"\nПо типам:")
+    logging.info(f"  LONG:  {len(long_trades)} сделок, WR={long_wr:.1f}%")
+    logging.info(f"  SHORT: {len(short_trades)} сделок, WR={short_wr:.1f}%")
+
+    # --- По силе сигналов ---
+    logging.info(f"\nПо силе сигналов:")
+    for strength_name in ["weak", "strong", "very_strong"]:
+        st = trades_df[trades_df["signal_strength"] == strength_name]
+        if len(st) == 0:
+            continue
+        s_wr = (st["pnl_pct"] > 0).mean() * 100
+        s_avg = st["pnl_pct"].mean()
+        logging.info(f"  {strength_name:<15}: {len(st):3d} сделок, WR={s_wr:5.1f}%, Avg PnL={s_avg:+.2f}%")
+
+    # --- По причинам закрытия ---
+    logging.info(f"\nПо причинам закрытия:")
+    for reason in ["SL", "TP", "TIMEOUT"]:
+        rt = trades_df[trades_df["exit_reason"] == reason]
+        if len(rt) == 0:
+            continue
+        r_pct = len(rt) / num_trades * 100
+        r_avg = rt["pnl_pct"].mean()
+        r_wr = (rt["pnl_pct"] > 0).mean() * 100
+        logging.info(f"  {reason:<8}: {len(rt):3d} ({r_pct:5.1f}%), Avg PnL={r_avg:+.2f}%, WR={r_wr:.1f}%")
+
+    # --- Помесячный PnL ---
+    if "entry_time" in trades_df.columns:
+        logging.info(f"\n📅 Помесячный PnL:")
+        entry_times = pd.to_datetime(trades_df["entry_time"])
+        if entry_times.dt.tz is not None:
+            entry_times = entry_times.dt.tz_localize(None)
+        trades_df["month"] = entry_times.dt.to_period("M")
+        monthly = trades_df.groupby("month").agg(
+            count=("pnl_pct", "count"),
+            total_pnl=("pnl_pct", "sum"),
+            avg_pnl=("pnl_pct", "mean"),
+            win_rate=("pnl_pct", lambda x: (x > 0).mean() * 100),
+        )
+        for month, row in monthly.iterrows():
+            bar = "+" * int(max(0, row["total_pnl"] / 0.5)) + "-" * int(max(0, -row["total_pnl"] / 0.5))
+            logging.info(
+                f"  {month} | {int(row['count']):3d} сделок | "
+                f"Total={row['total_pnl']:+6.2f}% | Avg={row['avg_pnl']:+.2f}% | "
+                f"WR={row['win_rate']:.0f}% | {bar}"
+            )
+        trades_df.drop(columns=["month"], inplace=True, errors="ignore")
+
+    # --- Серии убытков ---
+    logging.info(f"\nСерии убытков подряд:")
+    is_loss = (trades_df["pnl_pct"] <= 0).values
+    streaks = []
+    cur_streak = 0
+    for loss in is_loss:
+        if loss:
+            cur_streak += 1
+        else:
+            if cur_streak > 0:
+                streaks.append(cur_streak)
+            cur_streak = 0
+    if cur_streak > 0:
+        streaks.append(cur_streak)
+    if streaks:
+        logging.info(f"  Макс. серия: {max(streaks)}, Средняя: {sum(streaks)/len(streaks):.1f}, "
+                     f"Кол-во серий: {len(streaks)}")
+    else:
+        logging.info(f"  Нет убыточных серий")
+
+    # --- HMM-режимы ---
+    if "hmm_state" in trades_df.columns:
+        hmm_trades = trades_df[trades_df["hmm_state"] >= 0]
+        if len(hmm_trades) > 0:
+            state_names = {0: "low-vol", 1: "medium-vol", 2: "high-vol"}
+            logging.info(f"\n🧠 По HMM-режимам:")
+            for st in sorted(hmm_trades["hmm_state"].unique()):
+                st_t = hmm_trades[hmm_trades["hmm_state"] == st]
+                st_wr = (st_t["pnl_pct"] > 0).mean() * 100
+                st_avg = st_t["pnl_pct"].mean()
+                st_total = st_t["pnl_pct"].sum()
+                logging.info(f"  {state_names.get(int(st), f'state {st}')}: "
+                             f"{len(st_t)} сделок, WR={st_wr:.1f}%, "
+                             f"Avg={st_avg:+.2f}%, Total={st_total:+.2f}%")
+
+    logging.info(f"\n{'='*60}")
+
+
 class Command(BaseCommand):
     help = 'Бэктест стратегии: сигнал → вход → выход по SL/TP'
 
     def add_arguments(self, parser):
-        parser.add_argument('currency', nargs='?', type=str, default=None)
+        parser.add_argument('currency', nargs='?', type=str, default=None,
+                            help='Конкретная монета (напр. BTC_USDT). Без аргумента — портфельный бэктест.')
         parser.add_argument('--horizon', type=str, default=None)
-        parser.add_argument('--verbose', action='store_true', help='Логировать причины пропусков (ATR, HOLD, consec)')
-        
+        parser.add_argument('--verbose', action='store_true',
+                            help='Логировать причины пропусков')
+
     def handle(self, *args, **options):
+        target_currency = options['currency']
+
+        # ============================================================
+        # Без указания монеты → ПОРТФЕЛЬНЫЙ бэктест (как live_monitor)
+        # ============================================================
+        if not target_currency:
+            logging.info("🚀 Запуск ПОРТФЕЛЬНОГО бэктеста (логика live_monitor: один ордер за раз)")
+            try:
+                run_portfolio_backtest(
+                    lookback=DEFAULT_LOOKBACK,
+                    verbose=options.get('verbose', False),
+                )
+            except Exception as e:
+                logging.error(f"Ошибка портфельного бэктеста: {e}")
+                traceback.print_exc()
+            logging.info("\n✅ Бэктестирование завершено.")
+            return
+
+        # ============================================================
+        # Указана конкретная монета → классический single-backtest
+        # ============================================================
         logging.info("🚀 Запуск бэктеста (стратегия: адаптивные SL/TP через ATR)")
 
-        # Поиск доступных моделей
         available_models = defaultdict(set)
         if os.path.exists(MODEL_DIR):
             for filename in os.listdir(MODEL_DIR):
                 if "_meta.json" in filename and filename.startswith("stacking_"):
                     try:
                         parts = filename.replace("_meta.json", "").replace("stacking_", "").split("_")
-                        horizon, currency = parts[0], "_".join(parts[1:])
-                        if currency and horizon:
-                            available_models[currency].add(horizon)
+                        horizon_p, currency_p = parts[0], "_".join(parts[1:])
+                        if currency_p and horizon_p:
+                            available_models[currency_p].add(horizon_p)
                     except IndexError:
                         continue
-        
+
         if not available_models:
             logging.error(f"Не найдено моделей в '{MODEL_DIR}'.")
             return
 
-        target_currency = options['currency']
         target_horizon = options['horizon']
-
         models_to_run = defaultdict(set)
-        if target_currency:
-            if target_currency not in available_models:
-                logging.error(f"Модели для {target_currency} не найдены.")
-                return
-            if target_horizon:
-                if target_horizon not in available_models[target_currency]:
-                    logging.error(f"Горизонт {target_horizon} не найден для {target_currency}.")
-                    return
-                models_to_run[target_currency].add(target_horizon)
-            else:
-                models_to_run[target_currency] = available_models[target_currency]
-        else:
-            models_to_run = available_models
 
-        total_backtests = sum(len(horizons) for horizons in models_to_run.values())
-        current_backtest = 0
-        
+        if target_currency not in available_models:
+            logging.error(f"Модели для {target_currency} не найдены.")
+            return
+        if target_horizon:
+            if target_horizon not in available_models[target_currency]:
+                logging.error(f"Горизонт {target_horizon} не найден для {target_currency}.")
+                return
+            models_to_run[target_currency].add(target_horizon)
+        else:
+            models_to_run[target_currency] = available_models[target_currency]
+
+        total_backtests = sum(len(hs) for hs in models_to_run.values())
+        current_bt = 0
+
         for currency, horizons in sorted(models_to_run.items()):
             for horizon in sorted(list(horizons)):
-                current_backtest += 1
-                logging.info(f"\n--- Бэктест {current_backtest}/{total_backtests}: {currency} ({horizon}) ---")
+                current_bt += 1
+                logging.info(f"\n--- Бэктест {current_bt}/{total_backtests}: {currency} ({horizon}) ---")
                 logging.info(f"    SL/TP: АДАПТИВНЫЙ (ATR × множитель)")
                 logging.info(f"    Макс. удержание: {MAX_HOLDING_PERIODS.get(horizon, 24)} свечей")
                 logging.info(f"    Комиссии Bybit: Maker={MAKER_FEE*100:.2f}%, Taker={TAKER_FEE*100:.2f}%")
@@ -999,5 +1541,5 @@ class Command(BaseCommand):
                 except Exception as e:
                     logging.error(f"Ошибка: {e}")
                     traceback.print_exc()
-        
+
         logging.info("\n✅ Бэктестирование завершено.")

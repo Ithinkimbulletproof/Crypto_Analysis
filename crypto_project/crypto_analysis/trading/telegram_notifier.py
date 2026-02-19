@@ -298,3 +298,52 @@ def notify_heartbeat(
         text += f"\n<b>Режимы рынка:</b>\n{regimes_text}"
 
     return send_message(text)
+
+
+# ============================================================
+# 6. Периодический отчёт (каждые 6ч / при старте)
+# ============================================================
+
+def notify_status_report(
+    balance_usdt: float,
+    balance_available: float,
+    open_positions: list,
+    model_health: dict | None = None,
+    cycle_count: int = 0,
+    uptime_hours: float = 0,
+    is_startup: bool = False,
+) -> bool:
+    """Статус-отчёт: баланс, позиции, здоровье моделей (в %)."""
+    title = "🚀 Система запущена" if is_startup else "📊 Отчёт (каждые 6ч)"
+
+    text = f"<b>{title}</b>\n\n"
+    text += f"💰 <b>USDT баланс:</b> ${balance_usdt:.2f}\n"
+    text += f"💰 <b>Доступно:</b> ${balance_available:.2f}\n"
+
+    if open_positions:
+        text += f"\n📂 <b>Открытые позиции ({len(open_positions)}):</b>\n"
+        for pos in open_positions:
+            text += f"  • {pos['currency']} {pos['direction']} @ {pos['entry_price']:.2f}\n"
+    else:
+        text += "\n📂 Открытых позиций нет\n"
+
+    if model_health:
+        text += "\n🏥 <b>Здоровье моделей:</b>\n"
+        for name, val in model_health.items():
+            if isinstance(val, dict):
+                status = val.get("status", "ok")
+                health_pct = val.get("health_pct")
+                pct_str = f" {health_pct}%" if health_pct is not None else ""
+            else:
+                status = val
+                pct_str = ""
+            emoji = {"ok": "✅", "warning": "⚠️", "critical": "🚨", "stopped": "🛑"}.get(status, "❓")
+            status_label = "" if status == "ok" else f" ({status})"
+            text += f"  {emoji} {name}:{pct_str}{status_label}\n"
+    else:
+        text += "\n🏥 Модели: снимков здоровья нет (запусти performance_monitor для расчёта)\n"
+
+    if cycle_count > 0:
+        text += f"\n🔄 Циклов: {cycle_count} | Аптайм: {uptime_hours:.1f}ч\n"
+
+    return send_message(text)

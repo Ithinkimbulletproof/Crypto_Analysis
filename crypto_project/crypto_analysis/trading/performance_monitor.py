@@ -322,10 +322,14 @@ def save_performance_snapshot(currency: str, regime: str | None = None) -> Perfo
         degradation_score=avg_deg,
     )
 
+    wr = stats_7d.get("win_rate")
+    wr = 0.0 if wr is None else wr
+    pnl = stats_7d.get("total_pnl")
+    pnl = 0.0 if pnl is None else pnl
+    dd = stats_7d.get("max_drawdown")
+    dd = 0.0 if dd is None else dd
     logger.info(
-        f"[PERF] Снимок {currency}: WR_7d={stats_7d.get('win_rate', 0):.0%} "
-        f"PnL_7d={stats_7d.get('total_pnl', 0):+.2f}% "
-        f"DD_7d={stats_7d.get('max_drawdown', 0):.1f}% deg={avg_deg:.2f}"
+        f"[PERF] Снимок {currency}: WR_7d={wr:.0%} PnL_7d={pnl:+.2f}% DD_7d={dd:.1f}% deg={avg_deg:.2f}"
     )
 
     return snapshot

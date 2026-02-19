@@ -90,12 +90,10 @@ FUNDING_RATE = 0.0001
 FUNDING_INTERVAL_HOURS = 8
 
 MAX_HOLDING_PERIODS = {
-    "1h": 12,   # синхрон с бэктестом (прибыльные закрываются быстрее)
     "24h": 36,  # синхрон с бэктестом (меньше накопление убытков)
 }
 
-# Для 1h и 24h входим только по strong/very_strong (по бэктесту weak даёт отрицательный avg PnL)
-MIN_STRENGTH_FOR_1H = ("strong", "very_strong")
+# Входим только по strong/very_strong (по бэктесту weak даёт отрицательный avg PnL)
 MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
 
 # Ранг силы сигнала для приоритизации (больше = лучше)
@@ -248,6 +246,11 @@ class Command(BaseCommand):
             f.replace("unified_data_", "").replace(".csv", "")
             for f in unified_files
         ]
+        # Только пары из CRYPTOPAIRS (синхрон с бэктестом и prepare_data)
+        env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
+        if env_pairs:
+            allowed = [s.strip().replace("/", "_") for s in env_pairs.split(",") if s.strip()]
+            currencies = [c for c in currencies if c in allowed]
         logger.info(f"[2/7] Валюты: {', '.join(currencies)}")
 
         # === 3. Проверка и закрытие открытых позиций ===
@@ -264,16 +267,15 @@ class Command(BaseCommand):
 
         logger.info("[4/7] Получение сигналов...")
         regime_changes = {}
-        signal_opened = False
         signal_candidates = []  # Кандидаты: dict с данными сигнала по каждой монете
 
-        # Проверяем один раз: есть ли открытая позиция
+        # Проверяем открытые позиции: допускаем несколько (макс. 1 на монету)
         all_open = get_open_trades()
-        has_open_trade = bool(all_open)
-        if has_open_trade:
+        open_currencies = {t.currency for t in all_open}
+        if open_currencies:
             logger.info(
-                f"  Есть открытая позиция (#{all_open[0].id} "
-                f"{all_open[0].currency}), новые сигналы не собираются"
+                f"  Открытые позиции ({len(all_open)}): "
+                f"{', '.join(f'#{t.id} {t.currency}' for t in all_open)}"
             )
 
         for currency in currencies:
@@ -306,8 +308,8 @@ class Command(BaseCommand):
 
                 self._known_regimes[currency] = current_regime
 
-                # Собираем сигналы-кандидаты от всех монет (без открытия позиций)
-                if not signal_opened and not self._trading_paused and not has_open_trade:
+                # Собираем сигналы: пропускаем монеты с открытой позицией
+                if not self._trading_paused and currency not in open_currencies:
                     window = df.tail(DEFAULT_LOOKBACK).copy()
                     candidate = self._evaluate_signal(
                         currency=currency,
@@ -323,13 +325,15 @@ class Command(BaseCommand):
                     f"Ошибка обработки {currency}: {e}", exc_info=True
                 )
 
-        # === 4b. Выбираем лучший сигнал и открываем позицию ===
+        # === 4b. Открываем по одному ордеру на каждый сильный сигнал (макс. 1 на монету) ===
         if signal_candidates and not self._trading_paused:
-            best = self._select_best_signal(signal_candidates)
-            if best is not None:
-                opened = self._execute_signal(best)
+            opened_count = 0
+            for sig in signal_candidates:
+                opened = self._execute_signal(sig)
                 if opened:
-                    signal_opened = True
+                    opened_count += 1
+            if opened_count:
+                logger.info(f"  📈 Открыто {opened_count} новых позиций")
 
         # === 5. Мониторинг здоровья моделей ===
         logger.info("[5/7] Проверка здоровья моделей...")
@@ -379,7 +383,7 @@ class Command(BaseCommand):
         """
         best_candidate = None
 
-        for horizon in ["1h", "24h"]:
+        for horizon in ["24h"]:
             try:
                 models, transformers = load_model_and_transformer(
                     currency, horizon
@@ -419,9 +423,8 @@ class Command(BaseCommand):
                     continue
 
                 signal_strength = pred.get("signal_strength", "weak")
-                # Фильтр по силе сигнала (1h и 24h: только strong/very_strong)
-                min_strength = MIN_STRENGTH_FOR_1H if horizon == "1h" else MIN_STRENGTH_FOR_24H
-                if signal_strength not in min_strength:
+                # Фильтр по силе сигнала (только strong/very_strong)
+                if signal_strength not in MIN_STRENGTH_FOR_24H:
                     continue
                 confidence = pred["confidence"]
                 current_price = float(window["close_price"].iloc[-1])
@@ -896,7 +899,7 @@ class Command(BaseCommand):
         """Вычислить общий хэш всех файлов моделей."""
         all_versions = []
         for currency in currencies:
-            for horizon in ["1h", "24h"]:
+            for horizon in ["24h"]:
                 version = _compute_model_version(currency, horizon)
                 all_versions.append(version)
         return hashlib.md5(

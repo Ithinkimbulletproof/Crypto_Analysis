@@ -168,6 +168,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # Bybit API
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "")
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "")
+# Опционально: второй ключ (другой IP) — fallback при ошибке 10010 Unmatched IP (например при VPN)
+BYBIT_API_KEY_2 = os.getenv("BYBIT_API_KEY_2", "")
+BYBIT_API_SECRET_2 = os.getenv("BYBIT_API_SECRET_2", "")
 BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "yes")
 
 # Live Monitor настройки

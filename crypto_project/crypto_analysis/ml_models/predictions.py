@@ -14,7 +14,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 
 MODEL_DIR = "models"
 DATA_DIR = "data_exports"
-HORIZONS = ["1h", "24h"]
+HORIZONS = ["24h"]
 CONFIDENCE_THRESHOLD = 0.45  # Для 3-классовой задачи (LONG/HOLD/SHORT) порог ниже
 
 
@@ -219,19 +219,13 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             except Exception:
                 has_trend = True
         
-        # Условия для сигнала: зависят от горизонта (1h — мягче, 24h — строже)
-        if horizon == "1h":
-            min_signal_prob = 0.20
-            min_advantage = 0.02
-            max_hold_dominance = 0.60
-        else:
-            min_signal_prob = 0.23
-            min_advantage = 0.04
-            max_hold_dominance = 0.52
+        # Условия для сигнала (24h)
+        min_signal_prob = 0.23
+        min_advantage = 0.04
+        max_hold_dominance = 0.52
         
-        # --- HMM Regime Filter (независимый фильтр, зависит от горизонта) ---
-        # 1h: state 0 НЕ блокируется (слишком мало сделок), только повышенные голоса
-        # 24h: state 0 блокируется полностью
+        # --- HMM Regime Filter ---
+        # state 0 (low-vol) блокируется полностью
         hmm_min_votes = 1
         hmm_prob_boost = 0.0
         hmm_block_trade = False
@@ -509,20 +503,13 @@ def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: d
     rolling_vol = returns.rolling(24, min_periods=1).std()
     hist_vol = returns.expanding(min_periods=24).std()
 
-    # --- 7. Вычисляем сигналы для каждой строки ---
-    # Пороги зависят от горизонта: 1h более мягкие (иначе слишком мало сделок)
+    # --- 7. Вычисляем сигналы для каждой строки (только 24h) ---
     ADX_MIN = 25
-    if horizon == "1h":
-        min_signal_prob = 0.20
-        min_advantage = 0.02
-        max_hold_dominance = 0.60
-    else:  # 24h и другие
-        min_signal_prob = 0.23
-        min_advantage = 0.04
-        max_hold_dominance = 0.52
+    min_signal_prob = 0.23
+    min_advantage = 0.04
+    max_hold_dominance = 0.52
 
-    # HMM regime filter: low-vol (state 0) блокируем на обоих горизонтах
-    # На 1h при разблокировке было 167 сделок в low-vol с WR 33.5%, -34.30% total
+    # HMM regime filter: low-vol (state 0) блокируем
     HMM_BLOCK_TRADE_STATES = (0,)
     HMM_MIN_VOTES = {0: 2, 1: 1, 2: 2}
     HMM_PROB_BOOST = {0: 0.03, 1: 0.0, 2: 0.02}

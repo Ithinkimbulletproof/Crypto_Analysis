@@ -25,7 +25,7 @@ class Command(BaseCommand):
 
             logger.info(f'Данные успешно загружены для валют: {list(data_by_currency.keys())}')
 
-            horizons = ["1h", "24h"]
+            horizons = ["24h"]
 
             for currency, data in data_by_currency.items():
                 if "unified" not in data or "processed" not in data:

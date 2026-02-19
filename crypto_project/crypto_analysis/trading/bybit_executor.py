@@ -28,7 +28,21 @@ logger = logging.getLogger(__name__)
 # Конфигурация — единый источник из Django settings
 BYBIT_API_KEY = settings.BYBIT_API_KEY
 BYBIT_API_SECRET = settings.BYBIT_API_SECRET
+BYBIT_API_KEY_2 = getattr(settings, "BYBIT_API_KEY_2", "") or ""
+BYBIT_API_SECRET_2 = getattr(settings, "BYBIT_API_SECRET_2", "") or ""
 BYBIT_TESTNET = settings.BYBIT_TESTNET
+
+# Код ошибки Bybit: IP не совпадает с привязкой ключа (например при VPN)
+BYBIT_ERR_UNMATCHED_IP = 10010
+
+# Кэш рабочей сессии (после успешной проверки в make_predictions — primary или fallback)
+_cached_session = None
+
+
+def set_working_session(session) -> None:
+    """Запомнить сессию, с которой удалось подключиться (для последующих вызовов get_session())."""
+    global _cached_session
+    _cached_session = session
 
 # Размер ордера по умолчанию
 DEFAULT_ORDER_SIZE_USD = 5.0
@@ -36,23 +50,23 @@ DEFAULT_ORDER_SIZE_USD = 5.0
 # Маппинг валютных пар на символы Bybit
 SYMBOL_MAP = {
     "BTC_USDT": "BTCUSDT",
-    "ETH_USDT": "ETHUSDT",
-    "BNB_USDT": "BNBUSDT",
-    "ADA_USDT": "ADAUSDT",
     "SOL_USDT": "SOLUSDT",
     "XRP_USDT": "XRPUSDT",
+    # slash variants
     "BTC/USDT": "BTCUSDT",
-    "ETH/USDT": "ETHUSDT",
-    "BNB/USDT": "BNBUSDT",
-    "ADA/USDT": "ADAUSDT",
     "SOL/USDT": "SOLUSDT",
     "XRP/USDT": "XRPUSDT",
 }
 
 
 def _is_configured() -> bool:
-    """Проверить, настроен ли Bybit API."""
-    return bool(BYBIT_API_KEY and BYBIT_API_SECRET)
+    """Проверить, настроен ли Bybit API (хотя бы один ключ)."""
+    return bool(BYBIT_API_KEY and BYBIT_API_SECRET) or bool(BYBIT_API_KEY_2 and BYBIT_API_SECRET_2)
+
+
+def _is_fallback_configured() -> bool:
+    """Есть ли второй ключ для fallback при Unmatched IP."""
+    return bool(BYBIT_API_KEY_2 and BYBIT_API_SECRET_2)
 
 
 def _to_bybit_symbol(currency: str) -> str:
@@ -64,25 +78,41 @@ def _to_bybit_symbol(currency: str) -> str:
     return currency.replace("_", "").replace("/", "")
 
 
-def get_session():
-    """Создать HTTP-сессию Bybit."""
-    if not _is_configured():
+def get_session(use_secondary: bool = False):
+    """
+    Создать или вернуть сессию Bybit.
+    Если ранее была установлена рабочая сессия (set_working_session), возвращает её.
+    use_secondary=True — принудительно второй ключ (для проверки при Unmatched IP).
+    """
+    global _cached_session
+    if not use_secondary and _cached_session is not None:
+        return _cached_session
+
+    if use_secondary and _is_fallback_configured():
+        key, secret = BYBIT_API_KEY_2, BYBIT_API_SECRET_2
+        label = "fallback"
+    elif BYBIT_API_KEY and BYBIT_API_SECRET:
+        key, secret = BYBIT_API_KEY, BYBIT_API_SECRET
+        label = "primary"
+    else:
         logger.warning("[BYBIT] API не настроен — ключи отсутствуют")
         return None
 
     try:
         from pybit.unified_trading import HTTP
         session = HTTP(
-            api_key=BYBIT_API_KEY,
-            api_secret=BYBIT_API_SECRET,
+            api_key=key,
+            api_secret=secret,
             testnet=BYBIT_TESTNET,
         )
+        if use_secondary:
+            logger.info("[BYBIT] Используется второй API-ключ (fallback)")
         return session
     except ImportError:
         logger.error("[BYBIT] pybit не установлен. pip install pybit")
         return None
     except Exception as e:
-        logger.error(f"[BYBIT] Ошибка создания сессии: {e}")
+        logger.error(f"[BYBIT] Ошибка создания сессии ({label}): {e}")
         return None
 
 
@@ -349,17 +379,48 @@ def get_wallet_balance(session) -> dict | None:
         if not accounts:
             return None
 
-        for coin_info in accounts[0].get("coin", []):
-            if coin_info["coin"] == "USDT":
-                return {
-                    "total": float(coin_info["walletBalance"]),
-                    "available": float(coin_info["availableToWithdraw"]),
-                    "unrealised_pnl": float(coin_info["unrealisedPnl"]),
-                }
+        def _safe_float(v, default: float = 0.0) -> float:
+            if v is None or v == "":
+                return default
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return default
 
-        return None
+        acc = accounts[0]
+
+        # --- Только USDT (BTC не трогаем — долгосрочный холд) ---
+        usdt_info = {}
+        for coin_info in acc.get("coin", []):
+            if coin_info.get("coin") == "USDT":
+                usdt_info = coin_info
+                break
+
+        usdt_wallet = _safe_float(usdt_info.get("walletBalance"))
+        usdt_equity = _safe_float(usdt_info.get("equity"))
+        usdt_position_im = _safe_float(usdt_info.get("totalPositionIM"))
+        usdt_order_im = _safe_float(usdt_info.get("totalOrderIM"))
+        usdt_locked = _safe_float(usdt_info.get("locked"))
+        usdt_upnl = _safe_float(usdt_info.get("unrealisedPnl"))
+
+        # Доступно для ордеров = кошелёк - маржа позиций - маржа ордеров - заблок.
+        usdt_available = usdt_wallet - usdt_position_im - usdt_order_im - usdt_locked
+
+        return {
+            "total": usdt_wallet,
+            "available": usdt_available,
+            "equity": usdt_equity,
+            "unrealised_pnl": usdt_upnl,
+            # Для лога
+            "usdt_wallet": usdt_wallet,
+            "usdt_available": usdt_available,
+        }
 
     except Exception as e:
+        # Ошибка 10010 = Unmatched IP (ключ привязан к другому IP, например при VPN) — пробросить для fallback
+        if "10010" in str(e):
+            logger.warning("[BYBIT] Unmatched IP (10010) — пробуем второй ключ")
+            raise
         logger.error(f"[BYBIT] Ошибка get_wallet_balance: {e}", exc_info=True)
         return None
 
