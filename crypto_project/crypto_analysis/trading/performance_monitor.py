@@ -294,9 +294,9 @@ def save_performance_snapshot(currency: str, regime: str | None = None) -> Perfo
     stats_30d = get_period_stats(currency, days=30)
     rolling = get_rolling_stats(currency, last_n=ROLLING_WINDOW)
 
-    # Degradation score (усреднённый по горизонтам)
+    # Degradation score (только 24h — 1h убран из системы)
     deg_scores = []
-    for horizon in ["1h", "24h"]:
+    for horizon in ["24h"]:
         result = compute_degradation_score(currency, horizon)
         deg_scores.append(result["degradation_score"])
     avg_deg = np.mean(deg_scores) if deg_scores else 0
@@ -355,7 +355,7 @@ def check_all_models(
     alerts = []
 
     for currency in currencies:
-        for horizon in ["1h", "24h"]:
+        for horizon in ["24h"]:  # только 24h (1h убран из системы)
             regime_changed = regime_changes.get(currency, False)
             result = compute_degradation_score(currency, horizon, regime_changed)
             save_health_snapshot(currency, horizon, result)

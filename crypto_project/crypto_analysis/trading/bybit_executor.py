@@ -274,6 +274,11 @@ def place_market_order(
 
     except Exception as e:
         logger.error(f"[BYBIT] Исключение при выставлении ордера: {e}", exc_info=True)
+        if "10005" in str(e):
+            logger.error(
+                "[BYBIT] 10005 = нет прав на торговлю контрактами. "
+                "Bybit → API Management → твой ключ → включи «Contract» (или «Trade» для деривативов)."
+            )
         return None
 
 
@@ -444,11 +449,23 @@ def set_leverage(session, currency: str, leverage: int = 1) -> bool:
         elif result["retCode"] == 110043:
             # "Set leverage not modified" — уже установлено
             return True
+        elif result["retCode"] == 10005:
+            logger.warning(
+                "[BYBIT] set_leverage: нет прав (10005). "
+                "Включи «Contract» в настройках API-ключа на Bybit. Пробуем выставить ордер без смены плеча."
+            )
+            return False
         else:
             logger.warning(f"[BYBIT] Ошибка set_leverage: {result['retMsg']}")
             return False
     except Exception as e:
-        logger.error(f"[BYBIT] Ошибка set_leverage({symbol}): {e}")
+        if "10005" in str(e):
+            logger.warning(
+                "[BYBIT] set_leverage: нет прав (10005). "
+                "Включи «Contract» в настройках API-ключа. Пробуем ордер без смены плеча."
+            )
+        else:
+            logger.error(f"[BYBIT] Ошибка set_leverage({symbol}): {e}")
         return False
 
 
@@ -462,6 +479,7 @@ def open_position(
     sl_price: float,
     tp_price: float,
     order_size_usd: float = DEFAULT_ORDER_SIZE_USD,
+    leverage: int = 1,
 ) -> dict | None:
     """
     Полный цикл открытия позиции:
@@ -469,7 +487,7 @@ def open_position(
       2. Получить параметры инструмента
       3. Получить текущую цену
       4. Рассчитать qty
-      5. Установить плечо 1x
+      5. Установить плечо (leverage)
       6. Выставить ордер с SL/TP
 
     Returns:
@@ -499,8 +517,8 @@ def open_position(
     if not qty:
         return None
 
-    # 4. Плечо 1x (без маржинального плеча)
-    set_leverage(session, currency, leverage=1)
+    # 4. Плечо
+    set_leverage(session, currency, leverage=leverage)
 
     # 5. Ордер
     result = place_market_order(

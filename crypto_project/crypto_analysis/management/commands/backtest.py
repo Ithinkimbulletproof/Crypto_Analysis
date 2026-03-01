@@ -63,6 +63,11 @@ ADAPTIVE_TP_MULTIPLIERS = {
     "strong": 2.5,
     "very_strong": 3.0,
 }
+LEVERAGE_BY_STRENGTH = {
+    "weak": 1,
+    "strong": 2,
+    "very_strong": 5,
+}
 # Границы безопасности для адаптивных SL/TP
 ADAPTIVE_SL_MIN = 0.005   # 0.5%
 ADAPTIVE_SL_MAX = 0.05    # 5%
@@ -402,9 +407,11 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     else:  # SHORT
                         pnl_pct += funding_cost  # SHORT получает funding
                 
-                # Обновление баланса
+                # Плечо по силе сигнала: PnL в % цены умножаем на leverage для дохода на капитал
+                leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
+                pnl_effective = pnl_pct * leverage
                 trade_size = balance * POSITION_SIZE
-                balance += pnl_pct * trade_size
+                balance += pnl_effective * trade_size
                 
                 # Фактическое движение цены в направлении сигнала
                 if position == "LONG":
@@ -418,7 +425,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     "type": position,
                     "entry_price": entry_price,
                     "exit_price": exit_price,
-                    "pnl_pct": pnl_pct * 100,
+                    "pnl_pct": pnl_effective * 100,
                     "actual_move_pct": actual_move_pct,
                     "confidence": entry_confidence,
                     "signal_strength": entry_signal_strength,
@@ -437,7 +444,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 })
                 
                 # Cooldown после убыточной сделки
-                if pnl_pct < 0:
+                if pnl_effective < 0:
                     cooldown_until = i + COOLDOWN_AFTER_LOSS
                 
                 # Сброс счётчика последовательных сигналов
@@ -513,8 +520,10 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             else:
                 pnl_pct += funding_cost
         
+        leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
+        pnl_effective = pnl_pct * leverage
         trade_size = balance * POSITION_SIZE
-        balance += pnl_pct * trade_size
+        balance += pnl_effective * trade_size
         
         if position == "LONG":
             actual_move_pct = (exit_price - entry_price) / entry_price * 100
@@ -527,7 +536,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             "type": position,
             "entry_price": entry_price,
             "exit_price": exit_price,
-            "pnl_pct": pnl_pct * 100,
+            "pnl_pct": pnl_effective * 100,
             "actual_move_pct": actual_move_pct,
             "confidence": entry_confidence,
             "signal_strength": entry_signal_strength,
@@ -1153,8 +1162,10 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                     else:
                         pnl_pct += funding_cost
 
+                leverage = LEVERAGE_BY_STRENGTH.get(pos["signal_strength"], 1)
+                pnl_effective = pnl_pct * leverage
                 trade_size = pos["trade_size"]
-                balance += pnl_pct * trade_size
+                balance += pnl_effective * trade_size
 
                 if pos["type"] == "LONG":
                     actual_move = (exit_price - pos["entry_price"]) / pos["entry_price"] * 100
@@ -1168,7 +1179,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                     "type": pos["type"],
                     "entry_price": pos["entry_price"],
                     "exit_price": exit_price,
-                    "pnl_pct": pnl_pct * 100,
+                    "pnl_pct": pnl_effective * 100,
                     "actual_move_pct": actual_move,
                     "confidence": pos["confidence"],
                     "signal_strength": pos["signal_strength"],
@@ -1182,7 +1193,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                     "proba_short": row.get("proba_short", 0),
                     "hmm_state": int(row.get("hmm_state", -1)),
                 })
-                if pnl_pct < 0 and COOLDOWN_AFTER_LOSS > 0:
+                if pnl_effective < 0 and COOLDOWN_AFTER_LOSS > 0:
                     cooldown_until_i = date_i + COOLDOWN_AFTER_LOSS
             else:
                 still_open.append(pos)

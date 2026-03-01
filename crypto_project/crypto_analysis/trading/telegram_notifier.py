@@ -304,6 +304,18 @@ def notify_heartbeat(
 # 6. Периодический отчёт (каждые 6ч / при старте)
 # ============================================================
 
+def notify_bybit_both_keys_failed(errors: list) -> bool:
+    """Уведомление: оба API-ключа Bybit не прошли, алгоритм останавливается."""
+    text = (
+        "🛑 <b>Bybit: оба ключа не прошли</b>\n\n"
+        "Подключение к бирже недоступно. Алгоритм остановлен.\n\n"
+        "<b>Причины:</b>\n"
+    )
+    for err in (errors or [])[:5]:
+        text += f"  • {err}\n"
+    return send_message(text)
+
+
 def notify_status_report(
     balance_usdt: float,
     balance_available: float,

@@ -19,6 +19,7 @@ from crypto_analysis.management.commands.backtest import (
     MIN_STRENGTH_FOR_24H,
     MIN_STRENGTH_FOR_SHORT_24H,
     BACKTEST_FILTERS,
+    LEVERAGE_BY_STRENGTH,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,154 @@ FUNDING_RATE = 0.0001
 FUNDING_INTERVAL_HOURS = 8
 
 HEARTBEAT_INTERVAL_HOURS = 6
+
+ATTEMPTS_CSV = os.path.join(PREDICTIONS_DIR, "prediction_attempts.csv")
+
+
+def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_bars=36):
+    """Simulate one position through price bars until SL/TP/TIMEOUT."""
+    for i in range(min(max_bars, len(bars_df))):
+        bar = bars_df.iloc[i]
+        if direction == "LONG":
+            if bar["low_price"] <= sl_price:
+                pnl = (sl_price - entry_price) / entry_price * 100
+                return {"outcome": "SL", "virtual_pnl": pnl, "bars_held": i + 1}
+            if bar["high_price"] >= tp_price:
+                pnl = (tp_price - entry_price) / entry_price * 100
+                return {"outcome": "TP", "virtual_pnl": pnl, "bars_held": i + 1}
+        else:
+            if bar["high_price"] >= sl_price:
+                pnl = (entry_price - sl_price) / entry_price * 100
+                return {"outcome": "SL", "virtual_pnl": pnl, "bars_held": i + 1}
+            if bar["low_price"] <= tp_price:
+                pnl = (entry_price - tp_price) / entry_price * 100
+                return {"outcome": "TP", "virtual_pnl": pnl, "bars_held": i + 1}
+
+    last_idx = min(max_bars, len(bars_df)) - 1
+    if last_idx < 0:
+        return None
+    exit_price = float(bars_df["close_price"].iloc[last_idx])
+    if direction == "LONG":
+        pnl = (exit_price - entry_price) / entry_price * 100
+    else:
+        pnl = (entry_price - exit_price) / entry_price * 100
+    return {"outcome": "TIMEOUT", "virtual_pnl": pnl, "bars_held": last_idx + 1}
+
+
+def _save_prediction_attempts(attempts):
+    """Добавить новые попытки в CSV: читаем файл, дописываем строки, сохраняем целиком."""
+    if not attempts:
+        return
+    os.makedirs(PREDICTIONS_DIR, exist_ok=True)
+    df_new = pd.DataFrame(attempts)
+    if os.path.exists(ATTEMPTS_CSV) and os.path.getsize(ATTEMPTS_CSV) > 0:
+        try:
+            df_old = pd.read_csv(ATTEMPTS_CSV)
+            df_combined = pd.concat([df_old, df_new], ignore_index=True)
+        except Exception:
+            df_combined = df_new
+    else:
+        df_combined = df_new
+    df_combined.to_csv(ATTEMPTS_CSV, index=False)
+
+
+def _validate_old_attempts():
+    """Validate unvalidated attempts older than 36h using actual prices. Returns count."""
+    if not os.path.exists(ATTEMPTS_CSV):
+        return 0
+    try:
+        df = pd.read_csv(ATTEMPTS_CSV)
+    except Exception:
+        return 0
+    if df.empty:
+        return 0
+
+    df["created_at"] = pd.to_datetime(df["created_at"])
+    now = pd.Timestamp.now()
+    cutoff = now - pd.Timedelta(hours=36)
+
+    needs_validation = df["validated_at"].isna() & (df["created_at"] <= cutoff)
+    if not needs_validation.any():
+        return 0
+
+    validated_count = 0
+    for idx in df[needs_validation].index:
+        row = df.loc[idx]
+        currency = row["currency"]
+        data_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
+        if not os.path.exists(data_file):
+            continue
+        try:
+            history = pd.read_csv(data_file)
+            if np.issubdtype(history["date"].dtype, np.number):
+                history["date"] = pd.to_datetime(history["date"], unit="s")
+            else:
+                history["date"] = pd.to_datetime(history["date"])
+        except Exception:
+            continue
+
+        future_bars = history[history["date"] > row["created_at"]].reset_index(drop=True)
+        if len(future_bars) < 1:
+            continue
+
+        max_bars = MAX_HOLDING_PERIODS.get(row["horizon"], 36)
+        result = _simulate_position(
+            direction=row["signal"],
+            entry_price=float(row["entry_price"]),
+            sl_price=float(row["sl_price"]),
+            tp_price=float(row["tp_price"]),
+            bars_df=future_bars,
+            max_bars=max_bars,
+        )
+        if result:
+            df.at[idx, "validated_at"] = now.isoformat()
+            df.at[idx, "outcome"] = result["outcome"]
+            df.at[idx, "virtual_pnl"] = round(result["virtual_pnl"], 4)
+            df.at[idx, "bars_held"] = result["bars_held"]
+            validated_count += 1
+
+    if validated_count > 0:
+        df.to_csv(ATTEMPTS_CSV, index=False)
+    return validated_count
+
+
+def _log_threshold_analysis():
+    """Log threshold analysis table for validated prediction attempts."""
+    if not os.path.exists(ATTEMPTS_CSV):
+        return
+    try:
+        df = pd.read_csv(ATTEMPTS_CSV)
+    except Exception:
+        return
+
+    validated = df[df["outcome"].notna() & (df["outcome"] != "")]
+    if validated.empty:
+        return
+
+    logger.info("\n📊 Анализ порогов (провалидировано: %d)", len(validated))
+    logger.info("  %-10s %-8s %-5s %-5s %-5s %-8s %-10s",
+                "Порог", "Входов", "TP", "SL", "TO", "WR%", "Avg PnL")
+    logger.info("  " + "-" * 51)
+
+    for threshold in [0.35, 0.40, 0.45, 0.50]:
+        subset = validated[validated["confidence"] >= threshold]
+        if subset.empty:
+            logger.info("  %-10.2f 0", threshold)
+            continue
+        n = len(subset)
+        tp = int((subset["outcome"] == "TP").sum())
+        sl = int((subset["outcome"] == "SL").sum())
+        to = int((subset["outcome"] == "TIMEOUT").sum())
+        wr = tp / n * 100
+        avg_pnl = subset["virtual_pnl"].mean()
+        logger.info("  %-10.2f %-8d %-5d %-5d %-5d %-8.1f %+.2f%%",
+                    threshold, n, tp, sl, to, wr, avg_pnl)
+
+    logger.info("")
+
+
+class BybitUnavailableError(Exception):
+    """Оба ключа Bybit не прошли — нужна остановка цикла."""
 
 
 def _test_bybit_connection() -> dict:
@@ -121,6 +270,8 @@ def _get_model_health() -> dict | None:
         seen = set()
         result = {}
         for h in healths:
+            if h.horizon != "24h":
+                continue  # только 24h (1h убран из системы)
             key = (h.currency, h.horizon)
             if key in seen:
                 continue
@@ -324,7 +475,7 @@ class Command(BaseCommand):
         interval = options.get('interval', 3600)
         loop_start = time.time()
         cycle_count = 0
-        last_heartbeat = 0  # чтобы при старте сразу отправить
+        last_heartbeat = time.time()  # первый отчёт через 6 часов
 
         # Корректное завершение по Ctrl+C
         stop_flag = [False]
@@ -340,11 +491,18 @@ class Command(BaseCommand):
         logger.info(f"🔄 Запуск в режиме LOOP (интервал {interval}с = {interval/3600:.1f}ч)")
         logger.info("=" * 60)
 
-        # Сначала проверяем Bybit и кэшируем рабочую сессию — тогда стартовый отчёт получит реальный баланс
+        # Сначала проверяем Bybit и кэшируем рабочую сессию
         bybit_test = _test_bybit_connection()
-        if bybit_test["ok"]:
-            from crypto_analysis.trading.bybit_executor import set_working_session
-            set_working_session(bybit_test["session"])
+        if not bybit_test["ok"]:
+            try:
+                from crypto_analysis.trading.telegram_notifier import notify_bybit_both_keys_failed
+                notify_bybit_both_keys_failed(bybit_test.get("errors", []))
+            except Exception as e:
+                logger.error(f"Не удалось отправить уведомление в Telegram: {e}")
+            logger.error("Bybit недоступен (оба ключа не прошли). Остановка.")
+            return
+        from crypto_analysis.trading.bybit_executor import set_working_session
+        set_working_session(bybit_test["session"])
         _send_status_report(cycle_count=0, uptime_hours=0, is_startup=True)
 
         while not stop_flag[0]:
@@ -357,6 +515,9 @@ class Command(BaseCommand):
 
             try:
                 self._run_once(options)
+            except BybitUnavailableError:
+                logger.error("Bybit недоступен (оба ключа не прошли). Остановка.")
+                stop_flag[0] = True
             except Exception as e:
                 logger.error(f"Ошибка в цикле #{cycle_count}: {e}", exc_info=True)
 
@@ -410,6 +571,13 @@ class Command(BaseCommand):
                 logger.error(f"  ❌ Bybit: {err}")
             if not dry_run:
                 logger.error("  ⚠️  Bybit не доступен — ордера не будут выставлены!")
+            if options.get("loop"):
+                try:
+                    from crypto_analysis.trading.telegram_notifier import notify_bybit_both_keys_failed
+                    notify_bybit_both_keys_failed(bybit_test.get("errors", []))
+                except Exception as e:
+                    logger.error(f"Не удалось отправить уведомление в Telegram: {e}")
+                raise BybitUnavailableError()
 
         tg_test = _test_telegram_connection()
         if tg_test["ok"]:
@@ -454,6 +622,14 @@ class Command(BaseCommand):
                 logger.warning(f"prepare_data завершился с ошибкой: {e}. Используем имеющиеся данные.")
         else:
             logger.info("[1/5] Пропуск prepare_data (--no-prepare).")
+
+        try:
+            validated = _validate_old_attempts()
+            if validated:
+                logger.info(f"  Провалидировано предиктов: {validated}")
+            _log_threshold_analysis()
+        except Exception as e:
+            logger.debug(f"Валидация предиктов: {e}")
 
         # ============================================================
         # Phase 2: Проверка и закрытие открытых позиций
@@ -525,6 +701,8 @@ class Command(BaseCommand):
         logger.info("\n[4/5] Сигналы по портфелю\n")
 
         signals_to_execute = []
+        prediction_attempts = []
+        executed_orders = set()
 
         for currency in currencies:
             try:
@@ -539,6 +717,14 @@ class Command(BaseCommand):
                     continue
 
                 window = df_unified.tail(DEFAULT_LOOKBACK)
+
+                current_regime = "unknown"
+                try:
+                    from crypto_analysis.trading.regime_detector import get_current_regime
+                    if len(df_unified) >= 50:
+                        current_regime = get_current_regime(df_unified)
+                except Exception:
+                    pass
 
                 precomputed_adx = None
                 if 'high_price' in df_unified.columns and 'low_price' in df_unified.columns and len(df_unified) >= 20:
@@ -637,8 +823,30 @@ class Command(BaseCommand):
                             "adx_value": adx_value,
                             "atr_value": atr_value,
                             "pred": res,
+                            "regime": current_regime,
                         })
                     logger.info("")
+
+                    prediction_attempts.append({
+                        "created_at": pd.Timestamp.now().isoformat(),
+                        "currency": currency,
+                        "horizon": horizon,
+                        "signal": signal_val,
+                        "confidence": confidence,
+                        "adaptive_threshold": res.get("adaptive_threshold", ""),
+                        "signal_strength": signal_strength,
+                        "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
+                        "entry_price": current_price,
+                        "sl_price": sl_price,
+                        "tp_price": tp_price,
+                        "passed_filters": 0 if skip_reason else 1,
+                        "skip_reason": skip_reason or "",
+                        "order_placed": 0,
+                        "validated_at": "",
+                        "outcome": "",
+                        "virtual_pnl": "",
+                        "bars_held": "",
+                    })
 
                 df_pred = pd.DataFrame([{"currency": currency, "horizon": h, **r} for h, r in results.items()])
                 df_pred.to_csv(os.path.join(PREDICTIONS_DIR, f"predictions_{currency}.csv"), index=False)
@@ -672,18 +880,21 @@ class Command(BaseCommand):
                 for sig in signals_to_execute:
                     logger.info(f"\n  📤 Выставление ордера: {sig['signal']} {sig['currency']}...")
 
+                    leverage = LEVERAGE_BY_STRENGTH.get(sig["signal_strength"], 1)
                     bybit_result = bybit_open_position(
                         currency=sig["currency"],
                         direction=sig["signal"],
                         sl_price=sig["sl_price"],
                         tp_price=sig["tp_price"],
                         order_size_usd=ORDER_SIZE_USD,
+                        leverage=leverage,
                     )
 
                     if bybit_result:
                         actual_entry = bybit_result.get("entry_price", sig["current_price"])
                         actual_qty = bybit_result.get("qty", "?")
                         order_id = bybit_result.get("order_id", "?")
+                        executed_orders.add((sig["currency"], sig["horizon"]))
 
                         logger.info(f"  ✅ Ордер выставлен: {sig['signal']} {sig['currency']} "
                                     f"@ {actual_entry} qty={actual_qty} "
@@ -705,7 +916,7 @@ class Command(BaseCommand):
                                 tp_price=sig["tp_price"],
                                 sl_percent=sig["sl_pct"],
                                 tp_percent=sig["tp_pct"],
-                                market_regime="unknown",
+                                market_regime=sig.get("regime", "unknown"),
                                 atr_at_entry=sig["atr_value"] or 0,
                                 volatility_at_entry=0,
                                 is_paper=False,
@@ -729,7 +940,7 @@ class Command(BaseCommand):
                                 order_size_usd=ORDER_SIZE_USD,
                                 order_id=order_id,
                                 adx_value=sig["adx_value"],
-                                regime="unknown",
+                                regime=sig.get("regime", "unknown"),
                             )
                         except Exception as e:
                             logger.error(f"  Ошибка Telegram: {e}")
@@ -748,6 +959,13 @@ class Command(BaseCommand):
                             pass
 
                 logger.info(f"\n  📊 Итого выставлено ордеров: {opened_count} из {len(signals_to_execute)}")
+
+        for attempt in prediction_attempts:
+            if (attempt["currency"], attempt["horizon"]) in executed_orders:
+                attempt["order_placed"] = 1
+        _save_prediction_attempts(prediction_attempts)
+        if prediction_attempts:
+            logger.info(f"  Записано попыток предиктов: {len(prediction_attempts)}")
 
         total_time = time.time() - start_time
         logger.info(f"\n✅ Завершено за {total_time:.1f}с")
