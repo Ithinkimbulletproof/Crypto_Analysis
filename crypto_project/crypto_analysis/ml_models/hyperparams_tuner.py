@@ -73,42 +73,93 @@ def load_best_params(filename):
 
 
 def load_and_preprocess_data_by_currency():
+    """
+    Загрузить данные для обучения по всем доступным валютам.
+    Список валют фильтруется по CRYPTOPAIRS из .env (как в prepare_data/live_monitor/backtest),
+    чтобы не обучать лишние монеты.
+    """
     data_by_currency = {}
+
+    # Разбираем CRYPTOPAIRS из окружения: формат BTC/USDT,SOL/USDT,...
+    env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
+    allowed_series = set()
+    allowed_underscore = set()
+    if env_pairs:
+        for s in env_pairs.split(","):
+            s = s.strip()
+            if not s:
+                continue
+            allowed_series.add(s)  # формат с "/"
+            allowed_underscore.add(s.replace("/", "_"))  # формат с "_"
+
     for filename in os.listdir(DATA_DIR):
         if filename.startswith("processed_data_") and filename.endswith(".csv"):
             currency = filename[len("processed_data_") : -len(".csv")]
             processed_file = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
-            if os.path.exists(processed_file):
-                df_processed = pd.read_csv(processed_file, low_memory=False)
+            if not os.path.exists(processed_file):
+                continue
 
-                if np.issubdtype(df_processed["date"].dtype, np.number):
-                    df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
-                else:
-                    df_processed["date"] = pd.to_datetime(df_processed["date"])
+            df_processed = pd.read_csv(processed_file, low_memory=False)
 
-                df_processed.sort_values("date", inplace=True)
-                current_currency = df_processed['series'].iloc[0] if 'series' in df_processed.columns else currency
-                data_by_currency[current_currency] = {
-                    "unified": df_processed,
-                    "processed": df_processed,
-                }
+            if np.issubdtype(df_processed["date"].dtype, np.number):
+                df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
+            else:
+                df_processed["date"] = pd.to_datetime(df_processed["date"])
+
+            df_processed.sort_values("date", inplace=True)
+            current_currency = (
+                df_processed["series"].iloc[0]
+                if "series" in df_processed.columns
+                else currency
+            )
+
+            # Фильтрация по CRYPTOPAIRS, если заданы
+            if allowed_series:
+                cur_series = str(current_currency)
+                cur_underscore = cur_series.replace("/", "_")
+                if (cur_series not in allowed_series) and (
+                    cur_underscore not in allowed_underscore
+                ):
+                    continue
+
+            data_by_currency[current_currency] = {
+                "unified": df_processed,
+                "processed": df_processed,
+            }
+
         elif filename.startswith("unified_data_") and filename.endswith(".csv"):
             currency = filename[len("unified_data_") : -len(".csv")]
             unified_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
-            if os.path.exists(unified_file):
-                df_unified = pd.read_csv(unified_file, low_memory=False)
-                if np.issubdtype(df_unified["date"].dtype, np.number):
-                    df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
-                else:
-                    df_unified["date"] = pd.to_datetime(df_unified["date"])
-                df_unified.sort_values("date", inplace=True)
-                
-                current_currency = df_unified['series'].iloc[0] if 'series' in df_unified.columns else currency
+            if not os.path.exists(unified_file):
+                continue
 
-                if current_currency in data_by_currency:
-                    data_by_currency[current_currency]["unified"] = df_unified
-                else:
-                    data_by_currency[current_currency] = {"unified": df_unified}
+            df_unified = pd.read_csv(unified_file, low_memory=False)
+            if np.issubdtype(df_unified["date"].dtype, np.number):
+                df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
+            else:
+                df_unified["date"] = pd.to_datetime(df_unified["date"])
+            df_unified.sort_values("date", inplace=True)
+
+            current_currency = (
+                df_unified["series"].iloc[0]
+                if "series" in df_unified.columns
+                else currency
+            )
+
+            # Фильтрация по CRYPTOPAIRS, если заданы
+            if allowed_series:
+                cur_series = str(current_currency)
+                cur_underscore = cur_series.replace("/", "_")
+                if (cur_series not in allowed_series) and (
+                    cur_underscore not in allowed_underscore
+                ):
+                    continue
+
+            if current_currency in data_by_currency:
+                data_by_currency[current_currency]["unified"] = df_unified
+            else:
+                data_by_currency[current_currency] = {"unified": df_unified}
+
     return data_by_currency
 
 

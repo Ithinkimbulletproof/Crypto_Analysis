@@ -44,10 +44,22 @@ MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 # Каждый ключ — currency, внутри — dict по horizon с параметрами:
 #   hmm_states: list допустимых HMM-режимов (None = все кроме заблокированных)
 #   min_adx: минимальный ADX для входа (None = нет ограничения)
+#
+# Список монет берём из CRYPTOPAIRS (как в live_monitor/prepare_data),
+# с безопасным fallback на BTC/SOL/XRP, если переменная не задана.
+_env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
+if _env_pairs:
+    _bt_currencies = [
+        s.strip().replace("/", "_")
+        for s in _env_pairs.split(",")
+        if s.strip()
+    ]
+else:
+    _bt_currencies = ["BTC_USDT", "SOL_USDT", "XRP_USDT"]
+
 BACKTEST_FILTERS = {
-    "BTC_USDT": {"24h": {}},
-    "SOL_USDT": {"24h": {}},
-    "XRP_USDT": {"24h": {}},
+    cur: {"24h": {}}
+    for cur in _bt_currencies
 }
 
 
@@ -73,6 +85,69 @@ ADAPTIVE_SL_MIN = 0.005   # 0.5%
 ADAPTIVE_SL_MAX = 0.05    # 5%
 ADAPTIVE_TP_MIN = 0.003   # 0.3%
 ADAPTIVE_TP_MAX = 0.08    # 8%
+
+# --- Trailing Stop (мягкая версия, активация при 100% TP) ---
+TRAILING_ACTIVATION = 1.0
+TRAILING_LOCK_RATIO = 0.50
+TRAILING_LOCK_150 = 0.60
+TRAILING_LOCK_200 = 0.70
+
+# --- Funding Rate Farming (delta-neutral) ---
+FUNDING_FARM_THRESHOLD = 0.0005   # 0.05%
+FUNDING_FARM_SIZE_USD = 10.0
+FUNDING_FARM_FEE = TAKER_FEE * 4  # 4 ноги (открытие+закрытие спот+фьючерс)
+
+# --- Grid Trading (боковик) ---
+GRID_NUM_LEVELS = 8
+GRID_ORDER_SIZE_USD = 3.0
+GRID_FEE_PER_FILL = MAKER_FEE * 2
+GRID_BB_WINDOW = 20
+
+
+# =====================================================================
+# Вспомогательные функции для новых инструментов
+# =====================================================================
+
+def _trailing_sl(pos_type, entry_price, tp_pct, extreme_price, current_sl):
+    """Вычислить новый trailing SL на основе максимума/минимума цены."""
+    if tp_pct <= 0:
+        return current_sl
+    if pos_type == "LONG":
+        progress = (extreme_price - entry_price) / entry_price / tp_pct
+    else:
+        progress = (entry_price - extreme_price) / entry_price / tp_pct
+
+    if progress < TRAILING_ACTIVATION:
+        return current_sl
+
+    if progress >= 2.0:
+        lock = TRAILING_LOCK_200
+    elif progress >= 1.5:
+        lock = TRAILING_LOCK_150
+    else:
+        lock = TRAILING_LOCK_RATIO
+
+    if pos_type == "LONG":
+        new_sl = entry_price + lock * (extreme_price - entry_price)
+        return max(current_sl, new_sl)
+    else:
+        new_sl = entry_price - lock * (entry_price - extreme_price)
+        return min(current_sl, new_sl)
+
+
+def _estimate_funding_rates(close_prices):
+    """Оценить исторические funding rates из ценовой динамики.
+    Положительный momentum → положительный funding (лонги платят шортам)."""
+    returns_8 = close_prices.pct_change(8)
+    estimated = returns_8 * 0.1
+    return estimated.clip(-0.003, 0.003).fillna(0)
+
+
+def _compute_bb(close_prices, window=GRID_BB_WINDOW):
+    """Вычислить Bollinger Bands для grid trading."""
+    mid = close_prices.rolling(window).mean()
+    std = close_prices.rolling(window).std()
+    return mid - 2 * std, mid + 2 * std
 
 
 def run_single_backtest(currency, horizon, lookback, verbose=False):
@@ -110,6 +185,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     max_holding_period = MAX_HOLDING_PERIODS.get(horizon, 24)
     balance = 1.0
     position = None
+    trailing_active = False
     entry_price = 0
     entry_idx = 0
     trades = []
@@ -302,6 +378,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
 
             if signal in ["LONG", "SHORT"]:
                 position = signal
+                trailing_active = False
                 # Комиссия при входе (maker для лимитных, taker для рыночных)
                 entry_fee = MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
                 entry_price = current_price * (1 + DEFAULT_SLIPPAGE if signal == "LONG" else 1 - DEFAULT_SLIPPAGE)
@@ -347,30 +424,33 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             candle_high = history["high_price"].iloc[i]
             candle_low = history["low_price"].iloc[i]
 
-            # Трейлинг стоп ОТКЛЮЧЁН:
-            # На таймфрейме 24h (дневные свечи) подтяжка SL к безубытку при 50% до TP
-            # приводит к массовому закрытию по SL после нормальных откатов.
-            # Средний выигрыш падает с +2.23% до +0.89%, 96% сделок закрываются по SL.
-            # Для крипто-фьючерсов с высокой волатильностью фиксированный SL/TP лучше.
+            # --- Trailing Stop: обновляем SL если trailing активен ---
+            if trailing_active:
+                extreme = candle_high if position == "LONG" else candle_low
+                stop_loss_price = _trailing_sl(
+                    position, entry_price, take_profit_pct, extreme, stop_loss_price,
+                )
 
             if position == "LONG":
                 if candle_low <= stop_loss_price:
                     should_close = True
-                    exit_reason = "SL"
+                    exit_reason = "TRAILING" if trailing_active else "SL"
                     exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
-                elif candle_high >= take_profit_price:
-                    should_close = True
-                    exit_reason = "TP"
-                    exit_price = take_profit_price * (1 - DEFAULT_SLIPPAGE)
+                elif not trailing_active and candle_high >= take_profit_price:
+                    trailing_active = True
+                    stop_loss_price = _trailing_sl(
+                        position, entry_price, take_profit_pct, candle_high, stop_loss_price,
+                    )
             else:  # SHORT
                 if candle_high >= stop_loss_price:
                     should_close = True
-                    exit_reason = "SL"
+                    exit_reason = "TRAILING" if trailing_active else "SL"
                     exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
-                elif candle_low <= take_profit_price:
-                    should_close = True
-                    exit_reason = "TP"
-                    exit_price = take_profit_price * (1 + DEFAULT_SLIPPAGE)
+                elif not trailing_active and candle_low <= take_profit_price:
+                    trailing_active = True
+                    stop_loss_price = _trailing_sl(
+                        position, entry_price, take_profit_pct, candle_low, stop_loss_price,
+                    )
             
             # Если максимальное время истекло, закрываем по текущей цене (таймаут)
             if not should_close and bars_held >= max_holding_period:
@@ -379,8 +459,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 exit_price = current_price * (1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE)
             
             if should_close:
-                # Комиссия при выходе (обычно taker при закрытии по SL/TP, но можно и maker)
-                exit_fee = TAKER_FEE if exit_reason in ["SL", "TP"] else (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE)
+                exit_fee = TAKER_FEE if exit_reason in ("SL", "TP", "TRAILING") else (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE)
                 
                 # Расчет P&L
                 if position == "LONG":
@@ -450,6 +529,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 # Сброс счётчика последовательных сигналов
                 last_signals = []
                 position = None
+                trailing_active = False
             
             i += 1
         
@@ -467,26 +547,33 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             check_low = history["low_price"].iloc[exit_idx]
             check_close = history["close_price"].iloc[exit_idx]
 
+            if trailing_active:
+                extreme = check_high if position == "LONG" else check_low
+                stop_loss_price = _trailing_sl(
+                    position, entry_price, take_profit_pct, extreme, stop_loss_price,
+                )
+
             if position == "LONG":
                 if check_low <= stop_loss_price:
-                    exit_reason = "SL"
+                    exit_reason = "TRAILING" if trailing_active else "SL"
                     exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
                     break
-                elif check_high >= take_profit_price:
-                    exit_reason = "TP"
-                    exit_price = take_profit_price * (1 - DEFAULT_SLIPPAGE)
-                    break
+                elif not trailing_active and check_high >= take_profit_price:
+                    trailing_active = True
+                    stop_loss_price = _trailing_sl(
+                        position, entry_price, take_profit_pct, check_high, stop_loss_price,
+                    )
             else:  # SHORT
                 if check_high >= stop_loss_price:
-                    exit_reason = "SL"
+                    exit_reason = "TRAILING" if trailing_active else "SL"
                     exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
                     break
-                elif check_low <= take_profit_price:
-                    exit_reason = "TP"
-                    exit_price = take_profit_price * (1 + DEFAULT_SLIPPAGE)
-                    break
+                elif not trailing_active and check_low <= take_profit_price:
+                    trailing_active = True
+                    stop_loss_price = _trailing_sl(
+                        position, entry_price, take_profit_pct, check_low, stop_loss_price,
+                    )
 
-            # Если достигли максимального времени удержания
             if exit_idx - entry_idx >= max_holding_period:
                 exit_price = check_close * (1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE)
                 break
@@ -499,7 +586,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             exit_price = history["close_price"].iloc[exit_idx] * (1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE)
         
         # Комиссия при выходе
-        exit_fee = TAKER_FEE if exit_reason in ["SL", "TP"] else (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE)
+        exit_fee = TAKER_FEE if exit_reason in ("SL", "TP", "TRAILING") else (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE)
         
         if position == "LONG":
             pnl_pct = (exit_price - entry_price) / entry_price
@@ -554,6 +641,94 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             "hmm_state": entry_hmm_state if 'entry_hmm_state' in dir() else -1,
         })
 
+    # =====================================================================
+    # Параллельные стратегии: Funding Rate Farming + Grid Trading
+    # =====================================================================
+    close_prices = history["close_price"]
+
+    # --- Funding Rate Farming ---
+    funding_csv = os.path.join("data_exports", f"funding_rate_{currency}.csv")
+    if os.path.exists(funding_csv):
+        fr_df = pd.read_csv(funding_csv)
+        estimated_funding = pd.Series(fr_df["fundingRate"].values, index=range(len(fr_df)))
+        if len(estimated_funding) < len(history):
+            estimated_funding = estimated_funding.reindex(range(len(history))).fillna(0)
+    else:
+        estimated_funding = _estimate_funding_rates(close_prices)
+
+    funding_trades = []
+    funding_total_pnl = 0.0
+    settlement_interval = FUNDING_INTERVAL_HOURS
+    for fi in range(lookback, len(history)):
+        bar_hour = fi % settlement_interval
+        if bar_hour != 0:
+            continue
+        rate = estimated_funding.iloc[fi] if fi < len(estimated_funding) else 0
+        if abs(rate) > FUNDING_FARM_THRESHOLD:
+            gross = abs(rate) * FUNDING_FARM_SIZE_USD
+            net = gross - FUNDING_FARM_FEE * FUNDING_FARM_SIZE_USD
+            if net > 0:
+                funding_trades.append({
+                    "time": history["date"].iloc[fi],
+                    "rate": rate,
+                    "pnl": net,
+                })
+                funding_total_pnl += net
+
+    # --- Grid Trading ---
+    bb_lower, bb_upper = _compute_bb(close_prices, GRID_BB_WINDOW)
+    hmm_states = signals_df["hmm_state"] if "hmm_state" in signals_df.columns else pd.Series([-1] * len(signals_df))
+
+    grid_trades = []
+    grid_total_pnl = 0.0
+    grid_active = False
+    grid_levels = []
+    grid_fills = {}
+
+    for gi in range(lookback, len(history)):
+        hmm_st = int(hmm_states.iloc[gi]) if gi < len(hmm_states) else -1
+        bbl = bb_lower.iloc[gi] if gi < len(bb_lower) else np.nan
+        bbu = bb_upper.iloc[gi] if gi < len(bb_upper) else np.nan
+        c_high = history["high_price"].iloc[gi]
+        c_low = history["low_price"].iloc[gi]
+        c_close = close_prices.iloc[gi]
+
+        if hmm_st == 0 and not pd.isna(bbl) and not pd.isna(bbu) and bbu > bbl:
+            if not grid_active:
+                grid_active = True
+                step = (bbu - bbl) / (GRID_NUM_LEVELS + 1)
+                grid_levels = [bbl + step * (k + 1) for k in range(GRID_NUM_LEVELS)]
+                grid_fills = {lvl: False for lvl in grid_levels}
+
+            for lvl in grid_levels:
+                if not grid_fills.get(lvl, False) and c_low <= lvl:
+                    grid_fills[lvl] = True
+                elif grid_fills.get(lvl, False) and c_high >= lvl + (bbu - bbl) / (GRID_NUM_LEVELS + 1):
+                    pnl = (bbu - bbl) / (GRID_NUM_LEVELS + 1) / c_close * GRID_ORDER_SIZE_USD
+                    pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                    grid_trades.append({
+                        "time": history["date"].iloc[gi],
+                        "level": lvl,
+                        "pnl": pnl,
+                    })
+                    grid_total_pnl += pnl
+                    grid_fills[lvl] = False
+        else:
+            if grid_active:
+                for lvl, filled in grid_fills.items():
+                    if filled:
+                        pnl = (c_close - lvl) / c_close * GRID_ORDER_SIZE_USD
+                        pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                        grid_trades.append({
+                            "time": history["date"].iloc[gi],
+                            "level": lvl,
+                            "pnl": pnl,
+                        })
+                        grid_total_pnl += pnl
+                grid_active = False
+                grid_levels = []
+                grid_fills = {}
+
     # --- Статистика ---
     trades_df = pd.DataFrame(trades)
     equity_df = pd.DataFrame(equity_curve)
@@ -584,6 +759,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     # Статистика по причинам закрытия
     sl_trades = trades_df[trades_df["exit_reason"] == "SL"]
     tp_trades = trades_df[trades_df["exit_reason"] == "TP"]
+    trailing_trades = trades_df[trades_df["exit_reason"] == "TRAILING"]
     time_trades = trades_df[trades_df["exit_reason"] == "TIME"]
     
     logging.info(f"\n{'='*50}")
@@ -637,10 +813,13 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     timeout_avg_pnl = timeout_trades["pnl_pct"].mean() if len(timeout_trades) > 0 else 0
     timeout_winrate = (timeout_trades["pnl_pct"] > 0).mean() * 100 if len(timeout_trades) > 0 else 0
     
+    trailing_avg_pnl = trailing_trades["pnl_pct"].mean() if len(trailing_trades) > 0 else 0
+    trailing_winrate = (trailing_trades["pnl_pct"] > 0).mean() * 100 if len(trailing_trades) > 0 else 0
+
     logging.info(f"По причинам закрытия:")
-    logging.info(f"  SL:      {len(sl_trades):3d} ({len(sl_trades)/num_trades*100:5.1f}%), Avg PnL={sl_avg_pnl:+.2f}%")
-    logging.info(f"  TP:      {len(tp_trades):3d} ({len(tp_trades)/num_trades*100:5.1f}%), Avg PnL={tp_avg_pnl:+.2f}%")
-    logging.info(f"  TIMEOUT: {len(timeout_trades):3d} ({len(timeout_trades)/num_trades*100:5.1f}%), Avg PnL={timeout_avg_pnl:+.2f}%, WR={timeout_winrate:.1f}%")
+    logging.info(f"  SL:       {len(sl_trades):3d} ({len(sl_trades)/num_trades*100:5.1f}%), Avg PnL={sl_avg_pnl:+.2f}%")
+    logging.info(f"  TP→TRAIL: {len(trailing_trades):3d} ({len(trailing_trades)/num_trades*100:5.1f}%), Avg PnL={trailing_avg_pnl:+.2f}%, WR={trailing_winrate:.1f}%")
+    logging.info(f"  TIMEOUT:  {len(timeout_trades):3d} ({len(timeout_trades)/num_trades*100:5.1f}%), Avg PnL={timeout_avg_pnl:+.2f}%, WR={timeout_winrate:.1f}%")
     logging.info(f"")
     
     # Анализ TIMEOUT сделок — можно ли улучшить?
@@ -734,6 +913,20 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             )  # среди близких по PnL — больше сделок, затем PnL
             if best_adx[0] > 0:
                 logging.info(f"  💡 Лучшие результаты при ADX {best_adx[1]}")
+
+    # ==================================================================
+    # 💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ
+    # ==================================================================
+    signal_pnl = total_return
+    logging.info(f"\n{'='*50}")
+    logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ {currency} ({horizon})")
+    logging.info(f"{'='*50}")
+    logging.info(f"  Сигнальная стратегия PnL: {signal_pnl:+.2f}%")
+    logging.info(f"  Funding Rate Farming:     {funding_total_pnl:+.4f} USD ({len(funding_trades)} сборов)")
+    logging.info(f"  Grid Trading (боковик):   {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
+    combined_extra = funding_total_pnl + grid_total_pnl
+    logging.info(f"  Доп. доход (Funding+Grid): {combined_extra:+.4f} USD")
+    logging.info(f"{'='*50}")
 
     # ==================================================================
     # 🔬 ДИАГНОСТИКА: Подробный анализ просадок и качества сигналов
@@ -1123,20 +1316,33 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             exit_reason = None
             exit_price = None
 
+            # --- Trailing Stop: обновляем SL если trailing активен ---
+            if pos.get("trailing_active", False):
+                extreme = candle_high if pos["type"] == "LONG" else candle_low
+                pos["sl_price"] = _trailing_sl(
+                    pos["type"], pos["entry_price"], pos["tp_pct"], extreme, pos["sl_price"],
+                )
+
             if pos["type"] == "LONG":
                 if candle_low <= pos["sl_price"]:
-                    should_close, exit_reason = True, "SL"
+                    should_close = True
+                    exit_reason = "TRAILING" if pos.get("trailing_active") else "SL"
                     exit_price = pos["sl_price"] * (1 - DEFAULT_SLIPPAGE)
-                elif candle_high >= pos["tp_price"]:
-                    should_close, exit_reason = True, "TP"
-                    exit_price = pos["tp_price"] * (1 - DEFAULT_SLIPPAGE)
+                elif not pos.get("trailing_active") and candle_high >= pos["tp_price"]:
+                    pos["trailing_active"] = True
+                    pos["sl_price"] = _trailing_sl(
+                        pos["type"], pos["entry_price"], pos["tp_pct"], candle_high, pos["sl_price"],
+                    )
             else:
                 if candle_high >= pos["sl_price"]:
-                    should_close, exit_reason = True, "SL"
+                    should_close = True
+                    exit_reason = "TRAILING" if pos.get("trailing_active") else "SL"
                     exit_price = pos["sl_price"] * (1 + DEFAULT_SLIPPAGE)
-                elif candle_low <= pos["tp_price"]:
-                    should_close, exit_reason = True, "TP"
-                    exit_price = pos["tp_price"] * (1 + DEFAULT_SLIPPAGE)
+                elif not pos.get("trailing_active") and candle_low <= pos["tp_price"]:
+                    pos["trailing_active"] = True
+                    pos["sl_price"] = _trailing_sl(
+                        pos["type"], pos["entry_price"], pos["tp_pct"], candle_low, pos["sl_price"],
+                    )
 
             if not should_close and bars_held >= max_holding_period:
                 should_close, exit_reason = True, "TIMEOUT"
@@ -1145,7 +1351,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 )
 
             if should_close:
-                exit_fee = TAKER_FEE if exit_reason in ("SL", "TP") else (
+                exit_fee = TAKER_FEE if exit_reason in ("SL", "TP", "TRAILING") else (
                     MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
                 )
                 if pos["type"] == "LONG":
@@ -1316,9 +1522,85 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 "adx_value": best["adx_value"],
                 "row": best["row"],
                 "trade_size": trade_size,
+                "trailing_active": False,
             })
 
         equity_curve.append({"date": current_date, "balance": balance})
+
+    # =====================================================================
+    # Параллельные стратегии: Funding Rate Farming + Grid Trading (портфель)
+    # =====================================================================
+    port_funding_total = 0.0
+    port_funding_count = 0
+    port_grid_total = 0.0
+    port_grid_count = 0
+
+    for cur, cd in currency_data.items():
+        cp = cd["history"]["close_price"]
+
+        # --- Funding ---
+        funding_csv = os.path.join("data_exports", f"funding_rate_{cur}.csv")
+        if os.path.exists(funding_csv):
+            fr_df = pd.read_csv(funding_csv)
+            est_funding = pd.Series(fr_df["fundingRate"].values, index=range(len(fr_df)))
+            if len(est_funding) < len(cp):
+                est_funding = est_funding.reindex(range(len(cp))).fillna(0)
+        else:
+            est_funding = _estimate_funding_rates(cp)
+
+        for fi in range(len(cp)):
+            if fi % FUNDING_INTERVAL_HOURS != 0:
+                continue
+            rate = est_funding.iloc[fi] if fi < len(est_funding) else 0
+            if abs(rate) > FUNDING_FARM_THRESHOLD:
+                gross = abs(rate) * FUNDING_FARM_SIZE_USD
+                net = gross - FUNDING_FARM_FEE * FUNDING_FARM_SIZE_USD
+                if net > 0:
+                    port_funding_total += net
+                    port_funding_count += 1
+
+        # --- Grid ---
+        bbl, bbu = _compute_bb(cp, GRID_BB_WINDOW)
+        sigs = cd["signals"]
+        hmm_col = sigs["hmm_state"] if "hmm_state" in sigs.columns else pd.Series([-1] * len(sigs))
+
+        g_active = False
+        g_levels = []
+        g_fills = {}
+        for gi in range(len(cp)):
+            hst = int(hmm_col.iloc[gi]) if gi < len(hmm_col) else -1
+            bl = bbl.iloc[gi] if gi < len(bbl) else np.nan
+            bu = bbu.iloc[gi] if gi < len(bbu) else np.nan
+            ch = cd["history"]["high_price"].iloc[gi]
+            cl = cd["history"]["low_price"].iloc[gi]
+            cc = cp.iloc[gi]
+
+            if hst == 0 and not pd.isna(bl) and not pd.isna(bu) and bu > bl:
+                if not g_active:
+                    g_active = True
+                    step = (bu - bl) / (GRID_NUM_LEVELS + 1)
+                    g_levels = [bl + step * (k + 1) for k in range(GRID_NUM_LEVELS)]
+                    g_fills = {lvl: False for lvl in g_levels}
+                for lvl in g_levels:
+                    if not g_fills.get(lvl, False) and cl <= lvl:
+                        g_fills[lvl] = True
+                    elif g_fills.get(lvl, False) and ch >= lvl + (bu - bl) / (GRID_NUM_LEVELS + 1):
+                        pnl = (bu - bl) / (GRID_NUM_LEVELS + 1) / cc * GRID_ORDER_SIZE_USD
+                        pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                        port_grid_total += pnl
+                        port_grid_count += 1
+                        g_fills[lvl] = False
+            else:
+                if g_active:
+                    for lvl, filled in g_fills.items():
+                        if filled:
+                            pnl = (cc - lvl) / cc * GRID_ORDER_SIZE_USD
+                            pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                            port_grid_total += pnl
+                            port_grid_count += 1
+                    g_active = False
+                    g_levels = []
+                    g_fills = {}
 
     # ===================== Phase 4: Статистика ==========================
     trades_df = pd.DataFrame(trades)
@@ -1399,14 +1681,15 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
     # --- По причинам закрытия ---
     logging.info(f"\nПо причинам закрытия:")
-    for reason in ["SL", "TP", "TIMEOUT"]:
+    for reason in ["SL", "TRAILING", "TIMEOUT"]:
         rt = trades_df[trades_df["exit_reason"] == reason]
         if len(rt) == 0:
             continue
         r_pct = len(rt) / num_trades * 100
         r_avg = rt["pnl_pct"].mean()
         r_wr = (rt["pnl_pct"] > 0).mean() * 100
-        logging.info(f"  {reason:<8}: {len(rt):3d} ({r_pct:5.1f}%), Avg PnL={r_avg:+.2f}%, WR={r_wr:.1f}%")
+        label = "TP→TRAIL" if reason == "TRAILING" else reason
+        logging.info(f"  {label:<8}: {len(rt):3d} ({r_pct:5.1f}%), Avg PnL={r_avg:+.2f}%, WR={r_wr:.1f}%")
 
     # --- Помесячный PnL ---
     if "entry_time" in trades_df.columns:
@@ -1465,7 +1748,16 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                              f"{len(st_t)} сделок, WR={st_wr:.1f}%, "
                              f"Avg={st_avg:+.2f}%, Total={st_total:+.2f}%")
 
+    # --- Параллельные стратегии (портфель) ---
     logging.info(f"\n{'='*60}")
+    logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ (портфель)")
+    logging.info(f"{'='*60}")
+    logging.info(f"  Сигнальная стратегия PnL: {total_return:+.2f}%")
+    logging.info(f"  Funding Rate Farming:     {port_funding_total:+.4f} USD ({port_funding_count} сборов)")
+    logging.info(f"  Grid Trading (боковик):   {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
+    combined_extra = port_funding_total + port_grid_total
+    logging.info(f"  Доп. доход (Funding+Grid): {combined_extra:+.4f} USD")
+    logging.info(f"{'='*60}")
 
 
 class Command(BaseCommand):

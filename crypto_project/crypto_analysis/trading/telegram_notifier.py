@@ -111,6 +111,7 @@ def notify_order_placed(
     order_id: str,
     adx_value: float | None = None,
     regime: str | None = None,
+    leverage: int = 1,
 ) -> bool:
     """Уведомление: получен сигнал → выставлен ордер."""
     emoji = "🟢" if direction == "LONG" else "🔴"
@@ -133,6 +134,7 @@ def notify_order_placed(
         f"💰 <b>Ордер:</b>\n"
         f"  Цена входа: {entry_price:.2f}\n"
         f"  Размер: ${order_size_usd:.0f} (qty={qty})\n"
+        f"  Плечо: {leverage}x\n"
         f"  Стоп-лосс: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
         f"  Тейк-профит: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
         f"  Order ID: <code>{order_id}</code>\n"

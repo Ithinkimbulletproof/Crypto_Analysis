@@ -102,6 +102,13 @@ STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 # Размер ордера
 ORDER_SIZE_USD = 5.0
 
+# Плечо по силе сигнала (синхрон с бэктестом)
+LEVERAGE_BY_STRENGTH = {
+    "weak": 1,
+    "strong": 2,
+    "very_strong": 5,
+}
+
 # Heartbeat: если за 24ч нет ни одного нового ордера
 HEARTBEAT_INTERVAL_HOURS = 24
 
@@ -583,12 +590,15 @@ class Command(BaseCommand):
             f"(сила={signal_strength}, conf={confidence:.2f})"
         )
 
+        leverage = LEVERAGE_BY_STRENGTH.get(signal_strength, 1)
+
         bybit_result = bybit_open_position(
             currency=currency,
             direction=signal_type,
             sl_price=sl_price,
             tp_price=tp_price,
             order_size_usd=ORDER_SIZE_USD,
+            leverage=leverage,
         )
 
         if bybit_result:
@@ -637,12 +647,14 @@ class Command(BaseCommand):
                 order_id=order_id,
                 adx_value=pred.get("adx_value"),
                 regime=regime,
+                leverage=leverage,
             )
 
             logger.info(
                 f"  ✅ Ордер выставлен: {signal_type} {currency} "
                 f"@ {actual_entry:.2f} qty={actual_qty} "
-                f"SL={sl_pct*100:.1f}% TP={tp_pct*100:.1f}%"
+                f"SL={sl_pct*100:.1f}% TP={tp_pct*100:.1f}% "
+                f"leverage={leverage}x"
             )
             return True
 

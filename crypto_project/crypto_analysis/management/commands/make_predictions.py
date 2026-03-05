@@ -126,8 +126,9 @@ def _validate_old_attempts():
             continue
 
         max_bars = MAX_HOLDING_PERIODS.get(row["horizon"], 36)
+        direction = row.get("lean_direction") or row["signal"]
         result = _simulate_position(
-            direction=row["signal"],
+            direction=direction,
             entry_price=float(row["entry_price"]),
             sl_price=float(row["sl_price"]),
             tp_price=float(row["tp_price"]),
@@ -758,11 +759,11 @@ class Command(BaseCommand):
                     atr_value = res.get('atr_value')
                     current_price = float(window['close_price'].iloc[-1])
 
+                    # Гипотетическое направление: куда склоняется модель (для HOLD — по вероятностям)
                     if signal_val == "HOLD":
-                        logger.info(f"  [{currency}]")
-                        logger.info(f"    Сигнал: HOLD  (S={proba[0]:.0%} H={proba[1]:.0%} L={proba[2]:.0%}, ADX={adx_text})")
-                        logger.info("")
-                        continue
+                        lean_direction = "LONG" if proba[2] >= proba[0] else "SHORT"
+                    else:
+                        lean_direction = signal_val
 
                     if atr_value and atr_value > 0 and current_price > 0:
                         sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(signal_strength, 2.0)
@@ -772,70 +773,80 @@ class Command(BaseCommand):
                     else:
                         sl_pct, tp_pct = 0.02, 0.015
 
-                    if signal_val == "LONG":
+                    if lean_direction == "LONG":
                         sl_price = current_price * (1 - sl_pct)
                         tp_price = current_price * (1 + tp_pct)
                     else:
                         sl_price = current_price * (1 + sl_pct)
                         tp_price = current_price * (1 - tp_pct)
 
-                    skip_reason = None
-                    if signal_strength not in MIN_STRENGTH_FOR_24H:
-                        skip_reason = f"сила {signal_strength}"
-                    elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
-                        skip_reason = "SHORT только very_strong"
-                    elif signal_strength == "strong":
-                        sig_proba = proba[2] if signal_val == "LONG" else proba[0]
-                        if sig_proba < MIN_PROBA_FOR_STRONG_24H:
-                            skip_reason = f"proba {sig_proba:.2f} < 0.28"
+                    if signal_val == "HOLD":
+                        logger.info(f"  [{currency}]")
+                        logger.info(f"    Сигнал: HOLD  (S={proba[0]:.0%} H={proba[1]:.0%} L={proba[2]:.0%}, ADX={adx_text})")
+                        logger.info("")
+                        skip_reason = "HOLD"
                     else:
-                        hmm_state = res.get("hmm_state", -1)
-                        cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-                        allowed_hmm = cf.get("hmm_states")
-                        min_adx_f = cf.get("min_adx")
-                        if allowed_hmm is not None and hmm_state not in allowed_hmm:
-                            skip_reason = f"HMM {hmm_state}"
-                        elif min_adx_f is not None and (adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f):
-                            skip_reason = f"ADX <= {min_adx_f}"
-                    if not skip_reason and currency in open_currencies:
-                        skip_reason = "позиция уже открыта"
+                        skip_reason = None
+                        if signal_strength not in MIN_STRENGTH_FOR_24H:
+                            skip_reason = f"сила {signal_strength}"
+                        elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
+                            skip_reason = "SHORT только very_strong"
+                        elif signal_strength == "strong":
+                            sig_proba = proba[2] if signal_val == "LONG" else proba[0]
+                            if sig_proba < MIN_PROBA_FOR_STRONG_24H:
+                                skip_reason = f"proba {sig_proba:.2f} < 0.28"
+                        else:
+                            hmm_state = res.get("hmm_state", -1)
+                            cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                            allowed_hmm = cf.get("hmm_states")
+                            min_adx_f = cf.get("min_adx")
+                            if allowed_hmm is not None and hmm_state not in allowed_hmm:
+                                skip_reason = f"HMM {hmm_state}"
+                            elif min_adx_f is not None and (adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f):
+                                skip_reason = f"ADX <= {min_adx_f}"
+                        if not skip_reason and currency in open_currencies:
+                            skip_reason = "позиция уже открыта"
 
-                    models_txt = {"very_strong": "3 модели", "strong": "2 модели", "weak": "1 модель"}.get(signal_strength, "?")
-                    logger.info(f"  [{currency}]")
-                    logger.info(f"    Сигнал: {signal_val}  ({models_txt}, {signal_strength})")
-                    logger.info(f"    Уверенность: {confidence:.0%}  ADX: {adx_text}")
-                    logger.info(f"    Цена: ${current_price:,.2f}  SL: {sl_pct*100:.1f}%  TP: {tp_pct*100:.1f}%")
-                    if skip_reason:
-                        logger.info(f"    Результат: ⏭ не прошёл — {skip_reason}")
-                    else:
-                        logger.info(f"    Результат: ✅ к ордеру")
-                        signals_to_execute.append({
-                            "currency": currency,
-                            "horizon": horizon,
-                            "signal": signal_val,
-                            "signal_strength": signal_strength,
-                            "confidence": confidence,
-                            "current_price": current_price,
-                            "sl_price": sl_price,
-                            "tp_price": tp_price,
-                            "sl_pct": sl_pct,
-                            "tp_pct": tp_pct,
-                            "adx_value": adx_value,
-                            "atr_value": atr_value,
-                            "pred": res,
-                            "regime": current_regime,
-                        })
-                    logger.info("")
+                        models_txt = {"very_strong": "3 модели", "strong": "2 модели", "weak": "1 модель"}.get(signal_strength, "?")
+                        logger.info(f"  [{currency}]")
+                        logger.info(f"    Сигнал: {signal_val}  ({models_txt}, {signal_strength})")
+                        logger.info(f"    Уверенность: {confidence:.0%}  ADX: {adx_text}")
+                        logger.info(f"    Цена: ${current_price:,.2f}  SL: {sl_pct*100:.1f}%  TP: {tp_pct*100:.1f}%")
+                        if skip_reason:
+                            logger.info(f"    Результат: ⏭ не прошёл — {skip_reason}")
+                        else:
+                            logger.info(f"    Результат: ✅ к ордеру")
+                            signals_to_execute.append({
+                                "currency": currency,
+                                "horizon": horizon,
+                                "signal": signal_val,
+                                "signal_strength": signal_strength,
+                                "confidence": confidence,
+                                "current_price": current_price,
+                                "sl_price": sl_price,
+                                "tp_price": tp_price,
+                                "sl_pct": sl_pct,
+                                "tp_pct": tp_pct,
+                                "adx_value": adx_value,
+                                "atr_value": atr_value,
+                                "pred": res,
+                                "regime": current_regime,
+                            })
+                        logger.info("")
 
                     prediction_attempts.append({
                         "created_at": pd.Timestamp.now().isoformat(),
                         "currency": currency,
                         "horizon": horizon,
                         "signal": signal_val,
+                        "lean_direction": lean_direction,
                         "confidence": confidence,
                         "adaptive_threshold": res.get("adaptive_threshold", ""),
                         "signal_strength": signal_strength,
                         "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
+                        "proba_short": proba[0],
+                        "proba_hold": proba[1],
+                        "proba_long": proba[2],
                         "entry_price": current_price,
                         "sl_price": sl_price,
                         "tp_price": tp_price,
