@@ -186,7 +186,8 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe, las
 
 async def fetch_crypto_data():
     exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
-    symbols = [s.strip() for s in os.getenv("CRYPTOPAIRS", "").split(",") if s.strip()]
+    from django.conf import settings as django_settings
+    symbols = list(django_settings.CRYPTOPAIRS)
     timeframe = "1h"
     default_start_date = get_default_start_date()
 

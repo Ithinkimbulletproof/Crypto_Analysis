@@ -19,6 +19,7 @@
 
 import logging
 import math
+import time
 from decimal import Decimal, ROUND_DOWN
 
 from django.conf import settings
@@ -47,18 +48,6 @@ def set_working_session(session) -> None:
 # Размер ордера по умолчанию
 DEFAULT_ORDER_SIZE_USD = 5.0
 
-# Маппинг валютных пар на символы Bybit
-SYMBOL_MAP = {
-    "BTC_USDT": "BTCUSDT",
-    "SOL_USDT": "SOLUSDT",
-    "XRP_USDT": "XRPUSDT",
-    # slash variants
-    "BTC/USDT": "BTCUSDT",
-    "SOL/USDT": "SOLUSDT",
-    "XRP/USDT": "XRPUSDT",
-}
-
-
 def _is_configured() -> bool:
     """Проверить, настроен ли Bybit API (хотя бы один ключ)."""
     return bool(BYBIT_API_KEY and BYBIT_API_SECRET) or bool(BYBIT_API_KEY_2 and BYBIT_API_SECRET_2)
@@ -70,11 +59,7 @@ def _is_fallback_configured() -> bool:
 
 
 def _to_bybit_symbol(currency: str) -> str:
-    """Преобразовать наш формат валюты в символ Bybit."""
-    symbol = SYMBOL_MAP.get(currency)
-    if symbol:
-        return symbol
-    # Попробовать убрать разделители
+    """Преобразовать наш формат валюты в символ Bybit (BTC_USDT -> BTCUSDT)."""
     return currency.replace("_", "").replace("/", "")
 
 
@@ -100,11 +85,28 @@ def get_session(use_secondary: bool = False):
 
     try:
         from pybit.unified_trading import HTTP
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+
         session = HTTP(
             api_key=key,
             api_secret=secret,
             testnet=BYBIT_TESTNET,
+            force_retry=True,   # pybit: retry on ConnectionError/ReadTimeout/SSLError
+            timeout=15,        # чуть выше, чтобы реже обрывать по таймауту
         )
+        # Retry на уровне requests: повтор при RemoteDisconnected / connection aborted
+        retry = Retry(
+            total=3,
+            connect=2,
+            read=2,
+            backoff_factor=1.5,
+            status_forcelist=(500, 502, 503, 504),
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.client.mount("https://", adapter)
+        session.client.mount("http://", adapter)
+
         if use_secondary:
             logger.info("[BYBIT] Используется второй API-ключ (fallback)")
         return session
@@ -116,11 +118,52 @@ def get_session(use_secondary: bool = False):
         return None
 
 
+_TRANSIENT_MARKERS = (
+    "remotedisconnected",
+    "connection aborted",
+    "connectionreset",
+    "brokenpipeerror",
+    "max retries exceeded",
+    "readtimeout",
+    "connecttimeout",
+)
+
+
+def _with_retry(api_call, *args, max_retries: int = 2, base_delay: float = 1.5,
+                label: str = "api_call", **kwargs):
+    """
+    Обёртка для Bybit API-вызовов с retry при transient ошибках соединения.
+    Не повторяет бизнес-ошибки (retCode != 0) — только сетевые обрывы.
+    """
+    last_exc = None
+    for attempt in range(max_retries + 1):
+        try:
+            return api_call(*args, **kwargs)
+        except Exception as e:
+            last_exc = e
+            err_lower = str(e).lower()
+            is_transient = any(m in err_lower for m in _TRANSIENT_MARKERS)
+            if is_transient and attempt < max_retries:
+                delay = base_delay * (2 ** attempt)
+                logger.warning(
+                    f"[BYBIT] {label}: transient error (attempt {attempt + 1}/{max_retries + 1}), "
+                    f"retry in {delay:.1f}s — {e}"
+                )
+                time.sleep(delay)
+                continue
+            raise
+    raise last_exc
+
+
 def get_current_price(session, currency: str) -> float | None:
     """Получить текущую цену инструмента."""
     symbol = _to_bybit_symbol(currency)
     try:
-        result = session.get_tickers(category="linear", symbol=symbol)
+        result = _with_retry(
+            session.get_tickers,
+            category="linear", symbol=symbol,
+            label=f"get_current_price({symbol})",
+        )
         if result["retCode"] == 0 and result["result"]["list"]:
             return float(result["result"]["list"][0]["lastPrice"])
         logger.error(f"[BYBIT] Ошибка получения цены {symbol}: {result}")
@@ -138,7 +181,11 @@ def get_instrument_info(session, currency: str) -> dict | None:
     """
     symbol = _to_bybit_symbol(currency)
     try:
-        result = session.get_instruments_info(category="linear", symbol=symbol)
+        result = _with_retry(
+            session.get_instruments_info,
+            category="linear", symbol=symbol,
+            label=f"get_instrument_info({symbol})",
+        )
         if result["retCode"] != 0 or not result["result"]["list"]:
             logger.error(f"[BYBIT] Ошибка получения info {symbol}: {result}")
             return None
@@ -179,10 +226,12 @@ def calc_order_qty(
     order_size_usd: float = DEFAULT_ORDER_SIZE_USD,
     qty_step: float = 0.001,
     min_qty: float = 0.001,
+    min_notional: float = 5.0,
 ) -> str | None:
     """
     Рассчитать qty для ордера на заданную сумму в USD.
-    Возвращает строку с правильным округлением, или None если qty < min.
+    Гарантирует: qty >= min_qty И qty * price >= min_notional (обычно $5 на Bybit).
+    Возвращает строку с правильным округлением, или None если невозможно.
     """
     if price <= 0:
         return None
@@ -195,8 +244,25 @@ def calc_order_qty(
             f"[BYBIT] Рассчитанный qty ({rounded}) < min ({min_qty}). "
             f"Сумма ${order_size_usd} слишком мала для цены {price}"
         )
-        # Используем минимальный размер ордера
         rounded = _round_step(min_qty, qty_step)
+
+    # Гарантируем min_notional (Bybit требует notional >= $5)
+    notional = float(rounded) * price
+    if min_notional > 0 and notional < min_notional:
+        needed_qty = min_notional / price
+        # Округляем ВВЕРХ до qty_step
+        if qty_step > 0:
+            d_step = Decimal(str(qty_step))
+            d_needed = Decimal(str(needed_qty))
+            import math as _math
+            rounded_up = float(Decimal(str(_math.ceil(float(d_needed / d_step)))) * d_step)
+            rounded = _round_step(max(rounded_up, min_qty), qty_step)
+        else:
+            rounded = _round_step(max(needed_qty, min_qty), qty_step)
+        logger.info(
+            f"[BYBIT] Notional ${notional:.2f} < min ${min_notional:.0f}, "
+            f"увеличен qty → {rounded} (notional=${float(rounded) * price:.2f})"
+        )
 
     return rounded
 
@@ -279,6 +345,11 @@ def place_market_order(
                 "[BYBIT] 10005 = нет прав на торговлю контрактами. "
                 "Bybit → API Management → твой ключ → включи «Contract» (или «Trade» для деривативов)."
             )
+        if "110007" in str(e):
+            logger.error(
+                "[BYBIT] 110007 = недостаточно маржи/баланса для ордера. "
+                "Увеличьте баланс USDT или уменьшите размер ордера/плечо."
+            )
         return None
 
 
@@ -342,7 +413,11 @@ def get_position(session, currency: str) -> dict | None:
 
     symbol = _to_bybit_symbol(currency)
     try:
-        result = session.get_positions(category="linear", symbol=symbol)
+        result = _with_retry(
+            session.get_positions,
+            category="linear", symbol=symbol,
+            label=f"get_position({symbol})",
+        )
         if result["retCode"] != 0:
             logger.error(f"[BYBIT] Ошибка получения позиции: {result['retMsg']}")
             return None
@@ -375,7 +450,11 @@ def get_wallet_balance(session) -> dict | None:
         return None
 
     try:
-        result = session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
+        result = _with_retry(
+            session.get_wallet_balance,
+            accountType="UNIFIED", coin="USDT",
+            label="get_wallet_balance",
+        )
         if result["retCode"] != 0:
             logger.error(f"[BYBIT] Ошибка баланса: {result['retMsg']}")
             return None
@@ -459,7 +538,11 @@ def set_leverage(session, currency: str, leverage: int = 1) -> bool:
             logger.warning(f"[BYBIT] Ошибка set_leverage: {result['retMsg']}")
             return False
     except Exception as e:
-        if "10005" in str(e):
+        err_str = str(e)
+        if "110043" in err_str:
+            logger.debug(f"[BYBIT] Плечо {symbol} уже {leverage}x (110043)")
+            return True
+        elif "10005" in err_str:
             logger.warning(
                 "[BYBIT] set_leverage: нет прав (10005). "
                 "Включи «Contract» в настройках API-ключа. Пробуем ордер без смены плеча."
@@ -507,20 +590,65 @@ def open_position(
     if not price:
         return None
 
-    # 3. Рассчитать qty
+    # 3. Рассчитать qty (с учётом min_notional — обычно $5 на Bybit)
     qty = calc_order_qty(
         price=price,
         order_size_usd=order_size_usd,
         qty_step=info["qty_step"],
         min_qty=info["min_qty"],
+        min_notional=info.get("min_notional", 5.0),
     )
     if not qty:
+        return None
+
+    # 3b. Проверка достаточности маржи (избегаем 110007 "ab not enough")
+    notional = float(qty) * price
+    required_margin = notional / leverage
+    balance_data = get_wallet_balance(session)
+    available = balance_data["available"] if balance_data else 0.0
+    if required_margin > available:
+        logger.warning(
+            f"[BYBIT] Недостаточно маржи для {currency}: нужно ~${required_margin:.2f} "
+            f"(qty={qty}, notional=${notional:.2f}, leverage={leverage}x), доступно ${available:.2f}"
+        )
         return None
 
     # 4. Плечо
     set_leverage(session, currency, leverage=leverage)
 
-    # 5. Ордер
+    # 5. Проверяем TP/SL валидность относительно ТЕКУЩЕЙ цены
+    #    (цена могла измениться за время расчёта сигнала)
+    if direction == "SHORT" and tp_price and tp_price >= price:
+        old_tp = tp_price
+        tp_price = price * 0.998  # TP чуть ниже текущей цены
+        logger.warning(
+            f"[BYBIT] TP {old_tp:.2f} >= текущей цены {price:.2f} для SHORT. "
+            f"Скорректирован → {tp_price:.2f}"
+        )
+    elif direction == "LONG" and tp_price and tp_price <= price:
+        old_tp = tp_price
+        tp_price = price * 1.002
+        logger.warning(
+            f"[BYBIT] TP {old_tp:.2f} <= текущей цены {price:.2f} для LONG. "
+            f"Скорректирован → {tp_price:.2f}"
+        )
+
+    if direction == "SHORT" and sl_price and sl_price <= price:
+        old_sl = sl_price
+        sl_price = price * 1.002
+        logger.warning(
+            f"[BYBIT] SL {old_sl:.2f} <= текущей цены {price:.2f} для SHORT. "
+            f"Скорректирован → {sl_price:.2f}"
+        )
+    elif direction == "LONG" and sl_price and sl_price >= price:
+        old_sl = sl_price
+        sl_price = price * 0.998
+        logger.warning(
+            f"[BYBIT] SL {old_sl:.2f} >= текущей цены {price:.2f} для LONG. "
+            f"Скорректирован → {sl_price:.2f}"
+        )
+
+    # 6. Ордер
     result = place_market_order(
         session=session,
         currency=currency,
@@ -532,11 +660,233 @@ def open_position(
     )
 
     if result:
-        result["entry_price"] = price  # Приблизительная цена входа (маркет)
+        result["entry_price"] = price
         result["order_size_usd"] = float(qty) * price
         result["info"] = info
 
     return result
+
+
+def update_trading_stop(
+    currency: str,
+    sl_price: float,
+    tp_price: float | None = None,
+) -> bool:
+    """
+    Обновить SL/TP на открытой позиции через set_trading_stop.
+    tp_price=None — убрать TP с биржи (позиция продолжает жить с trailing SL).
+    """
+    session = get_session()
+    if not session:
+        return False
+
+    symbol = _to_bybit_symbol(currency)
+
+    try:
+        info = get_instrument_info(session, currency)
+        tick_size = info["tick_size"] if info else 0.01
+
+        params = {
+            "category": "linear",
+            "symbol": symbol,
+            "stopLoss": _round_step(sl_price, tick_size),
+            "slTriggerBy": "MarkPrice",
+        }
+        if tp_price is not None:
+            params["takeProfit"] = _round_step(tp_price, tick_size)
+            params["tpTriggerBy"] = "MarkPrice"
+        else:
+            params["takeProfit"] = "0"
+
+        result = session.set_trading_stop(**params)
+        if result["retCode"] == 0:
+            logger.info(
+                f"[BYBIT] Trading stop обновлён {symbol}: "
+                f"SL={sl_price}, TP={tp_price}"
+            )
+            return True
+        else:
+            logger.error(
+                f"[BYBIT] Ошибка set_trading_stop: "
+                f"{result['retMsg']} (code={result['retCode']})"
+            )
+            return False
+    except Exception as e:
+        logger.error(
+            f"[BYBIT] Ошибка update_trading_stop({symbol}): {e}",
+            exc_info=True,
+        )
+        return False
+
+
+def place_spot_market_order(
+    session,
+    currency: str,
+    side: str,
+    qty: str,
+) -> dict | None:
+    """
+    Разместить рыночный спотовый ордер.
+    side: "Buy" или "Sell", qty: в базовой валюте (например 0.001 BTC).
+    """
+    if not session:
+        return None
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = session.place_order(
+            category="spot",
+            symbol=symbol,
+            side=side,
+            orderType="Market",
+            qty=qty,
+            marketUnit="baseCoin",
+            timeInForce="IOC",
+        )
+        if result["retCode"] == 0:
+            return {"order_id": result["result"]["orderId"], "symbol": symbol}
+        logger.error(f"[BYBIT] Ошибка spot ордера: {result['retMsg']}")
+        return None
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка place_spot_market_order({symbol}): {e}")
+        return None
+
+
+def place_spot_limit_order(
+    session,
+    currency: str,
+    side: str,
+    qty: str,
+    price: str,
+) -> dict | None:
+    """Лимитный ордер на споте. side: 'Buy'/'Sell', qty/price — строки."""
+    if not session:
+        return None
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = session.place_order(
+            category="spot",
+            symbol=symbol,
+            side=side,
+            orderType="Limit",
+            qty=qty,
+            price=price,
+            timeInForce="GTC",
+        )
+        if result["retCode"] == 0:
+            oid = result["result"]["orderId"]
+            logger.info(f"[BYBIT] Spot limit {side} {symbol} qty={qty} price={price} → {oid}")
+            return {"order_id": oid, "symbol": symbol}
+        logger.error(f"[BYBIT] Ошибка spot limit: {result['retMsg']}")
+        return None
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка place_spot_limit_order({symbol}): {e}")
+        return None
+
+
+def cancel_spot_order(session, currency: str, order_id: str) -> bool:
+    """Отменить спотовый ордер по ID."""
+    if not session:
+        return False
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = session.cancel_order(category="spot", symbol=symbol, orderId=order_id)
+        if result["retCode"] == 0:
+            return True
+        logger.warning(f"[BYBIT] Ошибка отмены spot ордера {order_id}: {result['retMsg']}")
+        return False
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка cancel_spot_order({symbol}, {order_id}): {e}")
+        return False
+
+
+def get_spot_open_orders(session, currency: str) -> list[dict]:
+    """Список открытых спотовых ордеров по паре."""
+    if not session:
+        return []
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = session.get_open_orders(category="spot", symbol=symbol)
+        if result["retCode"] == 0:
+            return result["result"].get("list", [])
+        return []
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_spot_open_orders({symbol}): {e}")
+        return []
+
+
+def cancel_all_spot_orders(session, currency: str) -> int:
+    """Отменить все спотовые ордера по паре. Возвращает кол-во отменённых."""
+    orders = get_spot_open_orders(session, currency)
+    cancelled = 0
+    for o in orders:
+        if cancel_spot_order(session, currency, o["orderId"]):
+            cancelled += 1
+    return cancelled
+
+
+def get_spot_instrument_info(session, currency: str) -> dict | None:
+    """Параметры спотового инструмента: min_qty, qty_step, tick_size."""
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = _with_retry(
+            session.get_instruments_info,
+            category="spot", symbol=symbol,
+            label=f"get_spot_instrument_info({symbol})",
+        )
+        if result["retCode"] != 0 or not result["result"]["list"]:
+            return None
+        info = result["result"]["list"][0]
+        lot = info["lotSizeFilter"]
+        pf = info["priceFilter"]
+        return {
+            "min_qty": float(lot.get("minOrderQty", 0)),
+            "qty_step": float(lot.get("basePrecision", 0.001)),
+            "tick_size": float(pf.get("tickSize", 0.01)),
+            "min_notional": float(lot.get("minOrderAmt", 1)),
+        }
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_spot_instrument_info({symbol}): {e}")
+        return None
+
+
+def get_coin_balance(coin: str = "BTC") -> float:
+    """Получить баланс монеты (например BTC) на Unified счёте."""
+    session = get_session()
+    if not session:
+        return 0.0
+    try:
+        result = session.get_wallet_balance(accountType="UNIFIED", coin=coin)
+        if result["retCode"] != 0 or not result["result"]["list"]:
+            return 0.0
+        for c in result["result"]["list"][0].get("coin", []):
+            if c.get("coin") == coin:
+                return float(c.get("walletBalance", 0) or 0)
+        return 0.0
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_coin_balance({coin}): {e}")
+        return 0.0
+
+
+def get_funding_rate(currency: str) -> float | None:
+    """Получить текущий funding rate с Bybit."""
+    session = get_session()
+    if not session:
+        return None
+
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = _with_retry(
+            session.get_tickers,
+            category="linear", symbol=symbol,
+            label=f"get_funding_rate({symbol})",
+        )
+        if result["retCode"] == 0 and result["result"]["list"]:
+            return float(result["result"]["list"][0]["fundingRate"])
+        logger.error(f"[BYBIT] Ошибка получения funding rate {symbol}: {result}")
+        return None
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_funding_rate({symbol}): {e}")
+        return None
 
 
 def close_existing_position(currency: str) -> dict | None:
@@ -553,6 +903,40 @@ def check_exchange_position(currency: str) -> dict | None:
     if not session:
         return None
     return get_position(session, currency)
+
+
+def get_recent_closed_pnl(currency: str, limit: int = 5) -> dict | None:
+    """
+    Получить последнюю закрытую сделку по инструменту (для определения реальной цены выхода).
+    Returns: dict с avgExitPrice, closedPnl, side, updatedTime или None.
+    """
+    session = get_session()
+    if not session:
+        return None
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = session.get_closed_pnl(
+            category="linear",
+            symbol=symbol,
+            limit=limit,
+        )
+        if result.get("retCode") != 0:
+            return None
+        lst = result.get("result", {}).get("list", [])
+        if not lst:
+            return None
+        # Список отсортирован по createdTime по убыванию — первая запись самая свежая
+        rec = lst[0]
+        return {
+            "avgExitPrice": float(rec.get("avgExitPrice", 0) or 0),
+            "closedPnl": float(rec.get("closedPnl", 0) or 0),
+            "side": rec.get("side"),
+            "updatedTime": int(rec.get("updatedTime", 0) or 0),
+            "closedSize": float(rec.get("closedSize", 0) or 0),
+        }
+    except Exception as e:
+        logger.debug(f"[BYBIT] get_recent_closed_pnl({symbol}): {e}")
+        return None
 
 
 def check_balance() -> dict | None:

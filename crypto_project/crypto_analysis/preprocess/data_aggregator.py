@@ -425,26 +425,49 @@ def save_csv_files_by_currency(as_of_date=None):
     df = build_unified_dataframe(as_of_date)
     if df.empty:
         raise ValueError("Объединённый DataFrame пуст!")
+
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     for col in numeric_cols:
         df[col] = df[col].replace([np.inf, -np.inf], np.nan)
         df[col] = df[col].fillna(df[col].median())
+
     save_path = os.path.join(os.getcwd(), "data_exports")
     os.makedirs(save_path, exist_ok=True)
+
     traditional_assets = get_traditional_assets_env()
     traditional_asset_tickers = set(traditional_assets.keys())
     traditional_asset_names = set(traditional_assets.values())
+
     external_assets_env = os.getenv("EXTERNAL_ASSETS", "")
     external_assets = set(
         [x.strip() for x in external_assets_env.split(",") if x.strip()]
     )
+
     exclude_assets = (
         traditional_asset_tickers
         | traditional_asset_names
         | external_assets
         | {"FEAR_GREED"}
     )
-    currencies = [c for c in df["series"].unique() if c not in exclude_assets]
+
+    all_series = list(df["series"].unique())
+
+    # Ограничиваем крипто-пары теми, что заданы в CRYPTOPAIRS (.env),
+    # чтобы не тратить время на монеты, которые не участвуют в торговле/обучении.
+    from django.conf import settings as django_settings
+    allowed_pairs = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+
+    # Сравниваем в одном формате: в БД series = "BTC/USDT", в CRYPTOPAIRS = "BTC/USDT" → нормализуем к "BTC_USDT"
+    def _norm(s):
+        return str(s).strip().replace("/", "_")
+
+    currencies = [
+        c
+        for c in all_series
+        if c not in exclude_assets
+        and (not allowed_pairs or _norm(c) in allowed_pairs)
+    ]
+
     currency_dfs = [
         (currency, df[df["series"] == currency].copy())
         for currency in currencies

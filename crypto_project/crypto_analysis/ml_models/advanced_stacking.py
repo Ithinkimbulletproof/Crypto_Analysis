@@ -196,14 +196,13 @@ class AdvancedStacking:
         else:
             # Используем isotonic regression для лучшей калибровки (работает лучше для многоклассовых задач)
             logger.info(f"🔧 Калибровка вероятностей для {self.best_meta_name} (method='isotonic')...")
-        calibrated_model = CalibratedClassifierCV(
-            estimator=self.best_meta_model,
+            calibrated_model = CalibratedClassifierCV(
+                estimator=self.best_meta_model,
                 method='isotonic',  # Изменено с 'sigmoid' на 'isotonic' для лучшей калибровки
-            cv=3
-        )
-        
-        calibrated_model.fit(X_stacking, y_true)
-        self.best_meta_model = calibrated_model
+                cv=3,
+            )
+            calibrated_model.fit(X_stacking, y_true)
+            self.best_meta_model = calibrated_model
         
         return self
     

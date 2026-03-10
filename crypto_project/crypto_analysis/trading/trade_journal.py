@@ -143,13 +143,16 @@ def get_recent_trades(
     horizon: str | None = None,
     last_n: int | None = None,
     days: int | None = None,
+    model_version: str | None = None,
 ) -> list:
-    """Получить недавние закрытые сделки."""
+    """Получить недавние закрытые сделки. model_version — только сделки этой версии модели."""
     qs = TradeRecord.objects.filter(exit_price__isnull=False)
     if currency:
         qs = qs.filter(currency=currency)
     if horizon:
         qs = qs.filter(horizon=horizon)
+    if model_version:
+        qs = qs.filter(model_version=model_version)
     if days:
         since = timezone.now() - timedelta(days=days)
         qs = qs.filter(exit_time__gte=since)
@@ -159,12 +162,12 @@ def get_recent_trades(
     return list(qs)
 
 
-def get_rolling_stats(currency: str, last_n: int = 20) -> dict:
+def get_rolling_stats(currency: str, last_n: int = 20, model_version: str | None = None) -> dict:
     """
     Скользящая статистика по последним N закрытым сделкам.
-    Используется для мониторинга деградации и адаптивных SL/TP.
+    model_version: если задан — только сделки этой версии модели (для деградации после переобучения).
     """
-    trades = get_recent_trades(currency=currency, last_n=last_n)
+    trades = get_recent_trades(currency=currency, last_n=last_n, model_version=model_version)
     if not trades:
         return {
             "count": 0,
@@ -236,9 +239,9 @@ def get_rolling_stats(currency: str, last_n: int = 20) -> dict:
     }
 
 
-def get_period_stats(currency: str, days: int) -> dict:
-    """Статистика за конкретный период (24ч, 7д, 30д)."""
-    trades = get_recent_trades(currency=currency, days=days)
+def get_period_stats(currency: str, days: int, model_version: str | None = None) -> dict:
+    """Статистика за период. model_version: только сделки этой версии модели."""
+    trades = get_recent_trades(currency=currency, days=days, model_version=model_version)
     if not trades:
         return {"count": 0, "win_rate": None, "total_pnl": None, "max_drawdown": None}
 

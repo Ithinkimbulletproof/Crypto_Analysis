@@ -177,6 +177,14 @@ BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "ye
 LIVE_MONITOR_INTERVAL = 3600  # Интервал мониторинга в секундах (1 час)
 ORDER_SIZE_USD = 5.0  # Размер ордера в USD
 
+# --- Пары для торговли (из .env) ---
+_raw_crypto = os.getenv("CRYPTOPAIRS", "BTC/USDT,SOL/USDT,DOGE/USDT,SUI/USDT,NEAR/USDT,APT/USDT")
+_raw_signal = os.getenv("SIGNAL_PAIRS", "NEAR/USDT,SOL/USDT")
+CRYPTOPAIRS = [s.strip() for s in _raw_crypto.split(",") if s.strip()]
+SIGNAL_PAIRS = [s.strip() for s in _raw_signal.split(",") if s.strip()]
+CRYPTOPAIRS_UNDERSCORE = [s.replace("/", "_") for s in CRYPTOPAIRS]
+SIGNAL_PAIRS_UNDERSCORE = set(s.replace("/", "_") for s in SIGNAL_PAIRS)
+
 # Пороги деградации моделей
 DEGRADATION_THRESHOLD_WARNING = 0.3
 DEGRADATION_THRESHOLD_CRITICAL = 0.5

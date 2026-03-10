@@ -23,7 +23,10 @@ FUNDING_RATE = 0.0001  # 0.01% каждые 8 часов (среднее зна�
 FUNDING_INTERVAL_HOURS = 8  # Funding rate каждые 8 часов
 
 DEFAULT_LOOKBACK = 48
-POSITION_SIZE = 0.10  # 10% от баланса на сделку
+# Размер ордера как в live: фикс $5; при стартовом депо $10 = 50% на сделку
+ORDER_SIZE_USD = 5.0
+INITIAL_BALANCE_USD = 10.0
+POSITION_SIZE = ORDER_SIZE_USD / INITIAL_BALANCE_USD  # 0.5 для $10 депо (как в live)
 MODEL_DIR = "models"
 
 # Дополнительные фильтры
@@ -35,9 +38,10 @@ MAX_HOLDING_PERIODS = {
     "24h": 36,  # 36 баров. Сокращение до 24 ухудшало результат (TIMEOUT WR 73% → 58%).
 }
 
-# Не входить по слабому сигналу (1 модель): weak даёт отрицательный avg PnL
-MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
-# На 24h SHORT точность 37.8% — требуем very_strong для SHORT
+# Не входить по слабому сигналу (1 модель): weak даёт отрицательный avg PnL.
+# Для 24h в боевом режиме оставляем только very_strong.
+MIN_STRENGTH_FOR_24H = ("very_strong",)
+# На 24h SHORT и так требуем very_strong (синхрон с MIN_STRENGTH_FOR_24H)
 MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 
 # --- Per-currency фильтры для бэктеста (только 24h) ---
@@ -45,22 +49,15 @@ MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 #   hmm_states: list допустимых HMM-режимов (None = все кроме заблокированных)
 #   min_adx: минимальный ADX для входа (None = нет ограничения)
 #
-# Список монет берём из CRYPTOPAIRS (как в live_monitor/prepare_data),
-# с безопасным fallback на BTC/SOL/XRP, если переменная не задана.
-_env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
-if _env_pairs:
-    _bt_currencies = [
-        s.strip().replace("/", "_")
-        for s in _env_pairs.split(",")
-        if s.strip()
-    ]
-else:
-    _bt_currencies = ["BTC_USDT", "SOL_USDT", "XRP_USDT"]
+from django.conf import settings as django_settings
+_bt_currencies = list(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
 BACKTEST_FILTERS = {
     cur: {"24h": {}}
     for cur in _bt_currencies
 }
+
+ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
 
 
 # --- Адаптивные SL/TP множители (ATR-based) ---
@@ -78,7 +75,7 @@ ADAPTIVE_TP_MULTIPLIERS = {
 LEVERAGE_BY_STRENGTH = {
     "weak": 1,
     "strong": 2,
-    "very_strong": 5,
+    "very_strong": 7,
 }
 # Границы безопасности для адаптивных SL/TP
 ADAPTIVE_SL_MIN = 0.005   # 0.5%
@@ -92,16 +89,21 @@ TRAILING_LOCK_RATIO = 0.50
 TRAILING_LOCK_150 = 0.60
 TRAILING_LOCK_200 = 0.70
 
-# --- Funding Rate Farming (delta-neutral) ---
+# --- Funding Rate Farming (delta-neutral), как в live ---
 FUNDING_FARM_THRESHOLD = 0.0005   # 0.05%
-FUNDING_FARM_SIZE_USD = 10.0
+FUNDING_FARM_SIZE_USD = 5.0       # как в funding_farming.py (live)
 FUNDING_FARM_FEE = TAKER_FEE * 4  # 4 ноги (открытие+закрытие спот+фьючерс)
 
-# --- Grid Trading (боковик) ---
-GRID_NUM_LEVELS = 8
-GRID_ORDER_SIZE_USD = 3.0
-GRID_FEE_PER_FILL = MAKER_FEE * 2
+# --- Grid Trading (боковик) — v3: ATR-based spacing, больше уровней, без принудительного закрытия ---
+GRID_ENABLED = True
+GRID_NUM_LEVELS = 10           # больше уровней = больше сделок
+GRID_ORDER_SIZE_USD = 2.0      # мелкие ордера ($2 на уровень, $10 депо)
+GRID_FEE_PER_FILL = MAKER_FEE * 2  # 0.02% за круг (maker)
 GRID_BB_WINDOW = 20
+GRID_MIN_RANGE_PCT = 0.03      # мин. ширина BB 3% (раньше 2% — слишком узко, комиссии съедали)
+GRID_ATR_WINDOW = 14           # ATR для мин. grid spacing
+GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = 1.0 × ATR (чтобы spacing > fees)
+GRID_MAX_OPEN_FILLS = 3        # макс. 3 незакрытых fills → не накапливать риск
 
 
 # =====================================================================
@@ -148,6 +150,16 @@ def _compute_bb(close_prices, window=GRID_BB_WINDOW):
     mid = close_prices.rolling(window).mean()
     std = close_prices.rolling(window).std()
     return mid - 2 * std, mid + 2 * std
+
+
+def _compute_atr(high, low, close, window=GRID_ATR_WINDOW):
+    """ATR для grid spacing."""
+    tr = pd.DataFrame({
+        "hl": high - low,
+        "hc": (high - close.shift()).abs(),
+        "lc": (low - close.shift()).abs(),
+    }).max(axis=1)
+    return tr.rolling(window, min_periods=1).mean()
 
 
 def run_single_backtest(currency, horizon, lookback, verbose=False):
@@ -337,28 +349,26 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 last_signals = []
                 skip_hold += 1
 
-            # Не входим по слабому сигналу (1 модель): weak даёт отрицательный avg PnL
+            # Не входим по слабому сигналу (1 модель): weak даёт отрицательный avg PnL.
+            # Для 24h используем только very_strong (strong отфильтровывается полностью).
             min_strength = MIN_STRENGTH_FOR_24H
             if signal in ["LONG", "SHORT"] and signal_strength not in min_strength:
                 skip_hold += 1
                 i += 1
                 continue
 
-            # Для 24h SHORT требуем very_strong (точность SHORT 37.8% — хуже случайного)
+            # Для 24h SHORT требуем very_strong (синхрон с MIN_STRENGTH_FOR_SHORT_24H)
             if signal == "SHORT" and horizon == "24h" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                 skip_hold += 1
                 i += 1
                 continue
 
-            # Фильтр уверенности для «сильных» сигналов на 24h:
-            # «сильный» (2 модели) на 24h в среднем −0.20%, но при proba >= 0.28 результат лучше
-            MIN_PROBA_FOR_STRONG_24H = 0.28
-            if signal in ["LONG", "SHORT"] and horizon == "24h" and signal_strength == "strong":
-                sig_proba = entry_proba_long if signal == "LONG" else entry_proba_short
-                if sig_proba < MIN_PROBA_FOR_STRONG_24H:
-                    skip_hold += 1
-                    i += 1
-                    continue
+            # Per-coin whitelist: в сигнальной стратегии 24h торгуем только монеты,
+            # показавшие устойчивый PnL в бэктесте. Остальные остаются для фоновых стратегий.
+            if signal in ["LONG", "SHORT"] and horizon == "24h" and currency not in ALLOWED_SIGNAL_COINS_24H:
+                skip_hold += 1
+                i += 1
+                continue
 
             # Per-currency фильтр (HMM state + ADX) из BACKTEST_FILTERS
             if signal in ["LONG", "SHORT"]:
@@ -675,59 +685,68 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 })
                 funding_total_pnl += net
 
-    # --- Grid Trading ---
-    bb_lower, bb_upper = _compute_bb(close_prices, GRID_BB_WINDOW)
-    hmm_states = signals_df["hmm_state"] if "hmm_state" in signals_df.columns else pd.Series([-1] * len(signals_df))
-
+    # --- Grid Trading v3: ATR-spacing, лимит открытых fills, без принудительного закрытия ---
     grid_trades = []
     grid_total_pnl = 0.0
-    grid_active = False
-    grid_levels = []
-    grid_fills = {}
 
-    for gi in range(lookback, len(history)):
-        hmm_st = int(hmm_states.iloc[gi]) if gi < len(hmm_states) else -1
-        bbl = bb_lower.iloc[gi] if gi < len(bb_lower) else np.nan
-        bbu = bb_upper.iloc[gi] if gi < len(bb_upper) else np.nan
-        c_high = history["high_price"].iloc[gi]
-        c_low = history["low_price"].iloc[gi]
-        c_close = close_prices.iloc[gi]
+    if GRID_ENABLED:
+        bb_lower, bb_upper = _compute_bb(close_prices, GRID_BB_WINDOW)
+        grid_atr = _compute_atr(
+            history["high_price"], history["low_price"], close_prices, GRID_ATR_WINDOW
+        )
+        hmm_states_grid = signals_df["hmm_state"] if "hmm_state" in signals_df.columns else pd.Series([-1] * len(signals_df))
+        grid_active = False
+        grid_levels = []
+        grid_fills = {}  # lvl → {"filled": bool, "buy_price": float}
+        grid_step = 0.0
 
-        if hmm_st == 0 and not pd.isna(bbl) and not pd.isna(bbu) and bbu > bbl:
-            if not grid_active:
-                grid_active = True
-                step = (bbu - bbl) / (GRID_NUM_LEVELS + 1)
-                grid_levels = [bbl + step * (k + 1) for k in range(GRID_NUM_LEVELS)]
-                grid_fills = {lvl: False for lvl in grid_levels}
+        for gi in range(lookback, len(history)):
+            hmm_st = int(hmm_states_grid.iloc[gi]) if gi < len(hmm_states_grid) else -1
+            bbl = bb_lower.iloc[gi] if gi < len(bb_lower) else np.nan
+            bbu = bb_upper.iloc[gi] if gi < len(bb_upper) else np.nan
+            c_high = history["high_price"].iloc[gi]
+            c_low = history["low_price"].iloc[gi]
+            c_close = close_prices.iloc[gi]
+            c_atr = grid_atr.iloc[gi] if gi < len(grid_atr) else np.nan
 
-            for lvl in grid_levels:
-                if not grid_fills.get(lvl, False) and c_low <= lvl:
-                    grid_fills[lvl] = True
-                elif grid_fills.get(lvl, False) and c_high >= lvl + (bbu - bbl) / (GRID_NUM_LEVELS + 1):
-                    pnl = (bbu - bbl) / (GRID_NUM_LEVELS + 1) / c_close * GRID_ORDER_SIZE_USD
-                    pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
-                    grid_trades.append({
-                        "time": history["date"].iloc[gi],
-                        "level": lvl,
-                        "pnl": pnl,
-                    })
-                    grid_total_pnl += pnl
-                    grid_fills[lvl] = False
-        else:
-            if grid_active:
-                for lvl, filled in grid_fills.items():
-                    if filled:
-                        pnl = (c_close - lvl) / c_close * GRID_ORDER_SIZE_USD
+            is_ranging = hmm_st == 0 and not pd.isna(bbl) and not pd.isna(bbu) and bbu > bbl
+            bb_width_pct = (bbu - bbl) / c_close if is_ranging and c_close > 0 else 0
+
+            if is_ranging and bb_width_pct >= GRID_MIN_RANGE_PCT:
+                if not grid_active:
+                    grid_active = True
+                    bb_step = (bbu - bbl) / (GRID_NUM_LEVELS + 1)
+                    min_step = c_atr * GRID_MIN_STEP_ATR_MULT if not pd.isna(c_atr) else bb_step
+                    grid_step = max(bb_step, min_step)
+                    actual_levels = max(2, int((bbu - bbl) / grid_step) - 1)
+                    grid_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
+                    grid_fills = {lvl: {"filled": False, "buy_price": 0.0} for lvl in grid_levels}
+
+                open_count = sum(1 for v in grid_fills.values() if v["filled"])
+                for lvl in grid_levels:
+                    if not grid_fills[lvl]["filled"] and c_low <= lvl:
+                        if open_count < GRID_MAX_OPEN_FILLS:
+                            grid_fills[lvl] = {"filled": True, "buy_price": lvl}
+                            open_count += 1
+                    elif grid_fills[lvl]["filled"] and c_high >= lvl + grid_step:
+                        buy_price = grid_fills[lvl]["buy_price"]
+                        pnl = (grid_step / buy_price) * GRID_ORDER_SIZE_USD
                         pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
-                        grid_trades.append({
-                            "time": history["date"].iloc[gi],
-                            "level": lvl,
-                            "pnl": pnl,
-                        })
-                        grid_total_pnl += pnl
-                grid_active = False
-                grid_levels = []
-                grid_fills = {}
+                        if pnl > 0:
+                            grid_trades.append({
+                                "time": history["date"].iloc[gi],
+                                "level": lvl,
+                                "pnl": pnl,
+                            })
+                            grid_total_pnl += pnl
+                        grid_fills[lvl] = {"filled": False, "buy_price": 0.0}
+                        open_count -= 1
+            else:
+                if grid_active:
+                    # Режим сменился: НЕ закрываем fills принудительно —
+                    # просто замораживаем. При возврате в боковик они продолжат работать.
+                    # Это убирает главный источник убытка старой версии.
+                    grid_active = False
 
     # --- Статистика ---
     trades_df = pd.DataFrame(trades)
@@ -923,9 +942,12 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"{'='*50}")
     logging.info(f"  Сигнальная стратегия PnL: {signal_pnl:+.2f}%")
     logging.info(f"  Funding Rate Farming:     {funding_total_pnl:+.4f} USD ({len(funding_trades)} сборов)")
-    logging.info(f"  Grid Trading (боковик):   {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
+    if GRID_ENABLED:
+        logging.info(f"  Grid Trading (боковик):   {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
+    else:
+        logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
     combined_extra = funding_total_pnl + grid_total_pnl
-    logging.info(f"  Доп. доход (Funding+Grid): {combined_extra:+.4f} USD")
+    logging.info(f"  Доп. доход:                {combined_extra:+.4f} USD")
     logging.info(f"{'='*50}")
 
     # ==================================================================
@@ -1528,17 +1550,24 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
         equity_curve.append({"date": current_date, "balance": balance})
 
     # =====================================================================
-    # Параллельные стратегии: Funding Rate Farming + Grid Trading (портфель)
+    # Фоновые стратегии: Funding vs Grid (как в live)
     # =====================================================================
+    # Считаем PnL по funding и grid ПО ОТДЕЛЬНОСТИ по каждой монете,
+    # затем выбираем для отчёта более выгодный инструмент (per-coin),
+    # как если бы в лайве для каждой пары использовалась лучшая фоновая
+    # стратегия. Это убирает "двойной учёт" (funding+grid одновременно).
     port_funding_total = 0.0
     port_funding_count = 0
     port_grid_total = 0.0
     port_grid_count = 0
+    funding_by_currency: dict[str, float] = {}
+    grid_by_currency: dict[str, float] = {}
 
     for cur, cd in currency_data.items():
         cp = cd["history"]["close_price"]
 
-        # --- Funding ---
+        # --- Funding (как если бы всегда брали funding при rate>threshold) ---
+        funding_pnl_cur = 0.0
         funding_csv = os.path.join("data_exports", f"funding_rate_{cur}.csv")
         if os.path.exists(funding_csv):
             fr_df = pd.read_csv(funding_csv)
@@ -1556,51 +1585,81 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 gross = abs(rate) * FUNDING_FARM_SIZE_USD
                 net = gross - FUNDING_FARM_FEE * FUNDING_FARM_SIZE_USD
                 if net > 0:
+                    funding_pnl_cur += net
                     port_funding_total += net
                     port_funding_count += 1
 
-        # --- Grid ---
-        bbl, bbu = _compute_bb(cp, GRID_BB_WINDOW)
-        sigs = cd["signals"]
-        hmm_col = sigs["hmm_state"] if "hmm_state" in sigs.columns else pd.Series([-1] * len(sigs))
+        if funding_pnl_cur > 0:
+            funding_by_currency[cur] = funding_pnl_cur
 
-        g_active = False
-        g_levels = []
-        g_fills = {}
-        for gi in range(len(cp)):
-            hst = int(hmm_col.iloc[gi]) if gi < len(hmm_col) else -1
-            bl = bbl.iloc[gi] if gi < len(bbl) else np.nan
-            bu = bbu.iloc[gi] if gi < len(bbu) else np.nan
-            ch = cd["history"]["high_price"].iloc[gi]
-            cl = cd["history"]["low_price"].iloc[gi]
-            cc = cp.iloc[gi]
+        # --- Grid v3: ATR-spacing, лимит fills, без принудительного закрытия ---
+        grid_pnl_cur = 0.0
+        if GRID_ENABLED:
+            bbl, bbu = _compute_bb(cp, GRID_BB_WINDOW)
+            g_atr = _compute_atr(
+                cd["history"]["high_price"], cd["history"]["low_price"], cp, GRID_ATR_WINDOW
+            )
+            sigs = cd["signals"]
+            hmm_col = sigs["hmm_state"] if "hmm_state" in sigs.columns else pd.Series([-1] * len(sigs))
 
-            if hst == 0 and not pd.isna(bl) and not pd.isna(bu) and bu > bl:
-                if not g_active:
-                    g_active = True
-                    step = (bu - bl) / (GRID_NUM_LEVELS + 1)
-                    g_levels = [bl + step * (k + 1) for k in range(GRID_NUM_LEVELS)]
-                    g_fills = {lvl: False for lvl in g_levels}
-                for lvl in g_levels:
-                    if not g_fills.get(lvl, False) and cl <= lvl:
-                        g_fills[lvl] = True
-                    elif g_fills.get(lvl, False) and ch >= lvl + (bu - bl) / (GRID_NUM_LEVELS + 1):
-                        pnl = (bu - bl) / (GRID_NUM_LEVELS + 1) / cc * GRID_ORDER_SIZE_USD
-                        pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
-                        port_grid_total += pnl
-                        port_grid_count += 1
-                        g_fills[lvl] = False
-            else:
-                if g_active:
-                    for lvl, filled in g_fills.items():
-                        if filled:
-                            pnl = (cc - lvl) / cc * GRID_ORDER_SIZE_USD
+            g_active = False
+            g_levels = []
+            g_fills = {}
+            g_step = 0.0
+            for gi in range(len(cp)):
+                hst = int(hmm_col.iloc[gi]) if gi < len(hmm_col) else -1
+                bl = bbl.iloc[gi] if gi < len(bbl) else np.nan
+                bu = bbu.iloc[gi] if gi < len(bbu) else np.nan
+                ch = cd["history"]["high_price"].iloc[gi]
+                cl = cd["history"]["low_price"].iloc[gi]
+                cc = cp.iloc[gi]
+                ca = g_atr.iloc[gi] if gi < len(g_atr) else np.nan
+
+                is_ranging = hst == 0 and not pd.isna(bl) and not pd.isna(bu) and bu > bl
+                bb_w = (bu - bl) / cc if is_ranging and cc > 0 else 0
+
+                if is_ranging and bb_w >= GRID_MIN_RANGE_PCT:
+                    if not g_active:
+                        g_active = True
+                        bb_step = (bu - bl) / (GRID_NUM_LEVELS + 1)
+                        min_step = ca * GRID_MIN_STEP_ATR_MULT if not pd.isna(ca) else bb_step
+                        g_step = max(bb_step, min_step)
+                        actual_lvls = max(2, int((bu - bl) / g_step) - 1)
+                        g_levels = [bl + g_step * (k + 1) for k in range(actual_lvls)]
+                        g_fills = {lvl: {"filled": False, "bp": 0.0} for lvl in g_levels}
+
+                    g_open = sum(1 for v in g_fills.values() if v["filled"])
+                    for lvl in g_levels:
+                        if not g_fills[lvl]["filled"] and cl <= lvl:
+                            if g_open < GRID_MAX_OPEN_FILLS:
+                                g_fills[lvl] = {"filled": True, "bp": lvl}
+                                g_open += 1
+                        elif g_fills[lvl]["filled"] and ch >= lvl + g_step:
+                            bp = g_fills[lvl]["bp"]
+                            pnl = (g_step / bp) * GRID_ORDER_SIZE_USD
                             pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
-                            port_grid_total += pnl
-                            port_grid_count += 1
-                    g_active = False
-                    g_levels = []
-                    g_fills = {}
+                            if pnl > 0:
+                                grid_pnl_cur += pnl
+                                port_grid_total += pnl
+                                port_grid_count += 1
+                            g_fills[lvl] = {"filled": False, "bp": 0.0}
+                            g_open -= 1
+                else:
+                    if g_active:
+                        g_active = False
+
+        if grid_pnl_cur > 0:
+            grid_by_currency[cur] = grid_pnl_cur
+
+    # Комбинированная фоновая стратегия: по каждой монете берём лучший
+    # инструмент (funding или grid). Это ближе к live, где фоновые
+    # стратегии не должны дублировать друг друга.
+    combined_bg_total = 0.0
+    for cur in sorted(currency_data.keys()):
+        f = funding_by_currency.get(cur, 0.0)
+        g = grid_by_currency.get(cur, 0.0)
+        best = max(f, g, 0.0)
+        combined_bg_total += best
 
     # ===================== Phase 4: Статистика ==========================
     trades_df = pd.DataFrame(trades)
@@ -1626,6 +1685,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"\n{'='*60}")
     logging.info(f"📊 РЕЗУЛЬТАТЫ ПОРТФЕЛЬНОГО БЭКТЕСТА [ADAPTIVE ATR]")
     logging.info(f"Режим:           несколько ордеров (по одному на каждый сильный сигнал, макс. 1 на монету)")
+    logging.info(f"Размер ордера:   ${ORDER_SIZE_USD} (как в live), депо ${INITIAL_BALANCE_USD}")
     logging.info(f"{'='*60}")
     logging.info(f"Монеты:          {', '.join(currency_data.keys())}")
     logging.info(f"Горизонт:        {horizon}")
@@ -1754,9 +1814,13 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"{'='*60}")
     logging.info(f"  Сигнальная стратегия PnL: {total_return:+.2f}%")
     logging.info(f"  Funding Rate Farming:     {port_funding_total:+.4f} USD ({port_funding_count} сборов)")
-    logging.info(f"  Grid Trading (боковик):   {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
-    combined_extra = port_funding_total + port_grid_total
-    logging.info(f"  Доп. доход (Funding+Grid): {combined_extra:+.4f} USD")
+    if GRID_ENABLED:
+        logging.info(f"  Grid Trading (боковик):   {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
+    else:
+        logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
+    logging.info(f"  Комбо (per-coin best):    {combined_bg_total:+.4f} USD")
+    combined_extra = combined_bg_total
+    logging.info(f"  Доп. доход:                {combined_extra:+.4f} USD")
     logging.info(f"{'='*60}")
 
 

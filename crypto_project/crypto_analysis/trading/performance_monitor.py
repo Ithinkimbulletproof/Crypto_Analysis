@@ -31,6 +31,7 @@ from crypto_analysis.trading.trade_journal import (
     get_rolling_stats,
     get_period_stats,
     get_recent_trades,
+    _compute_model_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,27 +153,33 @@ def compute_degradation_score(
     regime_changed: bool = False,
 ) -> dict:
     """
-    Вычислить degradation_score для конкретной модели (currency + horizon).
-    
-    Возвращает:
-        {
-            "degradation_score": float,  # 0-1
-            "alert_level": str,          # "ok", "warning", "critical", "stopped"
-            "components": dict,          # Значения каждой метрики
-            "retrain_recommended": bool,
-            "retrain_reason": str | None,
-            "reduce_position": bool,
-            "stop_trading": bool,
-        }
+    Вычислить degradation_score только по сделкам текущей версии модели.
+    После переобучения старые сделки не учитываются — деградация считается по новым.
     """
-    # Получаем скользящую статистику
-    stats = get_rolling_stats(currency, last_n=ROLLING_WINDOW)
+    current_version = _compute_model_version(currency, horizon)
 
-    # Статистика за 7 дней
-    stats_7d = get_period_stats(currency, days=7)
+    stats = get_rolling_stats(currency, last_n=ROLLING_WINDOW, model_version=current_version)
+    stats_7d = get_period_stats(currency, days=7, model_version=current_version)
+    recent_trades = get_recent_trades(currency=currency, last_n=ROLLING_WINDOW, model_version=current_version)
 
-    # Получаем сделки для анализа confidence
-    recent_trades = get_recent_trades(currency=currency, last_n=ROLLING_WINDOW)
+    # Нет сделок по текущей модели (только что переобучили или ещё не торговали) — считаем ок
+    if not recent_trades or (stats.get("count") or 0) == 0:
+        return {
+            "degradation_score": 0.0,
+            "alert_level": "ok",
+            "components": {
+                "win_rate": {"score": 0.0, "value": None},
+                "consecutive_losses": {"score": 0.0, "value": 0},
+                "drawdown": {"score": 0.0, "value": None},
+                "regime_change": {"score": 0.0, "value": regime_changed},
+                "profit_factor": {"score": 0.0, "value": None},
+                "confidence_accuracy": {"score": 0.0, "value": None},
+            },
+            "retrain_recommended": False,
+            "retrain_reason": None,
+            "reduce_position": False,
+            "stop_trading": False,
+        }
 
     # --- Вычисляем каждую компоненту ---
     wr_score = _score_win_rate(stats["win_rate"])
@@ -182,7 +189,7 @@ def compute_degradation_score(
     # Проверка падения WR при смене режима
     wr_dropped = False
     if stats["win_rate"] is not None:
-        stats_30d = get_period_stats(currency, days=30)
+        stats_30d = get_period_stats(currency, days=30, model_version=current_version)
         if stats_30d.get("win_rate") is not None and stats["win_rate"] < stats_30d["win_rate"] - 0.10:
             wr_dropped = True
     regime_score = _score_regime_change(regime_changed, wr_dropped)
@@ -256,7 +263,6 @@ def save_health_snapshot(
     degradation_result: dict,
 ) -> ModelHealth:
     """Сохранить результат проверки здоровья модели в БД."""
-
     health = ModelHealth.objects.create(
         currency=currency,
         horizon=horizon,

@@ -65,6 +65,7 @@ class TradeRecord(models.Model):
     EXIT_REASON_CHOICES = [
         ("SL", "Стоп-лосс"),
         ("TP", "Тейк-профит"),
+        ("TRAILING", "Трейлинг-стоп"),
         ("TIMEOUT", "Таймаут"),
         ("MANUAL", "Ручное закрытие"),
         ("SIGNAL", "Противоположный сигнал"),

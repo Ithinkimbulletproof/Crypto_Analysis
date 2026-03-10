@@ -75,22 +75,14 @@ def load_best_params(filename):
 def load_and_preprocess_data_by_currency():
     """
     Загрузить данные для обучения по всем доступным валютам.
-    Список валют фильтруется по CRYPTOPAIRS из .env (как в prepare_data/live_monitor/backtest),
-    чтобы не обучать лишние монеты.
+    Список валют — объединение CRYPTOPAIRS и SIGNAL_PAIRS без повторов
+    (если пара есть в обеих переменных, учитывается один раз).
     """
     data_by_currency = {}
 
-    # Разбираем CRYPTOPAIRS из окружения: формат BTC/USDT,SOL/USDT,...
-    env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
-    allowed_series = set()
-    allowed_underscore = set()
-    if env_pairs:
-        for s in env_pairs.split(","):
-            s = s.strip()
-            if not s:
-                continue
-            allowed_series.add(s)  # формат с "/"
-            allowed_underscore.add(s.replace("/", "_"))  # формат с "_"
+    from django.conf import settings as django_settings
+    allowed_series = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
+    allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE) | django_settings.SIGNAL_PAIRS_UNDERSCORE
 
     for filename in os.listdir(DATA_DIR):
         if filename.startswith("processed_data_") and filename.endswith(".csv"):

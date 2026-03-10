@@ -296,11 +296,10 @@ def train_all_models(
     # Базовые пороги
     threshold_base = combined_volatility * np.sqrt(horizon_hours) * k_adaptive
     
-    # Асимметричные корректировки
-    # Если тренд вверх (price_trend > 0), увеличиваем порог для SHORT (класс 0)
-    # Если тренд вниз (price_trend < 0), увеличиваем порог для LONG (класс 2)
-    threshold_long = threshold_base * (1 + 0.2 * np.maximum(0, -price_trend_normalized))
-    threshold_short = threshold_base * (1 + 0.2 * np.maximum(0, price_trend_normalized))
+    # Асимметричные корректировки (сниженный коэффициент 0.1 для более
+    # сбалансированного распределения LONG/SHORT меток)
+    threshold_long = threshold_base * (1 + 0.1 * np.maximum(0, -price_trend_normalized))
+    threshold_short = threshold_base * (1 + 0.1 * np.maximum(0, price_trend_normalized))
     
     # Значения по умолчанию и ограничители (снижены для уменьшения HOLD-зоны)
     default_threshold = 0.003 if horizon == "1h" else 0.010

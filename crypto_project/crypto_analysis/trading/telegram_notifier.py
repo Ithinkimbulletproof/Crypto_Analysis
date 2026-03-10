@@ -2,16 +2,14 @@
 Telegram-уведомления для торговой системы.
 
 Типы сообщений:
-  1. Ордер выставлен — сигнал + все характеристики ордера
-  2. Сделка закрыта — PnL, причина
-  3. Мониторинг здоровья — алерт при деградации модели
-  4. Heartbeat — если нет ордеров за 24ч, отчёт «система жива»
-
-HOLD сигналы — без уведомлений.
-
-Конфигурация через .env:
-  TELEGRAM_BOT_TOKEN=...
-  TELEGRAM_CHAT_ID=...
+  1. Старт системы
+  2. Heartbeat (каждые 6ч)
+  3. Ордер выставлен
+  4. Сделка закрыта
+  5. Фоновая стратегия — что запущено и почему
+  6. Здоровье моделей — алерт при деградации
+  7. Bybit недоступен
+  8. Торговля остановлена / возобновлена
 """
 
 import logging
@@ -21,45 +19,21 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-# Конфигурация — единый источник из Django settings
 TELEGRAM_BOT_TOKEN = settings.TELEGRAM_BOT_TOKEN
 TELEGRAM_CHAT_ID = settings.TELEGRAM_CHAT_ID
 
-# Словари
-REGIME_NAMES = {
-    "trending_up": "Тренд вверх ↑",
-    "trending_down": "Тренд вниз ↓",
-    "ranging": "Боковик ↔",
-    "volatile": "Высокая волат. ⚡",
-    "transition": "Переходный 🔄",
-}
-
-STRENGTH_NAMES = {
-    "weak": "Слабый (1 модель)",
-    "strong": "Сильный (2 модели)",
-    "very_strong": "Очень сильный (3 модели)",
-}
-
 
 def _is_configured() -> bool:
-    """Проверить, настроен ли Telegram."""
     return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
 
 
 async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
-    """Отправить сообщение через python-telegram-bot (async)."""
     if not _is_configured():
-        logger.debug("[TG] Telegram не настроен, сообщение пропущено")
         return False
-
     try:
         from telegram import Bot
         bot = Bot(token=TELEGRAM_BOT_TOKEN)
-        await bot.send_message(
-            chat_id=TELEGRAM_CHAT_ID,
-            text=text,
-            parse_mode=parse_mode,
-        )
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=parse_mode)
         return True
     except Exception as e:
         logger.error(f"[TG] Ошибка отправки: {e}")
@@ -67,11 +41,8 @@ async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
 
 
 def send_message(text: str, parse_mode: str = "HTML") -> bool:
-    """Синхронная обёртка для отправки сообщения."""
     if not _is_configured():
-        logger.debug("[TG] Telegram не настроен, сообщение пропущено")
         return False
-
     try:
         import asyncio
         try:
@@ -81,10 +52,7 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
         except RuntimeError:
             return asyncio.run(_send_message_async(text, parse_mode))
     except ImportError:
-        logger.warning(
-            "[TG] python-telegram-bot не установлен. "
-            "pip install python-telegram-bot"
-        )
+        logger.warning("[TG] python-telegram-bot не установлен")
         return False
     except Exception as e:
         logger.error(f"[TG] Ошибка отправки: {e}")
@@ -92,97 +60,132 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
 
 
 # ============================================================
-# 1. Сигнал → Ордер выставлен
+# 1. Старт системы
+# ============================================================
+
+def notify_startup(
+    balance_usdt: float,
+    balance_available: float,
+    open_positions: int,
+    signal_pairs: list[str],
+    all_pairs: list[str],
+) -> bool:
+    text = (
+        f"<b>Система запущена</b>\n\n"
+        f"Баланс: ${balance_usdt:.2f} (доступно ${balance_available:.2f})\n"
+        f"Открытых позиций: {open_positions}\n"
+        f"Сигнальные пары: {', '.join(signal_pairs)}\n"
+        f"Фоновые пары: {', '.join(all_pairs)}"
+    )
+    return send_message(text)
+
+
+# ============================================================
+# 2. Heartbeat (каждые 6ч)
+# ============================================================
+
+def notify_heartbeat(
+    balance_usdt: float,
+    balance_available: float,
+    open_positions: int,
+    cycle_count: int,
+    uptime_hours: float,
+    model_health: dict | None = None,
+) -> bool:
+    text = (
+        f"<b>Heartbeat</b>\n\n"
+        f"Баланс: ${balance_usdt:.2f} (доступно ${balance_available:.2f})\n"
+        f"Открытых позиций: {open_positions}\n"
+        f"Циклов: {cycle_count} | Аптайм: {uptime_hours:.1f}ч"
+    )
+    if model_health:
+        text += "\n\nЗдоровье моделей:"
+        for name, val in model_health.items():
+            if isinstance(val, dict):
+                status = val.get("status", "ok")
+                pct = val.get("health_pct")
+                pct_str = f" {pct}%" if pct is not None else ""
+            else:
+                status = val
+                pct_str = ""
+            icon = {"ok": "ok", "warning": "warn", "critical": "CRIT", "stopped": "STOP"}.get(status, "?")
+            text += f"\n  {name}:{pct_str} [{icon}]"
+    return send_message(text)
+
+
+# ============================================================
+# 3. Ордер выставлен
 # ============================================================
 
 def notify_order_placed(
     currency: str,
-    horizon: str,
     direction: str,
-    signal_strength: str,
-    confidence: float,
     entry_price: float,
     sl_price: float,
     tp_price: float,
     sl_percent: float,
     tp_percent: float,
-    qty: str,
-    order_size_usd: float,
-    order_id: str,
-    adx_value: float | None = None,
-    regime: str | None = None,
     leverage: int = 1,
+    order_size_usd: float = 0,
+    confidence: float = 0,
+    # unused kwargs for backward compat
+    **kwargs,
 ) -> bool:
-    """Уведомление: получен сигнал → выставлен ордер."""
-    emoji = "🟢" if direction == "LONG" else "🔴"
-    strength_name = STRENGTH_NAMES.get(signal_strength, signal_strength)
-    regime_name = REGIME_NAMES.get(regime, regime) if regime else "—"
-
+    emoji = "LONG" if direction == "LONG" else "SHORT"
     text = (
-        f"{emoji} <b>СИГНАЛ → ОРДЕР: {direction}</b>\n"
-        f"\n"
-        f"<b>Валюта:</b> {currency}\n"
-        f"<b>Горизонт:</b> {horizon}\n"
-        f"<b>Сила сигнала:</b> {strength_name}\n"
-        f"<b>Уверенность:</b> {confidence:.1%}\n"
+        f"<b>{emoji} {currency}</b>\n\n"
+        f"Вход: {entry_price:.2f}\n"
+        f"SL: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
+        f"TP: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
+        f"Размер: ${order_size_usd:.0f} x{leverage}\n"
+        f"Уверенность: {confidence:.0%}"
     )
-    if adx_value is not None:
-        text += f"<b>ADX:</b> {adx_value:.1f}\n"
-    text += (
-        f"<b>Режим рынка:</b> {regime_name}\n"
-        f"\n"
-        f"💰 <b>Ордер:</b>\n"
-        f"  Цена входа: {entry_price:.2f}\n"
-        f"  Размер: ${order_size_usd:.0f} (qty={qty})\n"
-        f"  Плечо: {leverage}x\n"
-        f"  Стоп-лосс: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
-        f"  Тейк-профит: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
-        f"  Order ID: <code>{order_id}</code>\n"
-    )
-
     return send_message(text)
 
 
 # ============================================================
-# 2. Сделка закрыта
+# 4. Сделка закрыта
 # ============================================================
 
 def notify_trade_closed(
     currency: str,
     direction: str,
-    horizon: str,
     pnl_percent: float,
     exit_reason: str,
     bars_held: int,
     entry_price: float,
     exit_price: float,
+    # unused kwargs for backward compat
+    **kwargs,
 ) -> bool:
-    """Уведомление о закрытой сделке."""
-    is_win = pnl_percent > 0
-    emoji = "✅" if is_win else "❌"
-    pnl_sign = "+" if pnl_percent > 0 else ""
-
-    reason_names = {
-        "SL": "Стоп-лосс",
-        "TP": "Тейк-профит",
-        "TIMEOUT": "Таймаут",
-    }
-    reason_name = reason_names.get(exit_reason, exit_reason)
+    emoji = "+" if pnl_percent > 0 else ""
+    reason_map = {"SL": "SL", "TP": "TP", "TRAILING": "Trail", "TIMEOUT": "Timeout"}
+    reason = reason_map.get(exit_reason, exit_reason)
 
     text = (
-        f"{emoji} <b>Сделка закрыта: {direction} {currency}</b>\n"
-        f"\n"
-        f"<b>PnL:</b> {pnl_sign}{pnl_percent:.2f}%\n"
-        f"<b>Причина:</b> {reason_name}\n"
-        f"<b>Удержание:</b> {bars_held} свечей\n"
-        f"<b>Вход:</b> {entry_price:.2f} → <b>Выход:</b> {exit_price:.2f}\n"
+        f"<b>Закрыта: {direction} {currency}</b>\n\n"
+        f"PnL: {emoji}{pnl_percent:.2f}%\n"
+        f"Причина: {reason}\n"
+        f"Вход: {entry_price:.2f} | Выход: {exit_price:.2f}\n"
+        f"Удержание: {bars_held} свечей"
     )
-
     return send_message(text)
 
 
 # ============================================================
-# 3. Мониторинг здоровья моделей
+# 5. Фоновая стратегия
+# ============================================================
+
+def notify_background_strategy(
+    strategy: str,
+    details: str,
+) -> bool:
+    text = f"<b>Фон: {strategy}</b>\n\n{details}"
+    return send_message(text)
+
+
+# ============================================================
+# 6. Здоровье моделей
 # ============================================================
 
 def notify_health_alert(
@@ -193,171 +196,71 @@ def notify_health_alert(
     reason: str | None = None,
     retrain_recommended: bool = False,
 ) -> bool:
-    """Алерт деградации модели."""
-    if alert_level == "warning":
-        emoji = "⚠️"
-        title = "Модель деградирует"
-    elif alert_level == "critical":
-        emoji = "🚨"
-        title = "Рекомендуется переобучение"
-    elif alert_level == "stopped":
-        emoji = "🛑"
-        title = "Модель деградировала"
-    else:
-        return False  # Не отправляем для "ok"
+    if alert_level == "ok":
+        return False
+
+    level_map = {"warning": "Деградация", "critical": "Критично", "stopped": "Остановлена"}
+    title = level_map.get(alert_level, alert_level)
 
     text = (
-        f"{emoji} <b>{title}</b>\n"
-        f"\n"
-        f"<b>Модель:</b> {currency}/{horizon}\n"
-        f"<b>Degradation:</b> {degradation_score:.2f}\n"
+        f"<b>{title}: {currency}/{horizon}</b>\n\n"
+        f"Score: {degradation_score:.2f}"
     )
     if reason:
-        text += f"<b>Причина:</b> {reason}\n"
+        text += f"\n{reason}"
     if retrain_recommended:
-        text += (
-            f"\n🔧 Рекомендуется переобучение:\n"
-            f"<code>python manage.py train_models {currency}</code>\n"
-        )
-
+        text += f"\n\nНужно переобучение"
     return send_message(text)
 
 
 # ============================================================
-# 4. Торговля приостановлена / возобновлена
-# ============================================================
-
-def notify_trading_paused(
-    reason: str,
-    degradation_details: dict | None = None,
-) -> bool:
-    """Уведомление: торговля остановлена из-за деградации модели."""
-    text = (
-        f"🛑 <b>ТОРГОВЛЯ ПРИОСТАНОВЛЕНА</b>\n"
-        f"\n"
-        f"<b>Причина:</b> {reason}\n"
-    )
-    if degradation_details:
-        for key, val in degradation_details.items():
-            text += f"  • {key}: degradation={val['score']:.2f}\n"
-    text += (
-        f"\n"
-        f"<b>Что делать:</b>\n"
-        f"1. Переобучить модели локально\n"
-        f"2. Загрузить новые файлы моделей на сервер\n"
-        f"3. Перезапустить live_monitor\n"
-        f"\n"
-        f"Система продолжит мониторинг открытых позиций, "
-        f"но новые ордера НЕ будут выставляться."
-    )
-    return send_message(text)
-
-
-def notify_trading_resumed(
-    model_version: str,
-    balance: str | None = None,
-) -> bool:
-    """Уведомление: торговля возобновлена после обновления моделей."""
-    text = (
-        f"✅ <b>ТОРГОВЛЯ ВОЗОБНОВЛЕНА</b>\n"
-        f"\n"
-        f"Обнаружены новые модели.\n"
-        f"Версия: <code>{model_version}</code>\n"
-    )
-    if balance:
-        text += f"Баланс: {balance}\n"
-    text += f"\nСистема начинает торговать."
-    return send_message(text)
-
-
-# ============================================================
-# 5. Heartbeat — система жива
-# ============================================================
-
-def notify_heartbeat(
-    hours_since_last_order: float,
-    open_positions: int,
-    balance: str,
-    cycle_count: int,
-    regimes: dict | None = None,
-) -> bool:
-    """Отчёт: система работает, но сигналов нет."""
-    regimes_text = ""
-    if regimes:
-        for cur, reg in regimes.items():
-            reg_name = REGIME_NAMES.get(reg, reg)
-            regimes_text += f"  {cur}: {reg_name}\n"
-
-    text = (
-        f"💚 <b>Система работает</b>\n"
-        f"\n"
-        f"Последний ордер: {hours_since_last_order:.0f}ч назад\n"
-        f"Открытых позиций: {open_positions}\n"
-        f"Баланс: {balance}\n"
-        f"Циклов выполнено: {cycle_count}\n"
-    )
-    if regimes_text:
-        text += f"\n<b>Режимы рынка:</b>\n{regimes_text}"
-
-    return send_message(text)
-
-
-# ============================================================
-# 6. Периодический отчёт (каждые 6ч / при старте)
+# 7. Bybit недоступен
 # ============================================================
 
 def notify_bybit_both_keys_failed(errors: list) -> bool:
-    """Уведомление: оба API-ключа Bybit не прошли, алгоритм останавливается."""
-    text = (
-        "🛑 <b>Bybit: оба ключа не прошли</b>\n\n"
-        "Подключение к бирже недоступно. Алгоритм остановлен.\n\n"
-        "<b>Причины:</b>\n"
+    parts = "\n".join(f"  {e}" for e in (errors or [])[:5])
+    text = f"<b>Bybit: оба ключа не прошли</b>\n\nАлгоритм остановлен.\n{parts}"
+    return send_message(text)
+
+
+# ============================================================
+# 8. Торговля остановлена / возобновлена
+# ============================================================
+
+def notify_trading_paused(reason: str, degradation_details: dict | None = None) -> bool:
+    text = f"<b>Торговля приостановлена</b>\n\n{reason}"
+    if degradation_details:
+        for key, val in degradation_details.items():
+            text += f"\n  {key}: {val['score']:.2f}"
+    return send_message(text)
+
+
+def notify_trading_resumed(model_version: str, balance: str | None = None) -> bool:
+    text = f"<b>Торговля возобновлена</b>\n\nВерсия: {model_version}"
+    if balance:
+        text += f"\nБаланс: {balance}"
+    return send_message(text)
+
+
+# ============================================================
+# Legacy aliases (backward compat)
+# ============================================================
+
+def notify_status_report(**kwargs) -> bool:
+    """Перенаправляем старые вызовы в heartbeat или startup."""
+    if kwargs.get("is_startup"):
+        return notify_startup(
+            balance_usdt=kwargs.get("balance_usdt", 0),
+            balance_available=kwargs.get("balance_available", 0),
+            open_positions=len(kwargs.get("open_positions", [])),
+            signal_pairs=list(settings.SIGNAL_PAIRS),
+            all_pairs=list(settings.CRYPTOPAIRS),
+        )
+    return notify_heartbeat(
+        balance_usdt=kwargs.get("balance_usdt", 0),
+        balance_available=kwargs.get("balance_available", 0),
+        open_positions=len(kwargs.get("open_positions", [])),
+        cycle_count=kwargs.get("cycle_count", 0),
+        uptime_hours=kwargs.get("uptime_hours", 0),
+        model_health=kwargs.get("model_health"),
     )
-    for err in (errors or [])[:5]:
-        text += f"  • {err}\n"
-    return send_message(text)
-
-
-def notify_status_report(
-    balance_usdt: float,
-    balance_available: float,
-    open_positions: list,
-    model_health: dict | None = None,
-    cycle_count: int = 0,
-    uptime_hours: float = 0,
-    is_startup: bool = False,
-) -> bool:
-    """Статус-отчёт: баланс, позиции, здоровье моделей (в %)."""
-    title = "🚀 Система запущена" if is_startup else "📊 Отчёт (каждые 6ч)"
-
-    text = f"<b>{title}</b>\n\n"
-    text += f"💰 <b>USDT баланс:</b> ${balance_usdt:.2f}\n"
-    text += f"💰 <b>Доступно:</b> ${balance_available:.2f}\n"
-
-    if open_positions:
-        text += f"\n📂 <b>Открытые позиции ({len(open_positions)}):</b>\n"
-        for pos in open_positions:
-            text += f"  • {pos['currency']} {pos['direction']} @ {pos['entry_price']:.2f}\n"
-    else:
-        text += "\n📂 Открытых позиций нет\n"
-
-    if model_health:
-        text += "\n🏥 <b>Здоровье моделей:</b>\n"
-        for name, val in model_health.items():
-            if isinstance(val, dict):
-                status = val.get("status", "ok")
-                health_pct = val.get("health_pct")
-                pct_str = f" {health_pct}%" if health_pct is not None else ""
-            else:
-                status = val
-                pct_str = ""
-            emoji = {"ok": "✅", "warning": "⚠️", "critical": "🚨", "stopped": "🛑"}.get(status, "❓")
-            status_label = "" if status == "ok" else f" ({status})"
-            text += f"  {emoji} {name}:{pct_str}{status_label}\n"
-    else:
-        text += "\n🏥 Модели: снимков здоровья нет (запусти performance_monitor для расчёта)\n"
-
-    if cycle_count > 0:
-        text += f"\n🔄 Циклов: {cycle_count} | Аптайм: {uptime_hours:.1f}ч\n"
-
-    return send_message(text)

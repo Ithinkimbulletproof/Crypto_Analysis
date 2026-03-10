@@ -56,6 +56,9 @@ from crypto_analysis.trading.bybit_executor import (
     close_existing_position,
     open_position as bybit_open_position,
     check_balance,
+    update_trading_stop,
+    get_funding_rate,
+    get_recent_closed_pnl,
     DEFAULT_ORDER_SIZE_USD,
 )
 from crypto_analysis.trading.performance_monitor import (
@@ -74,13 +77,23 @@ from crypto_analysis.trading.trade_journal import (
     open_trade,
 )
 from crypto_analysis.trading import telegram_notifier as tg
-
+from crypto_analysis.trading.funding_farming import (
+    run_funding_farm_cycle,
+    get_funding_positions,
+    close_all_funding_farms,
+)
+from crypto_analysis.trading.grid_trading import (
+    run_grid_cycle,
+    get_grid_positions,
+    close_all_grid_positions,
+)
 logger = logging.getLogger(__name__)
 
 # Константы
 DATA_DIR = "data_exports"
 DEFAULT_LOOKBACK = 48
-DEFAULT_INTERVAL = 3600  # 1 час в секундах
+DEFAULT_INTERVAL = 3600  # 1 час в секундах (когда нет открытых позиций)
+INTERVAL_WITH_POSITION_SEC = 15 * 60  # 15 мин — при открытом ордере (чаще проверять скользящий)
 
 # Bybit fees
 MAKER_FEE = 0.0001
@@ -93,8 +106,8 @@ MAX_HOLDING_PERIODS = {
     "24h": 36,  # синхрон с бэктестом (меньше накопление убытков)
 }
 
-# Входим только по strong/very_strong (по бэктесту weak даёт отрицательный avg PnL)
-MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
+# Входим только по very_strong на 24h (weak/strong по бэктесту дают слабый или отрицательный avg PnL)
+MIN_STRENGTH_FOR_24H = ("very_strong",)
 
 # Ранг силы сигнала для приоритизации (больше = лучше)
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
@@ -106,11 +119,19 @@ ORDER_SIZE_USD = 5.0
 LEVERAGE_BY_STRENGTH = {
     "weak": 1,
     "strong": 2,
-    "very_strong": 5,
+    "very_strong": 7,
 }
+
+# Trailing Stop (синхрон с бэктестом)
+TRAILING_ACTIVATION = 1.0    # активация после 100% TP
+TRAILING_LOCK_RATIO = 0.50   # lock 50% профита при 100-149% TP
+TRAILING_LOCK_150 = 0.60     # lock 60% при 150-199% TP
+TRAILING_LOCK_200 = 0.70     # lock 70% при 200%+ TP
 
 # Heartbeat: если за 24ч нет ни одного нового ордера
 HEARTBEAT_INTERVAL_HOURS = 24
+# Периодический статус-отчёт в Telegram (каждые 6ч; при старте не дублируем — только «LIVE MONITOR запущен»)
+STATUS_REPORT_INTERVAL_HOURS = 6
 
 
 class Command(BaseCommand):
@@ -123,13 +144,15 @@ class Command(BaseCommand):
         self._model_version = ""     # Хэш текущих моделей
         self._last_sltp_optimization = None
         self._last_heartbeat = None
+        self._last_status_report = None  # первый отчёт через 6ч (при старте — только «LIVE MONITOR запущен»)
+        self._run_start = None
         self._known_regimes = {}  # {currency: regime}
         self._cycle_count = 0
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--interval", type=int, default=DEFAULT_INTERVAL,
-            help="Интервал между циклами в секундах (по умолчанию 3600 = 1 час)",
+            help="Интервал между циклами в секундах, когда нет открытых позиций (по умолчанию 3600). При открытой позиции — 15 мин.",
         )
         parser.add_argument(
             "--once", action="store_true", default=False,
@@ -160,22 +183,19 @@ class Command(BaseCommand):
         if startup_currencies:
             self._startup_health_check(startup_currencies)
 
-        # Стартовый отчёт в Telegram
         balance = check_balance()
-        balance_str = f"${balance['available']:.2f}" if balance else "N/A"
-        status = (
-            "⏸ НА ПАУЗЕ (ожидание новых моделей)"
-            if self._trading_paused
-            else "✅ Торговля активна"
+        bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
+        bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
+        open_count = len(get_open_trades())
+        tg.notify_startup(
+            balance_usdt=bal_total,
+            balance_available=bal_avail,
+            open_positions=open_count,
+            signal_pairs=list(django_settings.SIGNAL_PAIRS),
+            all_pairs=list(django_settings.CRYPTOPAIRS),
         )
-        tg.send_message(
-            f"🚀 <b>LIVE MONITOR запущен</b>\n\n"
-            f"Статус: {status}\n"
-            f"Версия моделей: <code>{self._model_version}</code>\n"
-            f"Интервал: {interval/3600:.0f}ч\n"
-            f"Ордер: ${ORDER_SIZE_USD}\n"
-            f"Баланс: {balance_str}"
-        )
+        self._last_status_report = timezone.now()
+        self._run_start = time.time()
 
         while self._running:
             try:
@@ -191,14 +211,19 @@ class Command(BaseCommand):
                 elapsed = time.time() - cycle_start
                 logger.info(f"--- Цикл #{self._cycle_count} завершён за {elapsed:.0f}с ---")
 
+                self._check_status_report()
+
                 if run_once:
                     logger.info("Режим --once: выход")
                     break
 
-                # Ожидание до следующего цикла
-                sleep_time = max(0, interval - elapsed)
+                # Интервал: 15 мин при открытых позициях (чаще проверять скользящий), иначе 1 ч
+                open_trades = get_open_trades()
+                effective_interval = INTERVAL_WITH_POSITION_SEC if open_trades else interval
+                sleep_time = max(0, effective_interval - elapsed)
                 if sleep_time > 0:
-                    logger.info(f"Следующий цикл через {sleep_time:.0f}с...")
+                    label = "15 мин (есть позиции)" if open_trades else f"{interval/3600:.1f}ч"
+                    logger.info(f"Следующий цикл через {sleep_time:.0f}с ({label})...")
                     time.sleep(sleep_time)
 
             except KeyboardInterrupt:
@@ -253,11 +278,9 @@ class Command(BaseCommand):
             f.replace("unified_data_", "").replace(".csv", "")
             for f in unified_files
         ]
-        # Только пары из CRYPTOPAIRS (синхрон с бэктестом и prepare_data)
-        env_pairs = os.getenv("CRYPTOPAIRS", "").strip()
-        if env_pairs:
-            allowed = [s.strip().replace("/", "_") for s in env_pairs.split(",") if s.strip()]
-            currencies = [c for c in currencies if c in allowed]
+        from django.conf import settings as django_settings
+        allowed_all = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+        currencies = [c for c in currencies if c in allowed_all]
         logger.info(f"[2/7] Валюты: {', '.join(currencies)}")
 
         # === 3. Проверка и закрытие открытых позиций ===
@@ -276,7 +299,8 @@ class Command(BaseCommand):
         regime_changes = {}
         signal_candidates = []  # Кандидаты: dict с данными сигнала по каждой монете
 
-        # Проверяем открытые позиции: допускаем несколько (макс. 1 на монету)
+        # Проверяем только направленные позиции (farming не блокирует сигналы —
+        # при появлении сигнала farming закрывается, освобождая капитал)
         all_open = get_open_trades()
         open_currencies = {t.currency for t in all_open}
         if open_currencies:
@@ -334,6 +358,25 @@ class Command(BaseCommand):
 
         # === 4b. Открываем по одному ордеру на каждый сильный сигнал (макс. 1 на монету) ===
         if signal_candidates and not self._trading_paused:
+            # Перед ордером: закрываем ВСЕ фоновые стратегии, освобождая капитал
+            ff_active = get_funding_positions()
+            gr_active = get_grid_positions()
+            if ff_active or gr_active:
+                logger.info(
+                    f"  🔄 Есть сигнал — закрываем фоновые стратегии "
+                    f"(funding={len(ff_active)}, grid={len(gr_active)})..."
+                )
+                bg_closed = []
+                if ff_active:
+                    bg_closed += [f"funding:{c}" for c in close_all_funding_farms()]
+                if gr_active:
+                    bg_closed += [f"grid:{c}" for c in close_all_grid_positions()]
+                if bg_closed:
+                    tg.notify_background_strategy(
+                        "Фон закрыт",
+                        f"Закрыто: {', '.join(bg_closed)}\nПричина: сигнал на вход",
+                    )
+
             opened_count = 0
             for sig in signal_candidates:
                 opened = self._execute_signal(sig)
@@ -341,6 +384,108 @@ class Command(BaseCommand):
                     opened_count += 1
             if opened_count:
                 logger.info(f"  📈 Открыто {opened_count} новых позиций")
+
+        # === 4c. Фоновая стратегия (деньги не должны простаивать) ===
+        # Логика выбора:
+        #   - Если есть направленная позиция → ничего (капитал занят)
+        #   - Боковик (HMM 0) и funding rate < порога → Grid
+        #   - Funding rate > порога → Funding farming
+        #   - Иначе → ничего
+        try:
+            _fresh_open = get_open_trades()
+            dir_currencies = {t.currency for t in _fresh_open}
+
+            if not dir_currencies:
+                best_funding_rate = 0.0
+                best_funding_cur = None
+                any_ranging = False
+
+                for currency in currencies:
+                    rate = get_funding_rate(currency)
+                    if rate and rate > best_funding_rate:
+                        best_funding_rate = rate
+                        best_funding_cur = currency
+
+                    hmm_regime = regime_changes.get(currency)
+                    cur_regime = self._known_regimes.get(currency)
+                    if cur_regime == 0:
+                        any_ranging = True
+
+                FUNDING_THRESHOLD = 0.0005
+
+                if best_funding_rate >= FUNDING_THRESHOLD:
+                    # Funding выгоднее — закрываем grid если есть, запускаем funding
+                    gr_active = get_grid_positions()
+                    if gr_active:
+                        gr_closed = close_all_grid_positions()
+                        if gr_closed:
+                            logger.info(f"  [BG] Grid закрыт → переход на funding")
+
+                    ff_result = run_funding_farm_cycle(currencies, dir_currencies)
+                    if ff_result["opened"]:
+                        tg.notify_background_strategy(
+                            "Funding открыт",
+                            f"Пары: {', '.join(ff_result['opened'])}\nRate: {best_funding_rate:.4%}",
+                        )
+                    if ff_result["closed"]:
+                        logger.info(f"  [FUNDING] Закрыто: {ff_result['closed']}")
+                    if ff_result["opened"] or ff_result["closed"]:
+                        logger.info(
+                            f"  [FUNDING] Открыто: {ff_result['opened']} | "
+                            f"Закрыто: {ff_result['closed']}"
+                        )
+
+                elif any_ranging:
+                    # Боковик и funding не выгоден → Grid
+                    ff_active = get_funding_positions()
+                    if ff_active:
+                        ff_closed = close_all_funding_farms()
+                        if ff_closed:
+                            logger.info(f"  [BG] Funding закрыт → переход на grid")
+
+                    for currency in currencies:
+                        if currency in dir_currencies:
+                            continue
+                        cur_regime = self._known_regimes.get(currency)
+                        if cur_regime != 0:
+                            continue
+                        try:
+                            df = pd.read_csv(
+                                os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
+                            )
+                            closes = df["close_price"].tolist()[-50:]
+                            highs = df["high_price"].tolist()[-50:]
+                            lows = df["low_price"].tolist()[-50:]
+                            gr_result = run_grid_cycle(
+                                currency, closes, highs, lows, dir_currencies
+                            )
+                            if gr_result["action"] in ("opened", "managed"):
+                                logger.info(
+                                    f"  [GRID] {currency}: {gr_result['action']} "
+                                    f"— {gr_result['details']}"
+                                )
+                            if gr_result["action"] == "opened":
+                                tg.notify_background_strategy(
+                                    "Grid открыт",
+                                    f"Пара: {currency}\n{gr_result['details']}",
+                                )
+                        except Exception as e:
+                            logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
+                else:
+                    logger.info("  [BG] Нет подходящих условий для фоновых стратегий")
+                    ff_pos = get_funding_positions()
+                    gr_pos = get_grid_positions()
+                    if ff_pos:
+                        logger.info(f"  [BG] Активных funding: {len(ff_pos)}")
+                    if gr_pos:
+                        logger.info(f"  [BG] Активных grid: {len(gr_pos)}")
+            else:
+                logger.info(
+                    f"  [BG] Капитал занят ({len(dir_currencies)} позиций) — "
+                    f"фоновые стратегии не запускаются"
+                )
+        except Exception as e:
+            logger.error(f"  [BG] Ошибка фоновой стратегии: {e}", exc_info=True)
 
         # === 5. Мониторинг здоровья моделей ===
         logger.info("[5/7] Проверка здоровья моделей...")
@@ -430,8 +575,11 @@ class Command(BaseCommand):
                     continue
 
                 signal_strength = pred.get("signal_strength", "weak")
-                # Фильтр по силе сигнала (только strong/very_strong)
+                # Фильтр по силе сигнала: в бою используем только very_strong на 24h
                 if signal_strength not in MIN_STRENGTH_FOR_24H:
+                    continue
+
+                if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
                     continue
                 confidence = pred["confidence"]
                 current_price = float(window["close_price"].iloc[-1])
@@ -630,7 +778,15 @@ class Command(BaseCommand):
                 is_paper=False,
             )
 
-            # Telegram: сигнал + ордер выставлен
+            # В уведомлении TP/SL пересчитываем от фактической цены входа:
+            # для SHORT — TP < entry < SL, для LONG — SL < entry < TP
+            entry = float(actual_entry)
+            if signal_type == "SHORT":
+                display_sl = entry * (1 + sl_pct)
+                display_tp = entry * (1 - tp_pct)
+            else:
+                display_sl = entry * (1 - sl_pct)
+                display_tp = entry * (1 + tp_pct)
             tg.notify_order_placed(
                 currency=currency,
                 horizon=horizon,
@@ -638,8 +794,8 @@ class Command(BaseCommand):
                 signal_strength=signal_strength,
                 confidence=confidence,
                 entry_price=actual_entry,
-                sl_price=sl_price,
-                tp_price=tp_price,
+                sl_price=display_sl,
+                tp_price=display_tp,
                 sl_percent=sl_pct,
                 tp_percent=tp_pct,
                 qty=actual_qty,
@@ -662,11 +818,6 @@ class Command(BaseCommand):
             logger.warning(
                 f"  ❌ Не удалось выставить ордер {signal_type} "
                 f"{currency}"
-            )
-            tg.send_message(
-                f"⚠️ <b>Ордер не выставлен</b>\n\n"
-                f"Сигнал: {signal_type} {currency}/{horizon}\n"
-                f"Причина: ошибка Bybit API"
             )
             return False
 
@@ -705,49 +856,48 @@ class Command(BaseCommand):
         exchange_pos = check_exchange_position(currency)
 
         if exchange_pos and exchange_pos["size"] == 0:
-            # Позиция закрыта на бирже (SL/TP сработал)
-            logger.info(
-                f"  Позиция #{trade.id} {currency} закрыта на бирже "
-                f"(вероятно SL/TP)"
-            )
+            # Позиция size=0 на бирже. Нужно убедиться, что это именно ТЕКУЩАЯ сделка закрылась.
+            closed = get_recent_closed_pnl(currency, limit=3)
 
-            # Получаем текущую цену для расчёта PnL
-            data_file = os.path.join(
-                DATA_DIR, f"unified_data_{currency}.csv"
-            )
-            current_price = trade.entry_price  # fallback
-            current_time = timezone.now()
+            trade_entry_ms = int(trade.entry_time.timestamp() * 1000) if trade.entry_time else 0
+            closed_time_ms = closed.get("updatedTime", 0) if closed else 0
 
-            if os.path.exists(data_file):
-                df = pd.read_csv(data_file)
-                if np.issubdtype(df["date"].dtype, np.number):
-                    df["date"] = pd.to_datetime(df["date"], unit="s")
-                else:
-                    df["date"] = pd.to_datetime(df["date"])
-                current_price = float(df["close_price"].iloc[-1])
-                current_time = df["date"].iloc[-1]
-
-            # Определяем причину закрытия
-            if trade.direction == "LONG":
-                if current_price <= trade.sl_price * 1.001:
-                    exit_reason = "SL"
-                    exit_price = trade.sl_price
-                elif current_price >= trade.tp_price * 0.999:
-                    exit_reason = "TP"
-                    exit_price = trade.tp_price
-                else:
-                    exit_reason = "SL"  # Скорее всего SL
-                    exit_price = current_price
+            if closed and closed_time_ms > trade_entry_ms and closed.get("avgExitPrice"):
+                actual_exit_price = closed["avgExitPrice"]
             else:
-                if current_price >= trade.sl_price * 0.999:
+                logger.warning(
+                    f"  ⚠️ Позиция #{trade.id} {currency}: size=0, но нет свежего закрытия "
+                    f"(closed_time={closed_time_ms}, entry_time={trade_entry_ms}). "
+                    f"Пропускаем — позиция могла только открыться."
+                )
+                return
+            current_time = timezone.now()
+            exit_price = actual_exit_price
+
+            entry = float(trade.entry_price)
+            trailing_active = (
+                (trade.direction == "LONG" and trade.sl_price > entry)
+                or (trade.direction == "SHORT" and trade.sl_price < entry)
+            )
+            if trade.direction == "LONG":
+                if actual_exit_price < entry:
                     exit_reason = "SL"
-                    exit_price = trade.sl_price
-                elif current_price <= trade.tp_price * 1.001:
-                    exit_reason = "TP"
-                    exit_price = trade.tp_price
+                elif actual_exit_price > entry:
+                    exit_reason = "TRAILING" if trailing_active else "TP"
                 else:
                     exit_reason = "SL"
-                    exit_price = current_price
+            else:
+                if actual_exit_price > entry:
+                    exit_reason = "SL"
+                elif actual_exit_price < entry:
+                    exit_reason = "TRAILING" if trailing_active else "TP"
+                else:
+                    exit_reason = "SL"
+
+            logger.info(
+                f"  Позиция #{trade.id} {currency} закрыта на бирже: {exit_reason} "
+                f"(выход {actual_exit_price:.2f}, вход {entry:.2f})"
+            )
 
             entry_time = pd.Timestamp(trade.entry_time)
             if hasattr(entry_time, "tz") and entry_time.tz is not None:
@@ -759,10 +909,11 @@ class Command(BaseCommand):
             bars_held = int(hours_held)
 
             funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-            # LONG платит funding, SHORT получает (при положительном funding rate)
-            funding_cost = funding_periods * FUNDING_RATE
+            real_rate = get_funding_rate(currency)
+            rate = real_rate if real_rate is not None else FUNDING_RATE
+            funding_cost = funding_periods * rate
             if trade.direction == "SHORT":
-                funding_cost = -funding_cost  # SHORT получает кредит
+                funding_cost = -funding_cost
 
             close_trade(
                 trade=trade,
@@ -770,7 +921,7 @@ class Command(BaseCommand):
                 exit_time=current_time,
                 exit_reason=exit_reason,
                 bars_held=bars_held,
-                fees_paid=TAKER_FEE * 2,  # Market ордер: taker на вход + taker на выход
+                fees_paid=TAKER_FEE * 2,
                 funding_paid=funding_cost,
             )
 
@@ -786,7 +937,7 @@ class Command(BaseCommand):
             )
             return
 
-        # Позиция ещё открыта на бирже — проверяем TIMEOUT
+        # Позиция ещё открыта на бирже — trailing stop + TIMEOUT
         data_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
         if not os.path.exists(data_file):
             return
@@ -810,19 +961,59 @@ class Command(BaseCommand):
         hours_held = (current_ts - entry_time).total_seconds() / 3600
         bars_held = int(hours_held)
 
+        # --- Trailing Stop: подтягиваем SL если цена прошла TP ---
+        if trade.tp_percent and trade.tp_percent > 0:
+            df_since_entry = df[df["date"] >= entry_time]
+            if trade.direction == "LONG":
+                extreme_price = float(df_since_entry["high_price"].max()) if len(df_since_entry) > 0 else current_price
+                progress = (extreme_price - trade.entry_price) / trade.entry_price / trade.tp_percent
+            else:
+                extreme_price = float(df_since_entry["low_price"].min()) if len(df_since_entry) > 0 else current_price
+                progress = (trade.entry_price - extreme_price) / trade.entry_price / trade.tp_percent
+
+            if progress >= TRAILING_ACTIVATION:
+                if progress >= 2.0:
+                    lock = TRAILING_LOCK_200
+                elif progress >= 1.5:
+                    lock = TRAILING_LOCK_150
+                else:
+                    lock = TRAILING_LOCK_RATIO
+
+                if trade.direction == "LONG":
+                    new_sl = trade.entry_price + lock * (extreme_price - trade.entry_price)
+                    should_update = new_sl > trade.sl_price
+                else:
+                    new_sl = trade.entry_price - lock * (trade.entry_price - extreme_price)
+                    should_update = new_sl < trade.sl_price
+
+                if should_update:
+                    ok = update_trading_stop(currency, sl_price=new_sl, tp_price=None)
+                    if ok:
+                        old_sl = trade.sl_price
+                        trade.sl_price = new_sl
+                        trade.save(update_fields=["sl_price", "updated_at"])
+                        logger.info(
+                            f"  TRAILING: #{trade.id} {currency} {trade.direction} "
+                            f"SL {old_sl:.4f} → {new_sl:.4f} "
+                            f"(lock={lock:.0%}, progress={progress:.1%})"
+                        )
+                        logger.info(
+                            f"  TRAILING-TG: {currency} SL {old_sl:.4f}→{new_sl:.4f}"
+                        )
+
         if bars_held >= max_bars:
             logger.info(
                 f"  TIMEOUT: позиция #{trade.id} {currency} "
                 f"удерживается {bars_held} свечей (макс {max_bars})"
             )
 
-            # Закрываем на бирже
             close_result = close_existing_position(currency)
-            exit_price = current_price  # приблизительно
+            exit_price = current_price
 
             funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-            # LONG платит funding, SHORT получает
-            funding_cost = funding_periods * FUNDING_RATE
+            real_rate = get_funding_rate(currency)
+            rate = real_rate if real_rate is not None else FUNDING_RATE
+            funding_cost = funding_periods * rate
             if trade.direction == "SHORT":
                 funding_cost = -funding_cost
 
@@ -832,7 +1023,7 @@ class Command(BaseCommand):
                 exit_time=current_time,
                 exit_reason="TIMEOUT",
                 bars_held=bars_held,
-                fees_paid=TAKER_FEE * 2,  # Market ордер: taker на вход + taker на выход
+                fees_paid=TAKER_FEE * 2,
                 funding_paid=funding_cost,
             )
 
@@ -1013,6 +1204,43 @@ class Command(BaseCommand):
         return True
 
     # ==========================================================
+    # Статус-отчёт каждые 6ч (без дублирования при старте)
+    # ==========================================================
+
+    def _check_status_report(self):
+        """Раз в 6ч отправить полный статус-отчёт в Telegram (при старте уже отправлено «LIVE MONITOR запущен»)."""
+        if self._last_status_report is None or self._run_start is None:
+            return
+        now = timezone.now()
+        sec_since = (now - self._last_status_report).total_seconds()
+        if sec_since < STATUS_REPORT_INTERVAL_HOURS * 3600:
+            return
+        try:
+            from crypto_analysis.management.commands.make_predictions import (
+                _get_balance_info,
+                _get_model_health,
+            )
+            from crypto_analysis.trading.telegram_notifier import notify_heartbeat
+
+            bal = _get_balance_info()
+            open_trades = get_open_trades()
+            health = _get_model_health()
+            uptime_hours = (time.time() - self._run_start) / 3600
+
+            notify_heartbeat(
+                balance_usdt=bal.get("usdt_wallet", bal.get("total", 0)),
+                balance_available=bal.get("usdt_available", bal.get("available", 0)),
+                open_positions=len(open_trades),
+                cycle_count=self._cycle_count,
+                uptime_hours=uptime_hours,
+                model_health=health,
+            )
+            self._last_status_report = now
+            logger.info("[STATUS] Отправлен 6-часовой отчёт в Telegram")
+        except Exception as e:
+            logger.warning("Ошибка отправки 6-часового отчёта: %s", e)
+
+    # ==========================================================
     # Heartbeat
     # ==========================================================
 
@@ -1046,17 +1274,17 @@ class Command(BaseCommand):
 
         if should_send:
             balance = check_balance()
-            balance_str = (
-                f"${balance['available']:.2f}" if balance else "N/A"
-            )
+            bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
+            bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
             open_count = len(get_open_trades())
+            uptime_hours = (time.time() - self._run_start) / 3600
 
             tg.notify_heartbeat(
-                hours_since_last_order=hours_since,
+                balance_usdt=bal_total,
+                balance_available=bal_avail,
                 open_positions=open_count,
-                balance=balance_str,
                 cycle_count=self._cycle_count,
-                regimes=self._known_regimes,
+                uptime_hours=uptime_hours,
             )
             self._last_heartbeat = now
             logger.info("[HEARTBEAT] Отправлен отчёт о работоспособности")
