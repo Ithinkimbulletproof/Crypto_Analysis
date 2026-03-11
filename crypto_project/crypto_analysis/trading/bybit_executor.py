@@ -58,9 +58,18 @@ def _is_fallback_configured() -> bool:
     return bool(BYBIT_API_KEY_2 and BYBIT_API_SECRET_2)
 
 
+# На Bybit для дешёвых мем-коинов linear perpetual идёт как 1000XXXUSDT
+BYBIT_1000_PREFIX_BASE = {"PEPE", "SHIB", "FLOKI", "BONK"}
+
+
 def _to_bybit_symbol(currency: str) -> str:
-    """Преобразовать наш формат валюты в символ Bybit (BTC_USDT -> BTCUSDT)."""
-    return currency.replace("_", "").replace("/", "")
+    """Преобразовать наш формат валюты в символ Bybit (BTC_USDT -> BTCUSDT).
+    Для мем-коинов — 1000PEPEUSDT и т.д."""
+    raw = currency.replace("_", "").replace("/", "")
+    base = raw.removesuffix("USDT")
+    if base in BYBIT_1000_PREFIX_BASE:
+        return "1000" + raw
+    return raw
 
 
 def get_session(use_secondary: bool = False):

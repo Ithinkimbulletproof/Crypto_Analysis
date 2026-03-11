@@ -231,6 +231,31 @@ def notify_trade_closed(
 
 
 # ============================================================
+# 4.1 Trailing stop обновлён
+# ============================================================
+
+def notify_trailing_update(
+    currency: str,
+    direction: str,
+    old_sl: float,
+    new_sl: float,
+    lock: float,
+    progress: float,
+) -> bool:
+    """
+    Короткое уведомление при срабатывании кастомного trailing-стопа.
+    """
+    dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
+    text = (
+        f"🔁 <b>Trailing обновлён</b>\n"
+        f"{dir_emoji} {currency}\n"
+        f"SL: {old_sl:.4f} → {new_sl:.4f}\n"
+        f"Lock: {lock:.0%} | Progress: {progress:.1%}"
+    )
+    return send_message(text)
+
+
+# ============================================================
 # 5. Фоновая стратегия
 # ============================================================
 

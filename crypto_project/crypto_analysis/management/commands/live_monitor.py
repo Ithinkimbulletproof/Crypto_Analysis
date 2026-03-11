@@ -59,7 +59,6 @@ from crypto_analysis.trading.bybit_executor import (
     update_trading_stop,
     get_funding_rate,
     get_recent_closed_pnl,
-    DEFAULT_ORDER_SIZE_USD,
 )
 from crypto_analysis.trading.performance_monitor import (
     check_all_models,
@@ -115,8 +114,9 @@ from crypto_analysis.management.commands.backtest import BACKTEST_FILTERS
 # Ранг силы сигнала для приоритизации (больше = лучше)
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 
-# Размер ордера
-ORDER_SIZE_USD = 5.0
+# Размер ордера: % от доступного баланса, но не менее Bybit min notional
+POSITION_SIZE_PCT = 0.10   # 10% баланса
+MIN_ORDER_USD = 5.0        # минимум Bybit
 
 # Плечо по силе сигнала (синхрон с бэктестом)
 LEVERAGE_BY_STRENGTH = {
@@ -178,7 +178,7 @@ class Command(BaseCommand):
         logger.info(f"{'='*60}")
         logger.info(f"  LIVE MONITOR запущен (TRADING)")
         logger.info(f"  Интервал: {interval}с ({interval/3600:.1f}ч) | Once: {run_once}")
-        logger.info(f"  Размер ордера: ${ORDER_SIZE_USD}")
+        logger.info(f"  Размер ордера: {POSITION_SIZE_PCT*100:.0f}% баланса (мин ${MIN_ORDER_USD})")
         logger.info(f"{'='*60}")
 
         # Стартовая проверка: обнаружение моделей и проверка здоровья
@@ -757,12 +757,17 @@ class Command(BaseCommand):
 
         leverage = LEVERAGE_BY_STRENGTH.get(signal_strength, 1)
 
+        bal = check_balance()
+        avail = bal.get("usdt_available", bal.get("available", 0)) if bal else 0
+        order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
+        logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
+
         bybit_result = bybit_open_position(
             currency=currency,
             direction=signal_type,
             sl_price=sl_price,
             tp_price=tp_price,
-            order_size_usd=ORDER_SIZE_USD,
+            order_size_usd=order_size_usd,
             leverage=leverage,
         )
 
@@ -816,7 +821,7 @@ class Command(BaseCommand):
                 sl_percent=sl_pct,
                 tp_percent=tp_pct,
                 qty=actual_qty,
-                order_size_usd=ORDER_SIZE_USD,
+                order_size_usd=order_size_usd,
                 order_id=order_id,
                 adx_value=pred.get("adx_value"),
                 regime=regime,
@@ -1014,8 +1019,13 @@ class Command(BaseCommand):
                             f"SL {old_sl:.4f} → {new_sl:.4f} "
                             f"(lock={lock:.0%}, progress={progress:.1%})"
                         )
-                        logger.info(
-                            f"  TRAILING-TG: {currency} SL {old_sl:.4f}→{new_sl:.4f}"
+                        tg.notify_trailing_update(
+                            currency=currency,
+                            direction=trade.direction,
+                            old_sl=old_sl,
+                            new_sl=new_sl,
+                            lock=lock,
+                            progress=progress,
                         )
 
         if bars_held >= max_bars:

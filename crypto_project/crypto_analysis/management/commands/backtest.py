@@ -23,10 +23,12 @@ FUNDING_RATE = 0.0001  # 0.01% каждые 8 часов (среднее зна�
 FUNDING_INTERVAL_HOURS = 8  # Funding rate каждые 8 часов
 
 DEFAULT_LOOKBACK = 48
-# Размер ордера как в live: фикс $5; при стартовом депо $10 = 50% на сделку
-ORDER_SIZE_USD = 5.0
-INITIAL_BALANCE_USD = 10.0
-POSITION_SIZE = ORDER_SIZE_USD / INITIAL_BALANCE_USD  # 0.5 для $10 депо (как в live)
+# Размер ордера: % от текущего баланса (10% = умеренный риск).
+# В live Bybit требует min notional ~$5, поэтому на мелком депо
+# фактический размер будет max(balance * PCT, MIN_ORDER_USD).
+POSITION_SIZE_PCT = 0.10          # 10% баланса на сделку
+MIN_ORDER_USD = 5.0               # минимум Bybit
+INITIAL_BALANCE_USD = 100.0       # стартовый депо для бэктеста
 MODEL_DIR = "models"
 
 # Дополнительные фильтры
@@ -500,9 +502,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 # Плечо по силе сигнала: PnL в % цены умножаем на leverage для дохода на капитал
                 leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
                 pnl_effective = pnl_pct * leverage
-                trade_size = balance * POSITION_SIZE
+                trade_size = max(balance * POSITION_SIZE_PCT, MIN_ORDER_USD / INITIAL_BALANCE_USD)
                 balance += pnl_effective * trade_size
-                
+
                 # Фактическое движение цены в направлении сигнала
                 if position == "LONG":
                     actual_move_pct = (exit_price - entry_price) / entry_price * 100
@@ -620,7 +622,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         
         leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
         pnl_effective = pnl_pct * leverage
-        trade_size = balance * POSITION_SIZE
+        trade_size = max(balance * POSITION_SIZE_PCT, MIN_ORDER_USD / INITIAL_BALANCE_USD)
         balance += pnl_effective * trade_size
         
         if position == "LONG":
@@ -1531,7 +1533,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 sl_price = entry_price * (1 + stop_loss_pct)
                 tp_price = entry_price * (1 - take_profit_pct)
 
-            trade_size = balance * POSITION_SIZE
+            trade_size = max(balance * POSITION_SIZE_PCT, MIN_ORDER_USD / INITIAL_BALANCE_USD)
             open_positions.append({
                 "currency": cur,
                 "type": sig,
@@ -1689,7 +1691,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"\n{'='*60}")
     logging.info(f"📊 РЕЗУЛЬТАТЫ ПОРТФЕЛЬНОГО БЭКТЕСТА [ADAPTIVE ATR]")
     logging.info(f"Режим:           несколько ордеров (по одному на каждый сильный сигнал, макс. 1 на монету)")
-    logging.info(f"Размер ордера:   ${ORDER_SIZE_USD} (как в live), депо ${INITIAL_BALANCE_USD}")
+    logging.info(f"Размер ордера:   {POSITION_SIZE_PCT*100:.0f}% баланса (мин ${MIN_ORDER_USD}), депо ${INITIAL_BALANCE_USD}")
     logging.info(f"{'='*60}")
     # Для сигнальной стратегии логируем только монеты из SIGNAL_PAIRS,
     # фоновые стратегии ниже всё равно считаются по всему списку CRYPTOPAIRS.
@@ -1828,6 +1830,20 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"  Комбо (per-coin best):    {combined_bg_total:+.4f} USD")
     combined_extra = combined_bg_total
     logging.info(f"  Доп. доход:                {combined_extra:+.4f} USD")
+
+    # --- Разбивка фоновых стратегий по монетам ---
+    logging.info(f"\n{'─'*60}")
+    logging.info(f"  📊 Фоновый доход по монетам:")
+    logging.info(f"  {'Монета':<14} {'Funding':>10} {'Grid':>10} {'Best':>10}")
+    logging.info(f"  {'─'*46}")
+    for cur in sorted(currency_data.keys()):
+        f_pnl = funding_by_currency.get(cur, 0.0)
+        g_pnl = grid_by_currency.get(cur, 0.0)
+        best = max(f_pnl, g_pnl, 0.0)
+        if f_pnl == 0 and g_pnl == 0:
+            continue
+        tag = "F" if f_pnl >= g_pnl else "G"
+        logging.info(f"  {cur:<14} {f_pnl:>+10.2f} {g_pnl:>+10.2f} {best:>+10.2f} [{tag}]")
     logging.info(f"{'='*60}")
 
 

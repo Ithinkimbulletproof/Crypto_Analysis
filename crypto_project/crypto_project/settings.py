@@ -175,7 +175,8 @@ BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "ye
 
 # Live Monitor настройки
 LIVE_MONITOR_INTERVAL = 3600  # Интервал мониторинга в секундах (1 час)
-ORDER_SIZE_USD = 5.0  # Размер ордера в USD
+POSITION_SIZE_PCT = 0.10     # 10% баланса на ордер
+MIN_ORDER_USD = 5.0          # Минимум Bybit (notional)
 
 # --- Пары для торговли (из .env) ---
 _raw_crypto = os.getenv("CRYPTOPAIRS", "BTC/USDT,SOL/USDT,DOGE/USDT,SUI/USDT,NEAR/USDT,APT/USDT")

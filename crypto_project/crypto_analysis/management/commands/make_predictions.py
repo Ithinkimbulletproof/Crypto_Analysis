@@ -24,7 +24,8 @@ from crypto_analysis.management.commands.backtest import (
 
 logger = logging.getLogger(__name__)
 
-ORDER_SIZE_USD = 5.0
+POSITION_SIZE_PCT = 0.10   # 10% баланса
+MIN_ORDER_USD = 5.0        # минимум Bybit
 MIN_PROBA_FOR_STRONG_24H = 0.28
 
 DATA_DIR = "data_exports"
@@ -1054,12 +1055,17 @@ class Command(BaseCommand):
                     logger.info(f"\n  📤 Выставление ордера: {sig['signal']} {sig['currency']}...")
 
                     leverage = LEVERAGE_BY_STRENGTH.get(sig["signal_strength"], 1)
+                    bal_info = _get_balance_info()
+                    avail = bal_info.get("usdt_available", bal_info.get("available", 0)) if bal_info else 0
+                    order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
+                    logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
+
                     bybit_result = bybit_open_position(
                         currency=sig["currency"],
                         direction=sig["signal"],
                         sl_price=sig["sl_price"],
                         tp_price=sig["tp_price"],
-                        order_size_usd=ORDER_SIZE_USD,
+                        order_size_usd=order_size_usd,
                         leverage=leverage,
                     )
 
@@ -1120,7 +1126,7 @@ class Command(BaseCommand):
                                 sl_percent=sig["sl_pct"],
                                 tp_percent=sig["tp_pct"],
                                 qty=actual_qty,
-                                order_size_usd=ORDER_SIZE_USD,
+                                order_size_usd=order_size_usd,
                                 order_id=order_id,
                                 adx_value=sig["adx_value"],
                                 regime=sig.get("regime", "unknown"),
