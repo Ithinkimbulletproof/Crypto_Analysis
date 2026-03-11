@@ -56,6 +56,7 @@ BACKTEST_FILTERS = {
     cur: {"24h": {}}
     for cur in _bt_currencies
 }
+BACKTEST_FILTERS["ADA_USDT"] = {"24h": {"min_adx": 25.0}}
 
 ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
 
@@ -1437,6 +1438,9 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
         candidates = []
 
         for currency, cd in currency_data.items():
+            # Сигнальная часть портфеля торгует только монеты из SIGNAL_PAIRS
+            if currency not in ALLOWED_SIGNAL_COINS_24H:
+                continue
             if currency in open_currencies:
                 continue
             idx = cd["date_to_idx"][current_date]
@@ -1687,7 +1691,10 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"Режим:           несколько ордеров (по одному на каждый сильный сигнал, макс. 1 на монету)")
     logging.info(f"Размер ордера:   ${ORDER_SIZE_USD} (как в live), депо ${INITIAL_BALANCE_USD}")
     logging.info(f"{'='*60}")
-    logging.info(f"Монеты:          {', '.join(currency_data.keys())}")
+    # Для сигнальной стратегии логируем только монеты из SIGNAL_PAIRS,
+    # фоновые стратегии ниже всё равно считаются по всему списку CRYPTOPAIRS.
+    signal_coins = [c for c in sorted(currency_data.keys()) if c in ALLOWED_SIGNAL_COINS_24H]
+    logging.info(f"Монеты:          {', '.join(signal_coins)}")
     logging.info(f"Горизонт:        {horizon}")
     logging.info(f"Период:          {valid_dates[0].date()} → {valid_dates[-1].date()}")
     logging.info(f"{'='*60}")

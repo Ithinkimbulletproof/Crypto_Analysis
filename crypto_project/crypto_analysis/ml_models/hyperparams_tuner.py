@@ -12,9 +12,8 @@ import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.model_selection import train_test_split
-from pytorch_forecasting.metrics import CrossEntropy
 from sklearn.metrics import log_loss, mean_squared_error
-from crypto_analysis.ml_models.tree_models import DataTransformer
+from crypto_analysis.ml_models.tree_models import DataTransformer, train_model_on_fold
 
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -105,7 +104,6 @@ def load_and_preprocess_data_by_currency():
                 else currency
             )
 
-            # Фильтрация по CRYPTOPAIRS, если заданы
             if allowed_series:
                 cur_series = str(current_currency)
                 cur_underscore = cur_series.replace("/", "_")
@@ -138,7 +136,6 @@ def load_and_preprocess_data_by_currency():
                 else currency
             )
 
-            # Фильтрация по CRYPTOPAIRS, если заданы
             if allowed_series:
                 cur_series = str(current_currency)
                 cur_underscore = cur_series.replace("/", "_")
@@ -222,23 +219,19 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
         'correlation' - использует корреляцию
         'vif' - использует VIF (Variance Inflation Factor) - более точный метод
     """
-    # Считаем только для числовых колонок
     X_num = X.select_dtypes(include=[np.number])
     if X_num.empty:
         return X
 
     if method == 'vif':
-        # Используем VIF для более точного определения мультиколлинеарности
         try:
             from statsmodels.stats.outliers_influence import variance_inflation_factor
-            
-            # Вычисляем VIF для каждого признака
+
             vif_data = pd.DataFrame()
             vif_data["Feature"] = X_num.columns
             vif_data["VIF"] = [variance_inflation_factor(X_num.values, i) 
                               for i in range(len(X_num.columns))]
-            
-            # Удаляем признаки с VIF > 10 (стандартный порог)
+
             high_vif = vif_data[vif_data["VIF"] > 10]["Feature"].tolist()
             
             if high_vif:
@@ -247,13 +240,11 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
         except ImportError:
             logger.warning("statsmodels не установлен, используем метод корреляции")
             method = 'correlation'
-    
-    # Метод корреляции (по умолчанию)
+
     if method == 'correlation':
         corr_matrix = X_num.corr().abs()
         upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
-        
-        # Улучшенный алгоритм: удаляем признак с меньшей дисперсией из пары
+
         to_drop = set()
         for col in upper.columns:
             if col in to_drop:
@@ -262,7 +253,6 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
             for other_col in high_corr.index:
                 if other_col in to_drop:
                     continue
-                # Удаляем признак с меньшей дисперсией
                 if X_num[col].var() < X_num[other_col].var():
                     to_drop.add(col)
                     break
@@ -300,15 +290,12 @@ def remove_unstable_features(X, y, stability_threshold=0.1, window_size=100):
     unstable_features = []
     
     for col in X_num.columns:
-        # Вычисляем скользящую корреляцию с целевой переменной
         rolling_corr = X_num[col].rolling(window=window_size).corr(y)
         rolling_corr = rolling_corr.dropna()
         
         if len(rolling_corr) > 0:
-            # Вычисляем стандартное отклонение корреляции
             corr_std = rolling_corr.std()
-            
-            # Если корреляция сильно колеблется, признак нестабилен
+
             if corr_std > stability_threshold:
                 unstable_features.append(col)
     
@@ -384,7 +371,6 @@ def save_model_with_metadata(
         metadata["arch_params"] = arch_params
         if hasattr(model, 'dataset_params') and model.dataset_params is not None:
             try:
-                # dict с простыми типами
                 metadata["dataset_params"] = model.dataset_params
             except Exception:
                 logger.warning("Не удалось сериализовать dataset_params для TFT.")
@@ -465,8 +451,6 @@ def get_best_params(
 
     X_objective, y_objective = X_train, y_train
 
-    from crypto_analysis.ml_models.tree_models import train_model_on_fold
-
     def objective(trial):
         logging.info(f"--- 🚀 Начало испытания Optuna #{trial.number} ---")
         params = {}
@@ -522,20 +506,17 @@ def get_best_params(
             y_train_fold, y_val_fold = y_objective.iloc[train_idx], y_objective.iloc[val_idx]
 
             if model_type == "xgb":
-                # Проверяем, есть ли категориальные признаки для get_dummies
                 categorical_cols = X_train_fold.select_dtypes(include=['object', 'category']).columns
                 if len(categorical_cols) > 0:
                     X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
                     X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
                 else:
-                    # Если нет категориальных признаков, просто копируем
                     X_train_fold = X_train_fold.copy()
                     X_val_fold = X_val_fold.copy()
 
                 train_cols = X_train_fold.columns
                 val_cols = X_val_fold.columns
-                
-                # Проверка на пустые данные
+
                 if len(train_cols) == 0:
                     raise ValueError(f"После обработки данных не осталось признаков для обучения. Исходное количество: {X_objective.shape[1]}")
 

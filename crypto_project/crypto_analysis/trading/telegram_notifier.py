@@ -69,14 +69,67 @@ def notify_startup(
     open_positions: int,
     signal_pairs: list[str],
     all_pairs: list[str],
+    model_health: dict | None = None,
 ) -> bool:
-    text = (
-        f"<b>Система запущена</b>\n\n"
-        f"Баланс: ${balance_usdt:.2f} (доступно ${balance_available:.2f})\n"
-        f"Открытых позиций: {open_positions}\n"
-        f"Сигнальные пары: {', '.join(signal_pairs)}\n"
-        f"Фоновые пары: {', '.join(all_pairs)}"
-    )
+    """
+    Стартовое сообщение:
+    Система запущена
+    - Баланс: <$>
+    - Сигнальные пары: <кол-во> ✅/⚠️
+    - Фоновые пары: <кол-во> ✅/⚠️
+    Если есть просадки — ниже списком.
+    """
+    sig_count = len(signal_pairs)
+    bg_count = len(all_pairs)
+
+    ok_icon = "✅"
+    warn_icon = "⚠️"
+
+    # Разбор здоровья моделей: какие в warning/critical
+    warning_models: list[str] = []
+    critical_models: list[str] = []
+
+    if model_health:
+        for name, info in model_health.items():
+            status = None
+            if isinstance(info, dict):
+                status = info.get("status")
+            else:
+                status = str(info)
+
+            if status == "warning":
+                warning_models.append(name)
+            elif status in ("critical", "stopped"):
+                critical_models.append(name)
+
+    # Иконки по здоровью
+    sig_icon = ok_icon
+    bg_icon = ok_icon
+
+    if warning_models or critical_models:
+        sig_icon = warn_icon
+        bg_icon = warn_icon
+
+    lines = [
+        "🚀 <b>Система запущена</b>",
+        f"💰 Баланс: ${balance_usdt:.2f}",
+        f"📡 Сигнальные пары: {sig_count} {sig_icon}",
+        f"🌊 Фоновые пары: {bg_count} {bg_icon}",
+    ]
+
+    if warning_models or critical_models:
+        lines.append("")
+        lines.append("<b>Модели с просадкой:</b>")
+        if warning_models:
+            lines.append("Жёлтая зона:")
+            for name in sorted(warning_models):
+                lines.append(f"• {name}")
+        if critical_models:
+            lines.append("Красная зона:")
+            for name in sorted(critical_models):
+                lines.append(f"• {name}")
+
+    text = "\n".join(lines)
     return send_message(text)
 
 
@@ -93,10 +146,10 @@ def notify_heartbeat(
     model_health: dict | None = None,
 ) -> bool:
     text = (
-        f"<b>Heartbeat</b>\n\n"
-        f"Баланс: ${balance_usdt:.2f} (доступно ${balance_available:.2f})\n"
-        f"Открытых позиций: {open_positions}\n"
-        f"Циклов: {cycle_count} | Аптайм: {uptime_hours:.1f}ч"
+        f"🫀 <b>Heartbeat</b>\n\n"
+        f"💰 Баланс: ${balance_usdt:.2f} (доступно ${balance_available:.2f})\n"
+        f"📂 Открытых позиций: {open_positions}\n"
+        f"⚙️ Циклов: {cycle_count} | Аптайм: {uptime_hours:.1f}ч"
     )
     if model_health:
         text += "\n\nЗдоровье моделей:"
@@ -131,14 +184,17 @@ def notify_order_placed(
     # unused kwargs for backward compat
     **kwargs,
 ) -> bool:
-    emoji = "LONG" if direction == "LONG" else "SHORT"
+    # Немного украшений, но без лишней воды
+    dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
+    strength_emoji = "💪"  # сейчас входим только по very_strong
+
     text = (
-        f"<b>{emoji} {currency}</b>\n\n"
-        f"Вход: {entry_price:.2f}\n"
-        f"SL: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
-        f"TP: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
-        f"Размер: ${order_size_usd:.0f} x{leverage}\n"
-        f"Уверенность: {confidence:.0%}"
+        f"{strength_emoji} <b>{dir_emoji} {currency}</b>\n\n"
+        f"💰 Вход: {entry_price:.2f}\n"
+        f"🛑 SL: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
+        f"🎯 TP: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
+        f"📊 Размер: ${order_size_usd:.0f} x{leverage}\n"
+        f"🔍 Уверенность: {confidence:.0%}"
     )
     return send_message(text)
 
@@ -158,16 +214,18 @@ def notify_trade_closed(
     # unused kwargs for backward compat
     **kwargs,
 ) -> bool:
-    emoji = "+" if pnl_percent > 0 else ""
+    emoji = "✅" if pnl_percent > 0 else "❌"
     reason_map = {"SL": "SL", "TP": "TP", "TRAILING": "Trail", "TIMEOUT": "Timeout"}
     reason = reason_map.get(exit_reason, exit_reason)
 
+    dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
+
     text = (
-        f"<b>Закрыта: {direction} {currency}</b>\n\n"
-        f"PnL: {emoji}{pnl_percent:.2f}%\n"
-        f"Причина: {reason}\n"
-        f"Вход: {entry_price:.2f} | Выход: {exit_price:.2f}\n"
-        f"Удержание: {bars_held} свечей"
+        f"{emoji} <b>Закрыта: {dir_emoji} {currency}</b>\n\n"
+        f"💹 PnL: {pnl_percent:+.2f}%\n"
+        f"📌 Причина: {reason}\n"
+        f"💰 Вход: {entry_price:.2f} → Выход: {exit_price:.2f}\n"
+        f"⏱ Удержание: {bars_held} свечей"
     )
     return send_message(text)
 
@@ -180,7 +238,7 @@ def notify_background_strategy(
     strategy: str,
     details: str,
 ) -> bool:
-    text = f"<b>Фон: {strategy}</b>\n\n{details}"
+    text = f"🧩 <b>Фон: {strategy}</b>\n\n{details}"
     return send_message(text)
 
 
@@ -199,12 +257,16 @@ def notify_health_alert(
     if alert_level == "ok":
         return False
 
-    level_map = {"warning": "Деградация", "critical": "Критично", "stopped": "Остановлена"}
-    title = level_map.get(alert_level, alert_level)
+    level_map = {
+        "warning": ("⚠️", "Деградация"),
+        "critical": ("🛑", "Критично"),
+        "stopped": ("⏹", "Остановлена"),
+    }
+    icon, title = level_map.get(alert_level, ("❓", alert_level))
 
     text = (
-        f"<b>{title}: {currency}/{horizon}</b>\n\n"
-        f"Score: {degradation_score:.2f}"
+        f"{icon} <b>{title}: {currency}/{horizon}</b>\n\n"
+        f"📉 Score: {degradation_score:.2f}"
     )
     if reason:
         text += f"\n{reason}"
@@ -219,7 +281,7 @@ def notify_health_alert(
 
 def notify_bybit_both_keys_failed(errors: list) -> bool:
     parts = "\n".join(f"  {e}" for e in (errors or [])[:5])
-    text = f"<b>Bybit: оба ключа не прошли</b>\n\nАлгоритм остановлен.\n{parts}"
+    text = f"🛑 <b>Bybit: оба ключа не прошли</b>\n\nАлгоритм остановлен.\n{parts}"
     return send_message(text)
 
 
@@ -228,7 +290,7 @@ def notify_bybit_both_keys_failed(errors: list) -> bool:
 # ============================================================
 
 def notify_trading_paused(reason: str, degradation_details: dict | None = None) -> bool:
-    text = f"<b>Торговля приостановлена</b>\n\n{reason}"
+    text = f"⏸ <b>Торговля приостановлена</b>\n\n{reason}"
     if degradation_details:
         for key, val in degradation_details.items():
             text += f"\n  {key}: {val['score']:.2f}"
@@ -236,7 +298,7 @@ def notify_trading_paused(reason: str, degradation_details: dict | None = None) 
 
 
 def notify_trading_resumed(model_version: str, balance: str | None = None) -> bool:
-    text = f"<b>Торговля возобновлена</b>\n\nВерсия: {model_version}"
+    text = f"▶️ <b>Торговля возобновлена</b>\n\nВерсия: {model_version}"
     if balance:
         text += f"\nБаланс: {balance}"
     return send_message(text)

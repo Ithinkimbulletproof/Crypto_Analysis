@@ -43,26 +43,21 @@ class DataTransformer:
         if self.feature_cols_ is None:
             raise ValueError("Call fit first!")
 
-        # Приведение входных данных к тем же признакам, что и при обучении трансформера
-        # 1) Заполнение отсутствующих признаков нулями с учетом разумных алиасов
         missing = []
         fill_map = {}
         for expected_col in self.feature_cols_:
             if expected_col not in df.columns:
-                # Попытка сопоставить с базовым именем без суффикса _1
                 if expected_col.endswith('_1'):
                     base_name = expected_col[:-2]
                     if base_name in df.columns:
                         fill_map[expected_col] = df[base_name]
                         continue
-                # Сопоставление dayofweek <-> day_of_week
                 if expected_col == 'dayofweek' and 'day_of_week' in df.columns:
                     fill_map[expected_col] = df['day_of_week']
                     continue
                 if expected_col == 'day_of_week' and 'dayofweek' in df.columns:
                     fill_map[expected_col] = df['dayofweek']
                     continue
-                # news_hour_numeric может отсутствовать, используем hour при наличии
                 if expected_col == 'news_hour_numeric' and 'hour' in df.columns:
                     fill_map[expected_col] = df['hour']
                     continue
@@ -71,11 +66,9 @@ class DataTransformer:
         if fill_map:
             df = pd.concat([df, pd.DataFrame(fill_map)], axis=1)
         if missing:
-            # Оптимизация: добавляем все отсутствующие колонки сразу через pd.concat
             missing_df = pd.DataFrame(0, index=df.index, columns=missing)
             df = pd.concat([df, missing_df], axis=1)
 
-        # 2) Переупорядочим колонки и прогоним стандартизацию по тем же признакам
         if self.standardize and self.scaler is not None:
             df[self.feature_cols_] = self.scaler.transform(df[self.feature_cols_].fillna(0))
         return df
@@ -110,8 +103,6 @@ class DataTransformer:
 
     def _target_col(self):
         return "close_price_1h" if self.target_horizon == "1h" else "close_price_24h"
-
-    # Удалены методы, связанные с GRU-последовательностями
 
     def save(self, path):
         joblib.dump(self, path)

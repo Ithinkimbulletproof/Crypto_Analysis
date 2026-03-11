@@ -455,7 +455,7 @@ def save_csv_files_by_currency(as_of_date=None):
     # Ограничиваем крипто-пары теми, что заданы в CRYPTOPAIRS (.env),
     # чтобы не тратить время на монеты, которые не участвуют в торговле/обучении.
     from django.conf import settings as django_settings
-    allowed_pairs = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+    allowed_pairs = set(django_settings.CRYPTOPAIRS_UNDERSCORE) | django_settings.SIGNAL_PAIRS_UNDERSCORE
 
     # Сравниваем в одном формате: в БД series = "BTC/USDT", в CRYPTOPAIRS = "BTC/USDT" → нормализуем к "BTC_USDT"
     def _norm(s):

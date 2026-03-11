@@ -187,7 +187,10 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe, las
 async def fetch_crypto_data():
     exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
     from django.conf import settings as django_settings
-    symbols = list(django_settings.CRYPTOPAIRS)
+    # Объединяем CRYPTOPAIRS и SIGNAL_PAIRS без дублей, т.к. обучение/данные
+    # должны покрывать как фоновые, так и сигнальные пары.
+    symbols_set = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
+    symbols = sorted(symbols_set)
     timeframe = "1h"
     default_start_date = get_default_start_date()
 

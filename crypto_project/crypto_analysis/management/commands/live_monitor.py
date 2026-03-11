@@ -109,6 +109,9 @@ MAX_HOLDING_PERIODS = {
 # Входим только по very_strong на 24h (weak/strong по бэктесту дают слабый или отрицательный avg PnL)
 MIN_STRENGTH_FOR_24H = ("very_strong",)
 
+# Per-currency фильтры (синхрон с backtest.py)
+from crypto_analysis.management.commands.backtest import BACKTEST_FILTERS
+
 # Ранг силы сигнала для приоритизации (больше = лучше)
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 
@@ -581,6 +584,20 @@ class Command(BaseCommand):
 
                 if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
                     continue
+
+                # Per-currency фильтры (ADX/HMM) — синхрон с бэктестом
+                cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                allowed_hmm = cf.get("hmm_states")
+                min_adx_f = cf.get("min_adx")
+                if allowed_hmm is not None:
+                    hmm_state = pred.get("hmm_state", -1)
+                    if hmm_state not in allowed_hmm:
+                        continue
+                if min_adx_f is not None:
+                    adx_val = pred.get("adx_value")
+                    if adx_val is None or pd.isna(adx_val) or float(adx_val) <= min_adx_f:
+                        continue
+
                 confidence = pred["confidence"]
                 current_price = float(window["close_price"].iloc[-1])
                 current_time = window["date"].iloc[-1]
