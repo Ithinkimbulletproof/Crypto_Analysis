@@ -111,7 +111,8 @@ GRID_MAX_OPEN_FILLS = 3        # макс. 3 незакрытых fills → не
 # --- Ограничение периода бэктеста ---
 # По умолчанию игнорируем данные до 1 января 2025 года,
 # чтобы оценки стратегии отражали актуальный рынок.
-BACKTEST_START_DATE = pd.Timestamp("2025-01-01")
+# Храним только календарную дату, чтобы избежать проблем с tz-naive/tz-aware.
+BACKTEST_START_DATE = pd.Timestamp("2025-01-01").date()
 
 
 # =====================================================================
@@ -191,7 +192,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         history["date"] = pd.to_datetime(history["date"])
 
     # Ограничиваем период бэктеста снизу (актуальный рынок)
-    history = history[history["date"] >= BACKTEST_START_DATE].reset_index(drop=True)
+    history = history[history["date"].dt.date >= BACKTEST_START_DATE].reset_index(drop=True)
         
     if len(history) < lookback:
         logging.warning(f"Недостаточно данных для бэктеста {currency}")
@@ -1279,8 +1280,8 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     all_date_sets = [set(cd["history"]["date"]) for cd in currency_data.values()]
     common_dates = sorted(set.intersection(*all_date_sets))
 
-    # Ограничиваем общий период бэктеста снизу
-    common_dates = [d for d in common_dates if d >= BACKTEST_START_DATE]
+    # Ограничиваем общий период бэктеста снизу по календарной дате
+    common_dates = [d for d in common_dates if d.date() >= BACKTEST_START_DATE]
 
     # Оставляем даты, где у КАЖДОЙ монеты idx >= lookback
     valid_dates = []
