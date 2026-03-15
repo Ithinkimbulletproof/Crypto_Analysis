@@ -213,16 +213,21 @@ async def fetch_crypto_data():
 
 def get_scalar(val, colname, ticker, i, logger):
     if isinstance(val, (list, tuple)):
-        logger.error(f"{ticker} строка {i}: {colname} — список/кортеж: {val}")
-        return None
+        if len(val) == 0:
+            return None
+        val = val[0]
     if (
         hasattr(val, "shape")
         and hasattr(val, "__getitem__")
         and getattr(val, "shape", None)
         and val.shape != ()
     ):
-        logger.error(f"{ticker} строка {i}: {colname} — массив: {val}")
-        return None
+        # Дубликаты столбцов (напр. два Open) → берём первый элемент
+        try:
+            val = val.iloc[0] if hasattr(val, "iloc") else val.flat[0]
+        except Exception:
+            logger.error(f"{ticker} строка {i}: {colname} — массив: {val}")
+            return None
     if hasattr(val, "item"):
         try:
             val = val.item()

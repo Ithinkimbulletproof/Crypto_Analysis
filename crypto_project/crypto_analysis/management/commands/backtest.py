@@ -13,14 +13,15 @@ from crypto_analysis.ml_models.predictions import (
     precompute_signals_bulk,
 )
 
-# --- Константы для бэктестирования (Bybit Futures) ---
-# Комиссии Bybit:
-MAKER_FEE = 0.0001  # 0.01% для лимитных ордеров (maker)
-TAKER_FEE = 0.0006  # 0.06% для рыночных ордеров (taker)
+# --- Константы для бэктестирования (Bybit Futures + Spot) ---
+# Комиссии Bybit (VIP 0, crypto-crypto, 2026):
+#   - Perps/Futures: maker 0.02%, taker 0.055%
+#   - Spot: maker 0.10%, taker 0.10%
+MAKER_FEE = 0.0002        # 0.02% для лимитных ордеров (futures maker)
+TAKER_FEE = 0.00055       # 0.055% для рыночных ордеров (futures taker)
+SPOT_MAKER_FEE = 0.0010   # 0.10% для лимитных спот-ордеров (grid)
 USE_MAKER_ORDERS = False  # False = Market ордера (taker), как в live_monitor
 DEFAULT_SLIPPAGE = 0.0002  # 0.02% проскальзывание (минимальное для лимитных ордеров)
-FUNDING_RATE = 0.0001  # 0.01% каждые 8 часов (среднее значение, может быть +/-)
-FUNDING_INTERVAL_HOURS = 8  # Funding rate каждые 8 часов
 
 DEFAULT_LOOKBACK = 48
 # Размер ордера: % от текущего баланса (10% = умеренный риск).
@@ -40,10 +41,9 @@ MAX_HOLDING_PERIODS = {
     "24h": 36,  # 36 баров. Сокращение до 24 ухудшало результат (TIMEOUT WR 73% → 58%).
 }
 
-# Не входить по слабому сигналу (1 модель): weak даёт отрицательный avg PnL.
-# Для 24h в боевом режиме оставляем только very_strong.
-MIN_STRENGTH_FOR_24H = ("very_strong",)
-# На 24h SHORT и так требуем very_strong (синхрон с MIN_STRENGTH_FOR_24H)
+# Не входить по слабому сигналу: weak и strong дают отрицательный avg PnL.
+# Только very_strong для обоих направлений.
+MIN_STRENGTH_FOR_LONG_24H = ("very_strong",)
 MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 
 # --- Per-currency фильтры для бэктеста (только 24h) ---
@@ -52,12 +52,13 @@ MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
 #   min_adx: минимальный ADX для входа (None = нет ограничения)
 #
 from django.conf import settings as django_settings
-_bt_currencies = list(django_settings.CRYPTOPAIRS_UNDERSCORE)
+# Вселенная монет для бэктеста: объединение фона и сигналов.
+_bt_currencies = sorted(
+    set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+    | set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+)
 
-BACKTEST_FILTERS = {
-    cur: {"24h": {}}
-    for cur in _bt_currencies
-}
+BACKTEST_FILTERS = {cur: {"24h": {}} for cur in _bt_currencies}
 BACKTEST_FILTERS["ADA_USDT"] = {"24h": {"min_adx": 25.0}}
 
 ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
@@ -92,21 +93,18 @@ TRAILING_LOCK_RATIO = 0.50
 TRAILING_LOCK_150 = 0.60
 TRAILING_LOCK_200 = 0.70
 
-# --- Funding Rate Farming (delta-neutral), как в live ---
-FUNDING_FARM_THRESHOLD = 0.0005   # 0.05%
-FUNDING_FARM_SIZE_USD = 5.0       # как в funding_farming.py (live)
-FUNDING_FARM_FEE = TAKER_FEE * 4  # 4 ноги (открытие+закрытие спот+фьючерс)
-
-# --- Grid Trading (боковик) — v3: ATR-based spacing, больше уровней, без принудительного закрытия ---
+# --- Grid Trading (боковик) — константы из grid_trading.py (единый источник) ---
 GRID_ENABLED = True
-GRID_NUM_LEVELS = 10           # больше уровней = больше сделок
-GRID_ORDER_SIZE_USD = 2.0      # мелкие ордера ($2 на уровень, $10 депо)
-GRID_FEE_PER_FILL = MAKER_FEE * 2  # 0.02% за круг (maker)
-GRID_BB_WINDOW = 20
-GRID_MIN_RANGE_PCT = 0.03      # мин. ширина BB 3% (раньше 2% — слишком узко, комиссии съедали)
-GRID_ATR_WINDOW = 14           # ATR для мин. grid spacing
-GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = 1.0 × ATR (чтобы spacing > fees)
-GRID_MAX_OPEN_FILLS = 3        # макс. 3 незакрытых fills → не накапливать риск
+from crypto_analysis.trading.grid_trading import (
+    GRID_NUM_LEVELS,
+    GRID_ORDER_SIZE_USD,
+    GRID_FEE_PER_FILL,
+    GRID_BB_WINDOW,
+    GRID_MIN_RANGE_PCT,
+    GRID_ATR_WINDOW,
+    GRID_MIN_STEP_ATR_MULT,
+    GRID_MAX_OPEN_FILLS,
+)
 
 # --- Ограничение периода бэктеста ---
 # По умолчанию игнорируем данные до 1 января 2025 года,
@@ -144,14 +142,6 @@ def _trailing_sl(pos_type, entry_price, tp_pct, extreme_price, current_sl):
     else:
         new_sl = entry_price - lock * (entry_price - extreme_price)
         return min(current_sl, new_sl)
-
-
-def _estimate_funding_rates(close_prices):
-    """Оценить исторические funding rates из ценовой динамики.
-    Положительный momentum → положительный funding (лонги платят шортам)."""
-    returns_8 = close_prices.pct_change(8)
-    estimated = returns_8 * 0.1
-    return estimated.clip(-0.003, 0.003).fillna(0)
 
 
 def _compute_bb(close_prices, window=GRID_BB_WINDOW):
@@ -362,14 +352,13 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 skip_hold += 1
 
             # Не входим по слабому сигналу (1 модель): weak даёт отрицательный avg PnL.
-            # Для 24h используем только very_strong (strong отфильтровывается полностью).
-            min_strength = MIN_STRENGTH_FOR_24H
-            if signal in ["LONG", "SHORT"] and signal_strength not in min_strength:
+            # Для 24h:
+            #   - LONG:  strong + very_strong
+            #   - SHORT: только very_strong
+            if signal == "LONG" and horizon == "24h" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
                 skip_hold += 1
                 i += 1
                 continue
-
-            # Для 24h SHORT требуем very_strong (синхрон с MIN_STRENGTH_FOR_SHORT_24H)
             if signal == "SHORT" and horizon == "24h" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                 skip_hold += 1
                 i += 1
@@ -492,22 +481,6 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 # Комиссии Bybit (вход + выход)
                 pnl_pct -= (entry_fee_rate + exit_fee)
                 
-                # Funding rate (каждые 8 часов)
-                # Каждая свеча = 24 часа
-                hours_held = bars_held * 24
-                funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-                
-                if funding_periods > 0:
-                    # Funding rate: LONG платит, SHORT получает (или наоборот, зависит от знака)
-                    # Для простоты используем среднее значение 0.01%
-                    funding_cost = funding_periods * FUNDING_RATE
-                    # Если LONG и funding положительный - платим, если SHORT - получаем
-                    # Упрощенно: LONG всегда платит funding
-                    if position == "LONG":
-                        pnl_pct -= funding_cost
-                    else:  # SHORT
-                        pnl_pct += funding_cost  # SHORT получает funding
-                
                 # Плечо по силе сигнала: PnL в % цены умножаем на leverage для дохода на капитал
                 leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
                 pnl_effective = pnl_pct * leverage
@@ -618,17 +591,6 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         # Комиссии Bybit
         pnl_pct -= (entry_fee_rate + exit_fee)
         
-        # Funding rate
-        bars_held = exit_idx - entry_idx
-        hours_held = bars_held * 24
-        funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-        if funding_periods > 0:
-            funding_cost = funding_periods * FUNDING_RATE
-            if position == "LONG":
-                pnl_pct -= funding_cost
-            else:
-                pnl_pct += funding_cost
-        
         leverage = LEVERAGE_BY_STRENGTH.get(entry_signal_strength, 1)
         pnl_effective = pnl_pct * leverage
         trade_size = max(balance * POSITION_SIZE_PCT, MIN_ORDER_USD / INITIAL_BALANCE_USD)
@@ -664,42 +626,14 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         })
 
     # =====================================================================
-    # Параллельные стратегии: Funding Rate Farming + Grid Trading
+    # Параллельные стратегии: Grid Trading
     # =====================================================================
     close_prices = history["close_price"]
-
-    # --- Funding Rate Farming ---
-    funding_csv = os.path.join("data_exports", f"funding_rate_{currency}.csv")
-    if os.path.exists(funding_csv):
-        fr_df = pd.read_csv(funding_csv)
-        estimated_funding = pd.Series(fr_df["fundingRate"].values, index=range(len(fr_df)))
-        if len(estimated_funding) < len(history):
-            estimated_funding = estimated_funding.reindex(range(len(history))).fillna(0)
-    else:
-        estimated_funding = _estimate_funding_rates(close_prices)
-
-    funding_trades = []
-    funding_total_pnl = 0.0
-    settlement_interval = FUNDING_INTERVAL_HOURS
-    for fi in range(lookback, len(history)):
-        bar_hour = fi % settlement_interval
-        if bar_hour != 0:
-            continue
-        rate = estimated_funding.iloc[fi] if fi < len(estimated_funding) else 0
-        if abs(rate) > FUNDING_FARM_THRESHOLD:
-            gross = abs(rate) * FUNDING_FARM_SIZE_USD
-            net = gross - FUNDING_FARM_FEE * FUNDING_FARM_SIZE_USD
-            if net > 0:
-                funding_trades.append({
-                    "time": history["date"].iloc[fi],
-                    "rate": rate,
-                    "pnl": net,
-                })
-                funding_total_pnl += net
 
     # --- Grid Trading v3: ATR-spacing, лимит открытых fills, без принудительного закрытия ---
     grid_trades = []
     grid_total_pnl = 0.0
+    grid_fee_total = 0.0
 
     if GRID_ENABLED:
         bb_lower, bb_upper = _compute_bb(close_prices, GRID_BB_WINDOW)
@@ -743,7 +677,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     elif grid_fills[lvl]["filled"] and c_high >= lvl + grid_step:
                         buy_price = grid_fills[lvl]["buy_price"]
                         pnl = (grid_step / buy_price) * GRID_ORDER_SIZE_USD
-                        pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                        fee_cost = GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                        pnl -= fee_cost
                         if pnl > 0:
                             grid_trades.append({
                                 "time": history["date"].iloc[gi],
@@ -751,6 +686,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                                 "pnl": pnl,
                             })
                             grid_total_pnl += pnl
+                            grid_fee_total += fee_cost
                         grid_fills[lvl] = {"filled": False, "buy_price": 0.0}
                         open_count -= 1
             else:
@@ -798,7 +734,6 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"{'='*50}")
     logging.info(f"Условия Bybit:")
     logging.info(f"  Комиссия: {'Maker' if USE_MAKER_ORDERS else 'Taker'} ({MAKER_FEE*100 if USE_MAKER_ORDERS else TAKER_FEE*100:.2f}% вход, {TAKER_FEE*100:.2f}% выход)")
-    logging.info(f"  Funding: {FUNDING_RATE*100:.3f}% каждые {FUNDING_INTERVAL_HOURS}ч")
     logging.info(f"  SL/TP: АДАПТИВНЫЙ (ATR × множитель, границы SL={ADAPTIVE_SL_MIN*100:.1f}%-{ADAPTIVE_SL_MAX*100:.1f}%, TP={ADAPTIVE_TP_MIN*100:.1f}%-{ADAPTIVE_TP_MAX*100:.1f}%)")
     logging.info(f"{'='*50}")
     logging.info(f"Общий доход:     {total_return:+.2f}%")
@@ -953,13 +888,16 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ {currency} ({horizon})")
     logging.info(f"{'='*50}")
     logging.info(f"  Сигнальная стратегия PnL: {signal_pnl:+.2f}%")
-    logging.info(f"  Funding Rate Farming:     {funding_total_pnl:+.4f} USD ({len(funding_trades)} сборов)")
     if GRID_ENABLED:
         logging.info(f"  Grid Trading (боковик):   {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
+        if grid_fee_total > 0:
+            logging.info(
+                f"    комиссии грида:          {-grid_fee_total:+.4f} USD "
+                f"(по {GRID_FEE_PER_FILL*100:.2f}% за круг)"
+            )
     else:
         logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
-    combined_extra = funding_total_pnl + grid_total_pnl
-    logging.info(f"  Доп. доход:                {combined_extra:+.4f} USD")
+    logging.info(f"  Доп. доход:                {grid_total_pnl:+.4f} USD")
     logging.info(f"{'='*50}")
 
     # ==================================================================
@@ -1396,14 +1334,6 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 else:
                     pnl_pct = (pos["entry_price"] - exit_price) / pos["entry_price"]
                 pnl_pct -= (pos["entry_fee_rate"] + exit_fee)
-                hours_held = bars_held * 24
-                funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-                if funding_periods > 0:
-                    funding_cost = funding_periods * FUNDING_RATE
-                    if pos["type"] == "LONG":
-                        pnl_pct -= funding_cost
-                    else:
-                        pnl_pct += funding_cost
 
                 leverage = LEVERAGE_BY_STRENGTH.get(pos["signal_strength"], 1)
                 pnl_effective = pnl_pct * leverage
@@ -1485,7 +1415,9 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             entry_adx = row["adx_value"]
             entry_hmm_state = int(row.get("hmm_state", -1))
 
-            if signal_strength not in MIN_STRENGTH_FOR_24H:
+            # Фильтр силы сигнала: для 24h LONG допускаем strong+very_strong,
+            # для 24h SHORT — только very_strong.
+            if signal == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
                 skip_filter += 1
                 continue
             if signal == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
@@ -1568,47 +1500,18 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
         equity_curve.append({"date": current_date, "balance": balance})
 
     # =====================================================================
-    # Фоновые стратегии: Funding vs Grid (как в live)
+    # Фоновые стратегии: Grid Trading (только монеты из CRYPTOPAIRS)
     # =====================================================================
-    # Считаем PnL по funding и grid ПО ОТДЕЛЬНОСТИ по каждой монете,
-    # затем выбираем для отчёта более выгодный инструмент (per-coin),
-    # как если бы в лайве для каждой пары использовалась лучшая фоновая
-    # стратегия. Это убирает "двойной учёт" (funding+grid одновременно).
-    port_funding_total = 0.0
-    port_funding_count = 0
     port_grid_total = 0.0
     port_grid_count = 0
-    funding_by_currency: dict[str, float] = {}
+    port_grid_fee_total = 0.0
     grid_by_currency: dict[str, float] = {}
+    _grid_coins = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
     for cur, cd in currency_data.items():
+        if cur not in _grid_coins:
+            continue
         cp = cd["history"]["close_price"]
-
-        # --- Funding (как если бы всегда брали funding при rate>threshold) ---
-        funding_pnl_cur = 0.0
-        funding_csv = os.path.join("data_exports", f"funding_rate_{cur}.csv")
-        if os.path.exists(funding_csv):
-            fr_df = pd.read_csv(funding_csv)
-            est_funding = pd.Series(fr_df["fundingRate"].values, index=range(len(fr_df)))
-            if len(est_funding) < len(cp):
-                est_funding = est_funding.reindex(range(len(cp))).fillna(0)
-        else:
-            est_funding = _estimate_funding_rates(cp)
-
-        for fi in range(len(cp)):
-            if fi % FUNDING_INTERVAL_HOURS != 0:
-                continue
-            rate = est_funding.iloc[fi] if fi < len(est_funding) else 0
-            if abs(rate) > FUNDING_FARM_THRESHOLD:
-                gross = abs(rate) * FUNDING_FARM_SIZE_USD
-                net = gross - FUNDING_FARM_FEE * FUNDING_FARM_SIZE_USD
-                if net > 0:
-                    funding_pnl_cur += net
-                    port_funding_total += net
-                    port_funding_count += 1
-
-        if funding_pnl_cur > 0:
-            funding_by_currency[cur] = funding_pnl_cur
 
         # --- Grid v3: ATR-spacing, лимит fills, без принудительного закрытия ---
         grid_pnl_cur = 0.0
@@ -1655,11 +1558,13 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                         elif g_fills[lvl]["filled"] and ch >= lvl + g_step:
                             bp = g_fills[lvl]["bp"]
                             pnl = (g_step / bp) * GRID_ORDER_SIZE_USD
-                            pnl -= GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                            fee_cost = GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                            pnl -= fee_cost
                             if pnl > 0:
                                 grid_pnl_cur += pnl
                                 port_grid_total += pnl
                                 port_grid_count += 1
+                                port_grid_fee_total += fee_cost
                             g_fills[lvl] = {"filled": False, "bp": 0.0}
                             g_open -= 1
                 else:
@@ -1668,16 +1573,6 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
         if grid_pnl_cur > 0:
             grid_by_currency[cur] = grid_pnl_cur
-
-    # Комбинированная фоновая стратегия: по каждой монете берём лучший
-    # инструмент (funding или grid). Это ближе к live, где фоновые
-    # стратегии не должны дублировать друг друга.
-    combined_bg_total = 0.0
-    for cur in sorted(currency_data.keys()):
-        f = funding_by_currency.get(cur, 0.0)
-        g = grid_by_currency.get(cur, 0.0)
-        best = max(f, g, 0.0)
-        combined_bg_total += best
 
     # ===================== Phase 4: Статистика ==========================
     trades_df = pd.DataFrame(trades)
@@ -1834,28 +1729,27 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ (портфель)")
     logging.info(f"{'='*60}")
     logging.info(f"  Сигнальная стратегия PnL: {total_return:+.2f}%")
-    logging.info(f"  Funding Rate Farming:     {port_funding_total:+.4f} USD ({port_funding_count} сборов)")
     if GRID_ENABLED:
         logging.info(f"  Grid Trading (боковик):   {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
+        if port_grid_fee_total > 0:
+            logging.info(
+                f"    комиссии грида:          {-port_grid_fee_total:+.4f} USD "
+                f"(по {GRID_FEE_PER_FILL*100:.2f}% за круг)"
+            )
     else:
         logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
-    logging.info(f"  Комбо (per-coin best):    {combined_bg_total:+.4f} USD")
-    combined_extra = combined_bg_total
-    logging.info(f"  Доп. доход:                {combined_extra:+.4f} USD")
+    logging.info(f"  Доп. доход:                {port_grid_total:+.4f} USD")
 
     # --- Разбивка фоновых стратегий по монетам ---
     logging.info(f"\n{'─'*60}")
     logging.info(f"  📊 Фоновый доход по монетам:")
-    logging.info(f"  {'Монета':<14} {'Funding':>10} {'Grid':>10} {'Best':>10}")
-    logging.info(f"  {'─'*46}")
+    logging.info(f"  {'Монета':<14} {'Grid':>10}")
+    logging.info(f"  {'─'*26}")
     for cur in sorted(currency_data.keys()):
-        f_pnl = funding_by_currency.get(cur, 0.0)
         g_pnl = grid_by_currency.get(cur, 0.0)
-        best = max(f_pnl, g_pnl, 0.0)
-        if f_pnl == 0 and g_pnl == 0:
+        if g_pnl == 0:
             continue
-        tag = "F" if f_pnl >= g_pnl else "G"
-        logging.info(f"  {cur:<14} {f_pnl:>+10.2f} {g_pnl:>+10.2f} {best:>+10.2f} [{tag}]")
+        logging.info(f"  {cur:<14} {g_pnl:>+10.2f}")
     logging.info(f"{'='*60}")
 
 

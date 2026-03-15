@@ -8,6 +8,7 @@ import numpy as np
 from django.core.management.base import BaseCommand
 from django.core.management import call_command
 from django.utils import timezone
+from django.db import close_old_connections
 
 from crypto_analysis.ml_models.predictions import make_predictions
 from crypto_analysis.management.commands.backtest import (
@@ -16,7 +17,7 @@ from crypto_analysis.management.commands.backtest import (
     ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
     ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
     MAX_HOLDING_PERIODS,
-    MIN_STRENGTH_FOR_24H,
+    MIN_STRENGTH_FOR_LONG_24H,
     MIN_STRENGTH_FOR_SHORT_24H,
     BACKTEST_FILTERS,
     LEVERAGE_BY_STRENGTH,
@@ -32,8 +33,6 @@ DATA_DIR = "data_exports"
 PREDICTIONS_DIR = "predictions"
 
 TAKER_FEE = 0.0006
-FUNDING_RATE = 0.0001
-FUNDING_INTERVAL_HOURS = 8
 
 HEARTBEAT_INTERVAL_HOURS = 6
 
@@ -317,7 +316,7 @@ def _get_model_health() -> dict | None:
 
 
 def _get_background_strategy_reason() -> list[str]:
-    """Почему не запустились funding/grid в этой итерации (для отчёта)."""
+    """Почему не запустился grid в этой итерации (для отчёта)."""
     reasons = []
     try:
         unified_files = [f for f in os.listdir(DATA_DIR) if f.startswith("unified_data_") and f.endswith(".csv")]
@@ -328,39 +327,29 @@ def _get_background_strategy_reason() -> list[str]:
         _allowed_bg = set(_ds.CRYPTOPAIRS_UNDERSCORE)
         currencies = [c for c in currencies if c in _allowed_bg]
 
-        from crypto_analysis.trading.bybit_executor import get_funding_rate
-        FUNDING_THRESHOLD = 0.0005
-        best_rate = 0.0
-        for cur in currencies:
-            r = get_funding_rate(cur)
-            if r is not None and r > best_rate:
-                best_rate = r
-        if best_rate < FUNDING_THRESHOLD:
-            reasons.append(f"Funding: rate {best_rate:.4%} (порог 0.05%)")
-        else:
-            reasons.append(f"Funding: rate {best_rate:.4%} — можно открыть")
-
-        from crypto_analysis.trading.regime_detector import get_current_regime
-        regime_by_cur = {}
+        from crypto_analysis.trading.grid_trading import get_hmm_state
+        hmm_by_cur = {}
         for cur in currencies:
             path = os.path.join(DATA_DIR, f"unified_data_{cur}.csv")
             if not os.path.exists(path):
-                regime_by_cur[cur] = "?"
+                hmm_by_cur[cur] = "?"
                 continue
             try:
                 df = pd.read_csv(path)
                 if len(df) >= 50:
-                    regime_by_cur[cur] = get_current_regime(df)
+                    st = get_hmm_state(cur, df)
+                    hmm_names = {0: "low-vol", 1: "medium-vol", 2: "high-vol", -1: "N/A"}
+                    hmm_by_cur[cur] = hmm_names.get(st, f"state {st}")
                 else:
-                    regime_by_cur[cur] = "мало данных"
+                    hmm_by_cur[cur] = "мало данных"
             except Exception:
-                regime_by_cur[cur] = "?"
-        ranging = [c for c, r in regime_by_cur.items() if r == "ranging"]
+                hmm_by_cur[cur] = "?"
+        ranging = [c for c, r in hmm_by_cur.items() if r == "low-vol"]
         if not ranging:
-            parts = [f"{c}: {r}" for c, r in sorted(regime_by_cur.items())]
-            reasons.append(f"Grid: нет в боковике\n    {', '.join(parts)}")
+            parts = [f"{c}: {r}" for c, r in sorted(hmm_by_cur.items())]
+            reasons.append(f"Grid: нет в HMM state 0\n    {', '.join(parts)}")
         else:
-            reasons.append(f"Grid: ranging у {', '.join(ranging)}")
+            reasons.append(f"Grid: HMM low-vol у {', '.join(ranging)}")
     except Exception as e:
         reasons.append(f"Ошибка расчёта: {e}")
     return reasons
@@ -387,14 +376,6 @@ def _send_status_report(cycle_count: int, uptime_hours: float, is_startup: bool 
         health = _get_model_health()
 
         bg_parts = []
-        try:
-            from crypto_analysis.trading.funding_farming import get_funding_positions
-            ff_pos = get_funding_positions()
-            if ff_pos:
-                coins = list(ff_pos.keys())
-                bg_parts.append(f"💰 Funding Farm: {', '.join(coins)}")
-        except Exception:
-            pass
         try:
             from crypto_analysis.trading.grid_trading import get_grid_positions
             gr_pos = get_grid_positions()
@@ -431,6 +412,8 @@ def _check_open_positions():
     Проверить открытые позиции: закрыть по SL/TP (на бирже) или TIMEOUT.
     Упрощённая версия из live_monitor.
     """
+    # Обновляем (или переоткрываем) соединение с БД перед запросами
+    close_old_connections()
     try:
         from crypto_analysis.trading.trade_journal import get_open_trades, close_trade
         from crypto_analysis.trading.bybit_executor import (
@@ -458,11 +441,6 @@ def _check_open_positions():
             now_ts = pd.Timestamp.now()
             hours_held = (now_ts - entry_time).total_seconds() / 3600
             bars_held = int(hours_held)
-
-            funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
-            funding_cost = funding_periods * FUNDING_RATE
-            if trade.direction == "SHORT":
-                funding_cost = -funding_cost
 
             if exchange_pos and exchange_pos["size"] == 0:
                 # Позиция size=0 на бирже. Но нужно убедиться, что это именно ТЕКУЩАЯ сделка закрылась,
@@ -517,7 +495,7 @@ def _check_open_positions():
                     exit_reason=exit_reason,
                     bars_held=bars_held,
                     fees_paid=TAKER_FEE * 2,
-                    funding_paid=funding_cost,
+                    funding_paid=0,
                 )
                 notify_trade_closed(
                     currency=currency,
@@ -553,7 +531,7 @@ def _check_open_positions():
                     exit_reason="TIMEOUT",
                     bars_held=bars_held,
                     fees_paid=TAKER_FEE * 2,
-                    funding_paid=funding_cost,
+                    funding_paid=0,
                 )
                 notify_trade_closed(
                     currency=currency,
@@ -639,6 +617,8 @@ class Command(BaseCommand):
         _send_status_report(cycle_count=0, uptime_hours=0, is_startup=True)
 
         while not stop_flag[0]:
+            # Перед каждым циклом убеждаемся, что соединение с БД живо
+            close_old_connections()
             cycle_count += 1
             uptime_hours = (time.time() - loop_start) / 3600
 
@@ -666,7 +646,7 @@ class Command(BaseCommand):
             if stop_flag[0]:
                 break
 
-            # Интервал: 15 мин при открытых позициях (чаще проверять скользящий), иначе 1 ч
+            # Интервал: 15 мин при открытых позициях, иначе 1 ч
             try:
                 from crypto_analysis.trading.trade_journal import get_open_trades
                 open_trades = get_open_trades()
@@ -675,7 +655,6 @@ class Command(BaseCommand):
                 next_interval = interval_idle
             label = f"{next_interval//60} мин" if next_interval < 3600 else f"{next_interval/3600:.1f}ч"
             logger.info(f"\n⏳ Следующий цикл через {next_interval}с ({label})...")
-            # Спим с проверкой stop_flag каждые 10 секунд
             slept = 0
             while slept < next_interval and not stop_flag[0]:
                 chunk = min(10, next_interval - slept)
@@ -926,10 +905,9 @@ class Command(BaseCommand):
                         skip_reason = "HOLD"
                     else:
                         skip_reason = None
-                        # Фильтр по силе: для 24h входим только по very_strong
-                        if signal_strength not in MIN_STRENGTH_FOR_24H:
-                            skip_reason = f"сила {signal_strength}"
-                        # SHORT на 24h также только very_strong (синхрон с бэктестом)
+                        # Фильтр по силе: для 24h LONG и SHORT только very_strong (синхрон с бэктестом)
+                        if signal_val == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
+                            skip_reason = f"LONG только very_strong (сила {signal_strength})"
                         elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                             skip_reason = "SHORT только very_strong"
                         else:
@@ -974,33 +952,31 @@ class Command(BaseCommand):
                             })
                         logger.info("")
 
-                    prediction_attempts.append({
-                        "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
-                        "currency": currency,
-                        "horizon": horizon,
-                        "signal": signal_val,
-                        "lean_direction": lean_direction,
-                        "confidence": confidence,
-                        "adaptive_threshold": res.get("adaptive_threshold", ""),
-                        "signal_strength": signal_strength,
-                        "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
-                        "proba_short": proba[0],
-                        "proba_hold": proba[1],
-                        "proba_long": proba[2],
-                        "entry_price": current_price,
-                        "sl_price": sl_price,
-                        "tp_price": tp_price,
-                        "passed_filters": 0 if skip_reason else 1,
-                        "skip_reason": skip_reason or "",
-                        "order_placed": 0,
-                        "validated_at": "",
-                        "outcome": "",
-                        "virtual_pnl": "",
-                        "bars_held": "",
-                    })
-
-                df_pred = pd.DataFrame([{"currency": currency, "horizon": h, **r} for h, r in results.items()])
-                df_pred.to_csv(os.path.join(PREDICTIONS_DIR, f"predictions_{currency}.csv"), index=False)
+                    if currency in django_settings.SIGNAL_PAIRS_UNDERSCORE:
+                        prediction_attempts.append({
+                            "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
+                            "currency": currency,
+                            "horizon": horizon,
+                            "signal": signal_val,
+                            "lean_direction": lean_direction,
+                            "confidence": confidence,
+                            "adaptive_threshold": res.get("adaptive_threshold", ""),
+                            "signal_strength": signal_strength,
+                            "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
+                            "proba_short": proba[0],
+                            "proba_hold": proba[1],
+                            "proba_long": proba[2],
+                            "entry_price": current_price,
+                            "sl_price": sl_price,
+                            "tp_price": tp_price,
+                            "passed_filters": 0 if skip_reason else 1,
+                            "skip_reason": skip_reason or "",
+                            "order_placed": 0,
+                            "validated_at": "",
+                            "outcome": "",
+                            "virtual_pnl": "",
+                            "bars_held": "",
+                        })
 
             except Exception as e:
                 logger.error(f"  {currency}: {e}", exc_info=True)
@@ -1026,27 +1002,18 @@ class Command(BaseCommand):
                 from crypto_analysis.trading.bybit_executor import open_position as bybit_open_position
                 from crypto_analysis.trading.telegram_notifier import notify_order_placed, send_message as tg_send_msg
                 from crypto_analysis.trading.trade_journal import open_trade
-                from crypto_analysis.trading.funding_farming import (
-                    get_funding_positions as ff_get_positions,
-                    close_all_funding_farms as ff_close_all,
-                )
                 from crypto_analysis.trading.grid_trading import (
                     get_grid_positions as gr_get_positions,
                     close_all_grid_positions as gr_close_all,
                 )
 
-                ff_active = ff_get_positions()
                 gr_active = gr_get_positions()
-                if ff_active or gr_active:
+                if gr_active:
                     logger.info(
                         f"  🔄 Закрываем фоновые стратегии "
-                        f"(funding={len(ff_active)}, grid={len(gr_active)})..."
+                        f"(grid={len(gr_active)})..."
                     )
-                    bg_closed = []
-                    if ff_active:
-                        bg_closed += [f"funding:{c}" for c in ff_close_all()]
-                    if gr_active:
-                        bg_closed += [f"grid:{c}" for c in gr_close_all()]
+                    bg_closed = [f"grid:{c}" for c in gr_close_all()]
                     if bg_closed:
                         logger.info(f"  Фон закрыт: {bg_closed}")
 
@@ -1153,21 +1120,16 @@ class Command(BaseCommand):
             logger.info(f"  Записано попыток предиктов: {len(prediction_attempts)}")
 
         # ============================================================
-        # Phase 6: Фоновая стратегия (funding vs grid, авто-выбор)
+        # Phase 6: Фоновая стратегия (grid)
+        # Grid решает сам (по HMM state == 0), активировать ли сетку — синхрон с backtest
         # ============================================================
         if not dry_run and bybit_test["ok"]:
             try:
-                from crypto_analysis.trading.funding_farming import (
-                    run_funding_farm_cycle,
-                    get_funding_positions as ff_get_pos,
-                    close_all_funding_farms as ff_close_all_bg,
-                )
                 from crypto_analysis.trading.grid_trading import (
                     run_grid_cycle,
                     get_grid_positions as gr_get_pos,
                     close_all_grid_positions as gr_close_all_bg,
                 )
-                from crypto_analysis.trading.bybit_executor import get_funding_rate
                 from crypto_analysis.trading.telegram_notifier import notify_background_strategy as tg_bg_notify
 
                 try:
@@ -1177,78 +1139,33 @@ class Command(BaseCommand):
                     fresh_open = []
                 dir_currencies = {t.currency for t in fresh_open} if fresh_open else set()
 
-                logger.info("\n[6/6] Фоновая стратегия (авто-выбор)...")
+                logger.info("\n[6/6] Фоновая стратегия (grid)...")
 
-                if dir_currencies:
-                    logger.info(f"  [BG] Капитал занят ({len(dir_currencies)} позиций) — фоновые стратегии пропущены")
+                bg_currencies = [c for c in currencies if c not in dir_currencies]
+                if not bg_currencies:
+                    logger.info(f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — фон пропущен")
                 else:
-                    best_rate = 0.0
-                    rates_info = []
-                    for cur in currencies:
-                        rate = get_funding_rate(cur)
-                        if rate is not None:
-                            rates_info.append(f"{cur}={rate:.4%}")
-                            if rate > best_rate:
-                                best_rate = rate
-                        else:
-                            rates_info.append(f"{cur}=N/A")
+                    logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
+                    for cur in bg_currencies:
+                        data_file = os.path.join(DATA_DIR, f"unified_data_{cur}.csv")
+                        if not os.path.exists(data_file):
+                            continue
+                        try:
+                            df_bg = pd.read_csv(data_file)
+                            if np.issubdtype(df_bg["date"].dtype, np.number):
+                                df_bg["date"] = pd.to_datetime(df_bg["date"], unit="s")
+                            else:
+                                df_bg["date"] = pd.to_datetime(df_bg["date"])
 
-                    FUNDING_THRESHOLD = 0.0005
-
-                    logger.info(f"  [BG] Funding rates: {', '.join(rates_info)}")
-                    logger.info(f"  [BG] Лучший rate={best_rate:.4%}, порог={FUNDING_THRESHOLD:.4%}")
-
-                    if best_rate >= FUNDING_THRESHOLD:
-                        gr_pos = gr_get_pos()
-                        if gr_pos:
-                            gr_close_all_bg()
-                            logger.info("  [BG] Grid закрыт → funding выгоднее")
-                        ff_result = run_funding_farm_cycle(currencies, dir_currencies)
-                        if ff_result["opened"]:
-                            tg_bg_notify("Funding открыт", f"Пары: {', '.join(ff_result['opened'])}\nRate: {best_rate:.4%}")
-                        if ff_result["closed"]:
-                            logger.info(f"  [FUNDING] Закрыто: {ff_result['closed']}")
-                        logger.info(f"  [FUNDING] rate={best_rate:.4%}, opened={ff_result['opened']}")
-                    else:
-                        ff_pos = ff_get_pos()
-                        if ff_pos:
-                            ff_close_all_bg()
-                            logger.info("  [BG] Funding закрыт → grid или idle")
-
-                        grid_candidates = []
-                        for cur in currencies:
-                            if cur in dir_currencies:
-                                continue
-                            data_file = os.path.join(DATA_DIR, f"unified_data_{cur}.csv")
-                            if not os.path.exists(data_file):
-                                continue
-                            try:
-                                df = pd.read_csv(data_file)
-                                from crypto_analysis.trading.regime_detector import get_current_regime
-                                regime = get_current_regime(df) if len(df) >= 50 else -1
-                            except Exception:
-                                regime = -1
-                            regime_name = {0: "ranging", 1: "trending", -1: "unknown"}.get(regime, str(regime))
-                            if regime != 0:
-                                logger.info(f"  [BG] {cur}: режим={regime_name} — grid не подходит")
-                                continue
-                            grid_candidates.append(cur)
-                            try:
-                                closes = df["close_price"].tolist()[-50:]
-                                highs = df["high_price"].tolist()[-50:]
-                                lows = df["low_price"].tolist()[-50:]
-                                gr_result = run_grid_cycle(cur, closes, highs, lows, dir_currencies)
-                                if gr_result["action"] == "opened":
-                                    tg_bg_notify("Grid открыт", f"Пара: {cur}\n{gr_result['details']}")
-                                if gr_result["action"] in ("opened", "managed"):
-                                    logger.info(f"  [GRID] {cur}: {gr_result['details']}")
-                                else:
-                                    logger.info(f"  [GRID] {cur}: {gr_result.get('action', 'skip')} — {gr_result.get('details', '')}")
-                            except Exception as e:
-                                logger.error(f"  [GRID] {cur}: {e}")
-
-                        if not grid_candidates:
-                            logger.info("  [BG] Нет валют в режиме ranging → idle (ни funding, ни grid)")
+                            gr_result = run_grid_cycle(cur, df_bg, dir_currencies)
+                            if gr_result["action"] == "opened":
+                                tg_bg_notify("Grid открыт", f"Пара: {cur}\n{gr_result['details']}")
+                            if gr_result["action"] in ("opened", "managed"):
+                                logger.info(f"  [GRID] {cur}: {gr_result['details']}")
+                            elif gr_result["action"] == "skipped":
+                                logger.info(f"  [GRID] {cur}: пропуск — {gr_result['details']}")
+                        except Exception as e:
+                            logger.error(f"  [GRID] {cur}: {e}")
 
             except Exception as e:
                 logger.error(f"  [BG] Ошибка: {e}", exc_info=True)

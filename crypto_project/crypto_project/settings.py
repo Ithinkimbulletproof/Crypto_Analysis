@@ -174,9 +174,9 @@ BYBIT_API_SECRET_2 = os.getenv("BYBIT_API_SECRET_2", "")
 BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "yes")
 
 # Live Monitor настройки
-LIVE_MONITOR_INTERVAL = 3600  # Интервал мониторинга в секундах (1 час)
-POSITION_SIZE_PCT = 0.10     # 10% баланса на ордер
-MIN_ORDER_USD = 5.0          # Минимум Bybit (notional)
+LIVE_MONITOR_INTERVAL = 15 * 60  # Интервал мониторинга в секундах (15 минут)
+POSITION_SIZE_PCT = 0.10         # 10% баланса на ордер
+MIN_ORDER_USD = 5.0              # Минимум Bybit (notional)
 
 # --- Пары для торговли (из .env) ---
 _raw_crypto = os.getenv("CRYPTOPAIRS", "BTC/USDT,SOL/USDT,DOGE/USDT,SUI/USDT,NEAR/USDT,APT/USDT")

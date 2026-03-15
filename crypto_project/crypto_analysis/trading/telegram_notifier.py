@@ -30,14 +30,36 @@ def _is_configured() -> bool:
 async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
     if not _is_configured():
         return False
+    import asyncio
+    from telegram import Bot
     try:
-        from telegram import Bot
+        from telegram.request import HTTPXRequest
+        request = HTTPXRequest(
+            connect_timeout=15.0,
+            read_timeout=30.0,
+            write_timeout=30.0,
+        )
+        bot = Bot(token=TELEGRAM_BOT_TOKEN, request=request)
+    except ImportError:
         bot = Bot(token=TELEGRAM_BOT_TOKEN)
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=parse_mode)
-        return True
-    except Exception as e:
-        logger.error(f"[TG] Ошибка отправки: {e}")
-        return False
+    last_err = None
+    for attempt in range(3):
+        try:
+            await bot.send_message(
+                chat_id=TELEGRAM_CHAT_ID,
+                text=text,
+                parse_mode=parse_mode,
+            )
+            return True
+        except Exception as e:
+            last_err = e
+            is_timeout = "timed out" in str(e).lower() or "TimedOut" in type(e).__name__
+            if attempt < 2 and is_timeout:
+                await asyncio.sleep(2.0 * (attempt + 1))
+                continue
+            logger.error(f"[TG] Ошибка отправки: {e}")
+            return False
+    return False
 
 
 def send_message(text: str, parse_mode: str = "HTML") -> bool:

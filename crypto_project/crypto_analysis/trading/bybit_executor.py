@@ -97,12 +97,16 @@ def get_session(use_secondary: bool = False):
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
 
+        # recv_window: окно в мс, в котором сервер принимает запрос (по умолчанию 5000).
+        # При ReadTimeout (15s) повторный запрос приходит с уже «устаревшим» timestamp → 10002.
+        # Увеличиваем до 30s, чтобы ретраи после таймаута не падали по timestamp.
         session = HTTP(
             api_key=key,
             api_secret=secret,
             testnet=BYBIT_TESTNET,
             force_retry=True,   # pybit: retry on ConnectionError/ReadTimeout/SSLError
-            timeout=15,        # чуть выше, чтобы реже обрывать по таймауту
+            timeout=25,        # читать ответ до 25s — реже обрыв по ReadTimeout
+            recv_window=30000, # 30s — ретраи после таймаута не вылетают с 10002
         )
         # Retry на уровне requests: повтор при RemoteDisconnected / connection aborted
         retry = Retry(
@@ -821,6 +825,34 @@ def get_spot_open_orders(session, currency: str) -> list[dict]:
     except Exception as e:
         logger.error(f"[BYBIT] Ошибка get_spot_open_orders({symbol}): {e}")
         return []
+
+
+def get_spot_order_detail(session, currency: str, order_id: str) -> dict | None:
+    """
+    Получить детали спотового ордера по ID (из истории).
+    Возвращает статус: Filled, Cancelled, PartiallyFilled, New, Rejected и т.д.
+    """
+    if not session:
+        return None
+    symbol = _to_bybit_symbol(currency)
+    try:
+        result = _with_retry(
+            session.get_order_history,
+            category="spot", symbol=symbol, orderId=order_id,
+            label=f"get_spot_order_detail({symbol}, {order_id})",
+        )
+        if result["retCode"] == 0 and result["result"].get("list"):
+            order = result["result"]["list"][0]
+            return {
+                "order_id": order["orderId"],
+                "status": order["orderStatus"],
+                "cum_exec_qty": float(order.get("cumExecQty", 0)),
+                "avg_price": float(order.get("avgPrice", 0)),
+            }
+        return None
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_spot_order_detail({symbol}, {order_id}): {e}")
+        return None
 
 
 def cancel_all_spot_orders(session, currency: str) -> int:

@@ -10,11 +10,9 @@
     1. prepare_data — обновить данные с бирж
     2. make_predictions — получить сигналы для всех валют
     3. Проверить открытые позиции — закрыть по SL/TP/TIMEOUT (на бирже и в БД)
-    4. Открыть новую позицию по сигналу ($5, одна за раз) — реальный ордер на Bybit
-    5. regime_detector — проверить режим рынка
-    6. performance_monitor — проверить здоровье моделей
-    7. adaptive_sl_tp — пересчитать уровни (если надо)
-    8. Telegram-уведомления (сигнал+ордер, здоровье, heartbeat)
+    4. Открыть новую позицию по сигналу — реальный ордер на Bybit
+    5. performance_monitor — проверить здоровье моделей
+    6. Telegram-уведомления (сигнал+ордер, здоровье, heartbeat)
 
 Ордера:
     - Размер: $5 за позицию
@@ -49,7 +47,6 @@ from crypto_analysis.ml_models.predictions import (
 from crypto_analysis.models import ModelHealth, TradeRecord
 from crypto_analysis.trading.adaptive_sl_tp import (
     compute_adaptive_sl_tp,
-    optimize_all as optimize_all_sltp,
 )
 from crypto_analysis.trading.bybit_executor import (
     check_exchange_position,
@@ -76,11 +73,6 @@ from crypto_analysis.trading.trade_journal import (
     open_trade,
 )
 from crypto_analysis.trading import telegram_notifier as tg
-from crypto_analysis.trading.funding_farming import (
-    run_funding_farm_cycle,
-    get_funding_positions,
-    close_all_funding_farms,
-)
 from crypto_analysis.trading.grid_trading import (
     run_grid_cycle,
     get_grid_positions,
@@ -91,7 +83,7 @@ logger = logging.getLogger(__name__)
 # Константы
 DATA_DIR = "data_exports"
 DEFAULT_LOOKBACK = 48
-DEFAULT_INTERVAL = 3600  # 1 час в секундах (когда нет открытых позиций)
+DEFAULT_INTERVAL = 15 * 60  # 15 минут в секундах (базовый интервал цикла)
 INTERVAL_WITH_POSITION_SEC = 15 * 60  # 15 мин — при открытом ордере (чаще проверять скользящий)
 
 # Bybit fees
@@ -145,7 +137,6 @@ class Command(BaseCommand):
         self._running = True
         self._trading_paused = False  # Пауза торговли при деградации
         self._model_version = ""     # Хэш текущих моделей
-        self._last_sltp_optimization = None
         self._last_heartbeat = None
         self._last_status_report = None  # первый отчёт через 6ч (при старте — только «LIVE MONITOR запущен»)
         self._run_start = None
@@ -180,6 +171,75 @@ class Command(BaseCommand):
         logger.info(f"  Интервал: {interval}с ({interval/3600:.1f}ч) | Once: {run_once}")
         logger.info(f"  Размер ордера: {POSITION_SIZE_PCT*100:.0f}% баланса (мин ${MIN_ORDER_USD})")
         logger.info(f"{'='*60}")
+
+        from django.conf import settings as django_settings
+
+        # Стартовая проверка: если остался грид с прошлого запуска (ПК выключили без выхода) —
+        # закрываем его сразу: отмена ордеров + продажа инвентаря. Так не будет рассинхрона
+        # с биржей и подчистка «осиротевших» не продаст тот же спот повторно.
+        try:
+            gr_pos = get_grid_positions()
+            if gr_pos:
+                logger.info(
+                    f"  [STARTUP] Обнаружен грид с прошлого запуска ({', '.join(gr_pos)}), "
+                    "закрываем (некорректное завершение?)..."
+                )
+                gr_closed = close_all_grid_positions()
+                if gr_closed:
+                    tg.send_message(
+                        f"🔄 <b>При запуске закрыт предыдущий грид</b>\n\n"
+                        f"Пары: {', '.join(gr_closed)}\n"
+                        f"Причина: при старте обнаружено состояние из прошлой сессии "
+                        f"(выключение без выхода?). Ордера отменены, инвентарь продан."
+                    )
+        except Exception as e:
+            logger.error(f"  Ошибка закрытия грида при старте: {e}", exc_info=True)
+
+        # Стартовая проверка: подчистка осиротевших спотовых остатков
+        # Пыль (< $1) игнорируется — её можно конвертировать на Bybit вручную
+        from crypto_analysis.trading.bybit_executor import (
+            get_coin_balance, get_session as _get_sess, get_current_price,
+            place_spot_market_order,
+        )
+        MIN_ORPHAN_USD = 1.0
+        try:
+            _sess = _get_sess()
+            if _sess:
+                stablecoin = {"USDT", "USDC", "USD"}
+                all_coins = set()
+                for pair in django_settings.CRYPTOPAIRS:
+                    base = pair.replace("/USDT", "").replace("_USDT", "")
+                    if base not in stablecoin:
+                        all_coins.add(base)
+                orphan_sold = []
+                dust_coins = []
+                for coin in sorted(all_coins):
+                    bal = get_coin_balance(coin)
+                    if not bal or bal <= 0:
+                        continue
+                    cur = f"{coin}_USDT"
+                    price = get_current_price(_sess, cur)
+                    value_usd = bal * price if price else 0
+                    if value_usd < MIN_ORPHAN_USD:
+                        if value_usd > 0.01:
+                            dust_coins.append(f"{coin} (${value_usd:.2f})")
+                        continue
+                    logger.warning(f"  ⚠️ Осиротевший спот: {coin} = {bal} (${value_usd:.2f})")
+                    result = place_spot_market_order(_sess, cur, "Sell", str(bal))
+                    if result:
+                        orphan_sold.append(f"{coin} (${value_usd:.2f})")
+                        logger.info(f"  ✅ Продан осиротевший {coin}")
+                    else:
+                        logger.warning(f"  ❌ Не удалось продать {coin} — продай вручную")
+                if dust_coins:
+                    logger.info(f"  Пыль (< ${MIN_ORPHAN_USD}): {', '.join(dust_coins)}")
+                if orphan_sold:
+                    tg.send_message(
+                        f"🧹 <b>Подчищены спотовые остатки</b>\n"
+                        f"{', '.join(orphan_sold)}"
+                    )
+        except Exception as e:
+            logger.error(f"  Ошибка подчистки спотовых остатков: {e}", exc_info=True)
 
         # Стартовая проверка: обнаружение моделей и проверка здоровья
         startup_currencies = self._detect_currencies()
@@ -220,14 +280,18 @@ class Command(BaseCommand):
                     logger.info("Режим --once: выход")
                     break
 
-                # Интервал: 15 мин при открытых позициях (чаще проверять скользящий), иначе 1 ч
+                # Интервал: 15 мин при открытых позициях, иначе из настроек
                 open_trades = get_open_trades()
                 effective_interval = INTERVAL_WITH_POSITION_SEC if open_trades else interval
                 sleep_time = max(0, effective_interval - elapsed)
                 if sleep_time > 0:
-                    label = "15 мин (есть позиции)" if open_trades else f"{interval/3600:.1f}ч"
+                    label = f"{sleep_time // 60:.0f} мин"
                     logger.info(f"Следующий цикл через {sleep_time:.0f}с ({label})...")
-                    time.sleep(sleep_time)
+                    slept = 0
+                    while slept < sleep_time and self._running:
+                        chunk = min(10, sleep_time - slept)
+                        time.sleep(chunk)
+                        slept += chunk
 
             except KeyboardInterrupt:
                 logger.info("Получен сигнал остановки")
@@ -241,8 +305,34 @@ class Command(BaseCommand):
                 # Пауза перед повторной попыткой
                 time.sleep(min(interval, 60))
 
-        logger.info("LIVE MONITOR остановлен")
-        tg.send_message("🛑 <b>LIVE MONITOR остановлен</b>")
+        # При остановке: закрываем все фоновые позиции, потом показываем баланс (как при старте)
+        logger.info("Остановка: закрываем фоновые позиции...")
+        try:
+            gr_closed = close_all_grid_positions()
+            balance = check_balance()
+            bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
+            bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
+
+            if gr_closed:
+                logger.info(f"  Закрыто: Grid: {', '.join(gr_closed)}")
+                logger.info(f"  Баланс после закрытия: ${bal_total:.2f} (доступно ${bal_avail:.2f})")
+                tg.send_message(
+                    f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
+                    f"Фон закрыт: Grid — {', '.join(gr_closed)}\n\n"
+                    f"💰 Баланс: ${bal_total:.2f}\n"
+                    f"   Доступно: ${bal_avail:.2f}"
+                )
+            else:
+                logger.info("  Фоновых позиций не было")
+                logger.info(f"  Баланс: ${bal_total:.2f} (доступно ${bal_avail:.2f})")
+                tg.send_message(
+                    f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
+                    f"💰 Баланс: ${bal_total:.2f}\n"
+                    f"   Доступно: ${bal_avail:.2f}"
+                )
+        except Exception as e:
+            logger.error(f"Ошибка закрытия фона при остановке: {e}", exc_info=True)
+            tg.send_message("🛑 <b>LIVE MONITOR остановлен</b>\n⚠️ Ошибка закрытия фона")
 
     def _signal_handler(self, signum, frame):
         logger.info(f"Получен сигнал {signum}, останавливаемся...")
@@ -257,13 +347,13 @@ class Command(BaseCommand):
 
         # === 1. Обновление данных ===
         if not no_prepare:
-            logger.info("[1/7] Обновление данных (prepare_data)...")
+            logger.info("[1/6] Обновление данных (prepare_data)...")
             try:
                 call_command("prepare_data")
             except Exception as e:
                 logger.warning(f"prepare_data ошибка: {e}. Используем имеющиеся данные.")
         else:
-            logger.info("[1/7] Пропуск prepare_data (--no-prepare)")
+            logger.info("[1/6] Пропуск prepare_data (--no-prepare)")
 
         # === 2. Определение доступных валют ===
         unified_files = []
@@ -282,28 +372,29 @@ class Command(BaseCommand):
             for f in unified_files
         ]
         from django.conf import settings as django_settings
-        allowed_all = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+        # Вселенная для live: все монеты из CRYPTOPAIRS (фон) ИЛИ SIGNAL_PAIRS (сигналы)
+        allowed_all = set(django_settings.CRYPTOPAIRS_UNDERSCORE) | set(
+            django_settings.SIGNAL_PAIRS_UNDERSCORE
+        )
         currencies = [c for c in currencies if c in allowed_all]
-        logger.info(f"[2/7] Валюты: {', '.join(currencies)}")
+        logger.info(f"[2/6] Валюты: {', '.join(currencies)}")
 
         # === 3. Проверка и закрытие открытых позиций ===
-        logger.info("[3/7] Проверка открытых позиций...")
+        logger.info("[3/6] Проверка открытых позиций...")
         self._check_open_positions(currencies)
 
         # === 4. Получение сигналов и открытие позиций ===
         # Если на паузе — проверяем, обновились ли модели
         if self._trading_paused:
-            logger.info("[4/7] ⏸ Торговля на паузе — проверка обновления моделей...")
+            logger.info("[4/6] ⏸ Торговля на паузе — проверка обновления моделей...")
             self._check_model_update(currencies)
             if self._trading_paused:
-                logger.info("[4/7] Модели не обновлены — новые ордера не выставляются")
+                logger.info("[4/6] Модели не обновлены — новые ордера не выставляются")
 
-        logger.info("[4/7] Получение сигналов...")
+        logger.info("[4/6] Получение сигналов...")
         regime_changes = {}
         signal_candidates = []  # Кандидаты: dict с данными сигнала по каждой монете
 
-        # Проверяем только направленные позиции (farming не блокирует сигналы —
-        # при появлении сигнала farming закрывается, освобождая капитал)
         all_open = get_open_trades()
         open_currencies = {t.currency for t in all_open}
         if open_currencies:
@@ -361,19 +452,14 @@ class Command(BaseCommand):
 
         # === 4b. Открываем по одному ордеру на каждый сильный сигнал (макс. 1 на монету) ===
         if signal_candidates and not self._trading_paused:
-            # Перед ордером: закрываем ВСЕ фоновые стратегии, освобождая капитал
-            ff_active = get_funding_positions()
+            # Перед ордером: закрываем фоновые стратегии, освобождая капитал
             gr_active = get_grid_positions()
-            if ff_active or gr_active:
+            if gr_active:
                 logger.info(
                     f"  🔄 Есть сигнал — закрываем фоновые стратегии "
-                    f"(funding={len(ff_active)}, grid={len(gr_active)})..."
+                    f"(grid={len(gr_active)})..."
                 )
-                bg_closed = []
-                if ff_active:
-                    bg_closed += [f"funding:{c}" for c in close_all_funding_farms()]
-                if gr_active:
-                    bg_closed += [f"grid:{c}" for c in close_all_grid_positions()]
+                bg_closed = [f"grid:{c}" for c in close_all_grid_positions()]
                 if bg_closed:
                     tg.notify_background_strategy(
                         "Фон закрыт",
@@ -388,136 +474,57 @@ class Command(BaseCommand):
             if opened_count:
                 logger.info(f"  📈 Открыто {opened_count} новых позиций")
 
-        # === 4c. Фоновая стратегия (деньги не должны простаивать) ===
-        # Логика выбора:
-        #   - Если есть направленная позиция → ничего (капитал занят)
-        #   - Боковик (HMM 0) и funding rate < порога → Grid
-        #   - Funding rate > порога → Funding farming
-        #   - Иначе → ничего
+        # === 4c. Фоновые стратегии (Grid) ===
+        # Grid решает сам (по HMM state == 0), активировать ли сетку — синхрон с backtest
         try:
             _fresh_open = get_open_trades()
             dir_currencies = {t.currency for t in _fresh_open}
+            bg_currencies = [c for c in currencies if c not in dir_currencies]
 
-            if not dir_currencies:
-                best_funding_rate = 0.0
-                best_funding_cur = None
-                any_ranging = False
-
-                for currency in currencies:
-                    rate = get_funding_rate(currency)
-                    if rate and rate > best_funding_rate:
-                        best_funding_rate = rate
-                        best_funding_cur = currency
-
-                    hmm_regime = regime_changes.get(currency)
-                    cur_regime = self._known_regimes.get(currency)
-                    if cur_regime == 0:
-                        any_ranging = True
-
-                FUNDING_THRESHOLD = 0.0005
-
-                if best_funding_rate >= FUNDING_THRESHOLD:
-                    # Funding выгоднее — закрываем grid если есть, запускаем funding
-                    gr_active = get_grid_positions()
-                    if gr_active:
-                        gr_closed = close_all_grid_positions()
-                        if gr_closed:
-                            logger.info(f"  [BG] Grid закрыт → переход на funding")
-
-                    ff_result = run_funding_farm_cycle(currencies, dir_currencies)
-                    if ff_result["opened"]:
-                        tg.notify_background_strategy(
-                            "Funding открыт",
-                            f"Пары: {', '.join(ff_result['opened'])}\nRate: {best_funding_rate:.4%}",
-                        )
-                    if ff_result["closed"]:
-                        logger.info(f"  [FUNDING] Закрыто: {ff_result['closed']}")
-                    if ff_result["opened"] or ff_result["closed"]:
-                        logger.info(
-                            f"  [FUNDING] Открыто: {ff_result['opened']} | "
-                            f"Закрыто: {ff_result['closed']}"
-                        )
-
-                elif any_ranging:
-                    # Боковик и funding не выгоден → Grid
-                    ff_active = get_funding_positions()
-                    if ff_active:
-                        ff_closed = close_all_funding_farms()
-                        if ff_closed:
-                            logger.info(f"  [BG] Funding закрыт → переход на grid")
-
-                    for currency in currencies:
-                        if currency in dir_currencies:
-                            continue
-                        cur_regime = self._known_regimes.get(currency)
-                        if cur_regime != 0:
-                            continue
-                        try:
-                            df = pd.read_csv(
-                                os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
-                            )
-                            closes = df["close_price"].tolist()[-50:]
-                            highs = df["high_price"].tolist()[-50:]
-                            lows = df["low_price"].tolist()[-50:]
-                            gr_result = run_grid_cycle(
-                                currency, closes, highs, lows, dir_currencies
-                            )
-                            if gr_result["action"] in ("opened", "managed"):
-                                logger.info(
-                                    f"  [GRID] {currency}: {gr_result['action']} "
-                                    f"— {gr_result['details']}"
-                                )
-                            if gr_result["action"] == "opened":
-                                tg.notify_background_strategy(
-                                    "Grid открыт",
-                                    f"Пара: {currency}\n{gr_result['details']}",
-                                )
-                        except Exception as e:
-                            logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
-                else:
-                    logger.info("  [BG] Нет подходящих условий для фоновых стратегий")
-                    ff_pos = get_funding_positions()
-                    gr_pos = get_grid_positions()
-                    if ff_pos:
-                        logger.info(f"  [BG] Активных funding: {len(ff_pos)}")
-                    if gr_pos:
-                        logger.info(f"  [BG] Активных grid: {len(gr_pos)}")
-            else:
+            if not bg_currencies:
                 logger.info(
-                    f"  [BG] Капитал занят ({len(dir_currencies)} позиций) — "
-                    f"фоновые стратегии не запускаются"
+                    f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — "
+                    f"фон пропущен"
                 )
+            else:
+                logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
+                for currency in bg_currencies:
+                    try:
+                        df = pd.read_csv(
+                            os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
+                        )
+                        if np.issubdtype(df["date"].dtype, np.number):
+                            df["date"] = pd.to_datetime(df["date"], unit="s")
+                        else:
+                            df["date"] = pd.to_datetime(df["date"])
+
+                        gr_result = run_grid_cycle(currency, df, dir_currencies)
+                        if gr_result["action"] in ("opened", "managed"):
+                            logger.info(
+                                f"  [GRID] {currency}: {gr_result['action']} "
+                                f"— {gr_result['details']}"
+                            )
+                        elif gr_result["action"] == "skipped":
+                            logger.info(
+                                f"  [GRID] {currency}: пропуск — {gr_result['details']}"
+                            )
+                        if gr_result["action"] == "opened":
+                            tg.notify_background_strategy(
+                                "Grid открыт",
+                                f"Пара: {currency}\n{gr_result['details']}",
+                            )
+                    except Exception as e:
+                        logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
         except Exception as e:
             logger.error(f"  [BG] Ошибка фоновой стратегии: {e}", exc_info=True)
 
         # === 5. Мониторинг здоровья моделей ===
-        logger.info("[5/7] Проверка здоровья моделей...")
+        logger.info("[5/6] Проверка здоровья моделей...")
         alerts = check_all_models(currencies, regime_changes)
         self._process_alerts(alerts)
 
-        # === 6. Оптимизация SL/TP (раз в сутки) ===
-        logger.info("[6/7] Проверка SL/TP...")
-        now = timezone.now()
-        if (
-            self._last_sltp_optimization is None
-            or (now - self._last_sltp_optimization).total_seconds() > 86400
-        ):
-            for currency in currencies:
-                try:
-                    results = optimize_all_sltp(currency)
-                    if results:
-                        logger.info(
-                            f"[ADAPTIVE] Обновлено {len(results)} "
-                            f"конфигураций SL/TP для {currency}"
-                        )
-                except Exception as e:
-                    logger.error(f"Ошибка оптимизации SL/TP для {currency}: {e}")
-            self._last_sltp_optimization = now
-        else:
-            logger.info("[6/7] SL/TP оптимизация не требуется (раз в сутки)")
-
-        # === 7. Heartbeat — если давно не было ордеров ===
-        logger.info("[7/7] Проверка heartbeat...")
+        # === 6. Heartbeat — если давно не было ордеров ===
+        logger.info("[6/6] Проверка heartbeat...")
         self._check_heartbeat()
 
     # ==========================================================
