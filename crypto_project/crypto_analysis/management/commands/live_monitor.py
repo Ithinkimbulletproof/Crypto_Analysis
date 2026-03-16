@@ -82,6 +82,11 @@ logger = logging.getLogger(__name__)
 
 # Константы
 DATA_DIR = "data_exports"
+# Путь к файлу остановки: при старте handle() подменяется на <рабочая_папка>/data_exports/live_monitor.stop
+# и рабочая папка пишется в registry, чтобы stop_live_monitor создавал файл там же
+_REGISTRY_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Crypto_Analysis")
+REGISTRY_CWD_FILE = os.path.join(_REGISTRY_DIR, "monitor_cwd.txt")
+STOP_FILE = os.path.join(_REGISTRY_DIR, "live_monitor.stop")  # по умолчанию; в handle() переопределяется
 DEFAULT_LOOKBACK = 48
 DEFAULT_INTERVAL = 15 * 60  # 15 минут в секундах (базовый интервал цикла)
 INTERVAL_WITH_POSITION_SEC = 15 * 60  # 15 мин — при открытом ордере (чаще проверять скользящий)
@@ -158,9 +163,20 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        global STOP_FILE
         interval = options["interval"]
         run_once = options["once"]
         no_prepare = options["no_prepare"]
+
+        # Файл остановки — в рабочей папке монитора; пишем её в registry, чтобы stop_live_monitor создавал файл там же
+        cwd = os.getcwd()
+        STOP_FILE = os.path.join(cwd, DATA_DIR, "live_monitor.stop")
+        try:
+            os.makedirs(_REGISTRY_DIR, exist_ok=True)
+            with open(REGISTRY_CWD_FILE, "w", encoding="utf-8") as f:
+                f.write(cwd)
+        except OSError as e:
+            logger.warning("Не удалось записать registry для stop_live_monitor: %s", e)
 
         # Graceful shutdown
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -174,26 +190,29 @@ class Command(BaseCommand):
 
         from django.conf import settings as django_settings
 
-        # Стартовая проверка: если остался грид с прошлого запуска (ПК выключили без выхода) —
-        # закрываем его сразу: отмена ордеров + продажа инвентаря. Так не будет рассинхрона
-        # с биржей и подчистка «осиротевших» не продаст тот же спот повторно.
+        # Стартовая проверка грида: если при старте есть сохранённое состояние сетки —
+        # просто логируем и шлём уведомление в Telegram, что грид продолжит работу.
+        # Сами лимитные ордера висят на бирже; синхронизация и управление происходят
+        # в _run_cycle() через run_grid_cycle / _manage_existing_grid.
         try:
-            gr_pos = get_grid_positions()
+            from crypto_analysis.trading.grid_trading import get_grid_positions as _get_grid_pos
+
+            gr_pos = _get_grid_pos()
             if gr_pos:
+                pairs = list(gr_pos.keys())
                 logger.info(
-                    f"  [STARTUP] Обнаружен грид с прошлого запуска ({', '.join(gr_pos)}), "
-                    "закрываем (некорректное завершение?)..."
+                    "  [STARTUP] Обнаружено сохранённое состояние грида: %s. "
+                    "Сетка будет продолжена с существующими лимитными ордерами.",
+                    ", ".join(pairs),
                 )
-                gr_closed = close_all_grid_positions()
-                if gr_closed:
-                    tg.send_message(
-                        f"🔄 <b>При запуске закрыт предыдущий грид</b>\n\n"
-                        f"Пары: {', '.join(gr_closed)}\n"
-                        f"Причина: при старте обнаружено состояние из прошлой сессии "
-                        f"(выключение без выхода?). Ордера отменены, инвентарь продан."
-                    )
+                tg.send_message(
+                    "🔁 <b>Грид восстановлен после перезапуска</b>\n\n"
+                    f"Пары: {', '.join(pairs)}\n"
+                    "Лимитные ордера на бирже сохранены, управление продолжится "
+                    "с текущего состояния (как на момент старта)."
+                )
         except Exception as e:
-            logger.error(f"  Ошибка закрытия грида при старте: {e}", exc_info=True)
+            logger.error("  Ошибка проверки состояния грида при старте: %s", e, exc_info=True)
 
         # Стартовая проверка: подчистка осиротевших спотовых остатков
         # Пыль (< $1) игнорируется — её можно конвертировать на Bybit вручную
@@ -269,6 +288,16 @@ class Command(BaseCommand):
                     f"{timezone.now().strftime('%Y-%m-%d %H:%M')} ---"
                 )
 
+                # Остановка по файлу-сигналу (ярлык / python manage.py stop_live_monitor)
+                if os.path.exists(STOP_FILE):
+                    try:
+                        os.remove(STOP_FILE)
+                    except OSError:
+                        pass
+                    logger.info("  Обнаружен файл остановки — завершаем работу...")
+                    self._running = False
+                    break
+
                 self._run_cycle(no_prepare=no_prepare)
 
                 elapsed = time.time() - cycle_start
@@ -289,9 +318,17 @@ class Command(BaseCommand):
                     logger.info(f"Следующий цикл через {sleep_time:.0f}с ({label})...")
                     slept = 0
                     while slept < sleep_time and self._running:
-                        chunk = min(10, sleep_time - slept)
+                        chunk = min(2, sleep_time - slept)  # проверка каждые 2 сек — быстрая остановка
                         time.sleep(chunk)
                         slept += chunk
+                        if os.path.exists(STOP_FILE):
+                            try:
+                                os.remove(STOP_FILE)
+                            except OSError:
+                                pass
+                            logger.info("  Обнаружен файл остановки — завершаем работу...")
+                            self._running = False
+                            break
 
             except KeyboardInterrupt:
                 logger.info("Получен сигнал остановки")
@@ -305,34 +342,24 @@ class Command(BaseCommand):
                 # Пауза перед повторной попыткой
                 time.sleep(min(interval, 60))
 
-        # При остановке: закрываем все фоновые позиции, потом показываем баланс (как при старте)
-        logger.info("Остановка: закрываем фоновые позиции...")
+        # При остановке: только показываем итоговый баланс, грид не трогаем (может продолжать жить на бирже)
+        logger.info("Остановка LIVE MONITOR: грид и фоновые стратегии не закрываются автоматически.")
         try:
-            gr_closed = close_all_grid_positions()
             balance = check_balance()
             bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
             bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
 
-            if gr_closed:
-                logger.info(f"  Закрыто: Grid: {', '.join(gr_closed)}")
-                logger.info(f"  Баланс после закрытия: ${bal_total:.2f} (доступно ${bal_avail:.2f})")
-                tg.send_message(
-                    f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
-                    f"Фон закрыт: Grid — {', '.join(gr_closed)}\n\n"
-                    f"💰 Баланс: ${bal_total:.2f}\n"
-                    f"   Доступно: ${bal_avail:.2f}"
-                )
-            else:
-                logger.info("  Фоновых позиций не было")
-                logger.info(f"  Баланс: ${bal_total:.2f} (доступно ${bal_avail:.2f})")
-                tg.send_message(
-                    f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
-                    f"💰 Баланс: ${bal_total:.2f}\n"
-                    f"   Доступно: ${bal_avail:.2f}"
-                )
+            logger.info(f"  Баланс: ${bal_total:.2f} (доступно ${bal_avail:.2f})")
+            tg.send_message(
+                f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
+                f"💰 Баланс: ${bal_total:.2f}\n"
+                f"   Доступно: ${bal_avail:.2f}\n\n"
+                f"ℹ️ Грид и фоновые спотовые ордера не закрыты автоматически. "
+                f"Используй команду <code>close_grid</code>, если хочешь полностью выйти в USDT."
+            )
         except Exception as e:
-            logger.error(f"Ошибка закрытия фона при остановке: {e}", exc_info=True)
-            tg.send_message("🛑 <b>LIVE MONITOR остановлен</b>\n⚠️ Ошибка закрытия фона")
+            logger.error(f"Ошибка отчёта при остановке: {e}", exc_info=True)
+            tg.send_message("🛑 <b>LIVE MONITOR остановлен</b>\n⚠️ Ошибка получения баланса")
 
     def _signal_handler(self, signum, frame):
         logger.info(f"Получен сигнал {signum}, останавливаемся...")
@@ -344,6 +371,14 @@ class Command(BaseCommand):
 
     def _run_cycle(self, no_prepare: bool):
         """Один цикл мониторинга."""
+        if os.path.exists(STOP_FILE):
+            try:
+                os.remove(STOP_FILE)
+            except OSError:
+                pass
+            logger.info("  Обнаружен файл остановки — завершаем работу...")
+            self._running = False
+            return
 
         # === 1. Обновление данных ===
         if not no_prepare:
@@ -354,6 +389,15 @@ class Command(BaseCommand):
                 logger.warning(f"prepare_data ошибка: {e}. Используем имеющиеся данные.")
         else:
             logger.info("[1/6] Пропуск prepare_data (--no-prepare)")
+
+        if os.path.exists(STOP_FILE):
+            try:
+                os.remove(STOP_FILE)
+            except OSError:
+                pass
+            logger.info("  Файл остановки — завершаем...")
+            self._running = False
+            return
 
         # === 2. Определение доступных валют ===
         unified_files = []
@@ -517,6 +561,15 @@ class Command(BaseCommand):
                         logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
         except Exception as e:
             logger.error(f"  [BG] Ошибка фоновой стратегии: {e}", exc_info=True)
+
+        if os.path.exists(STOP_FILE):
+            try:
+                os.remove(STOP_FILE)
+            except OSError:
+                pass
+            logger.info("  Файл остановки — завершаем...")
+            self._running = False
+            return
 
         # === 5. Мониторинг здоровья моделей ===
         logger.info("[5/6] Проверка здоровья моделей...")

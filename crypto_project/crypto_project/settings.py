@@ -179,8 +179,8 @@ POSITION_SIZE_PCT = 0.10         # 10% баланса на ордер
 MIN_ORDER_USD = 5.0              # Минимум Bybit (notional)
 
 # --- Пары для торговли (из .env) ---
-_raw_crypto = os.getenv("CRYPTOPAIRS", "BTC/USDT,SOL/USDT,DOGE/USDT,SUI/USDT,NEAR/USDT,APT/USDT")
-_raw_signal = os.getenv("SIGNAL_PAIRS", "NEAR/USDT,SOL/USDT")
+_raw_crypto = os.getenv("CRYPTOPAIRS")
+_raw_signal = os.getenv("SIGNAL_PAIRS")
 CRYPTOPAIRS = [s.strip() for s in _raw_crypto.split(",") if s.strip()]
 SIGNAL_PAIRS = [s.strip() for s in _raw_signal.split(",") if s.strip()]
 CRYPTOPAIRS_UNDERSCORE = [s.replace("/", "_") for s in CRYPTOPAIRS]

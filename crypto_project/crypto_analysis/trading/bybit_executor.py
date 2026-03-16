@@ -981,8 +981,121 @@ def get_recent_closed_pnl(currency: str, limit: int = 5) -> dict | None:
 
 
 def check_balance() -> dict | None:
-    """Проверить баланс кошелька."""
+    """Проверить баланс кошелька (только USDT)."""
     session = get_session()
     if not session:
         return None
     return get_wallet_balance(session)
+
+
+def get_full_account_balance() -> dict | None:
+    """
+    Получить полный баланс UNIFIED-счёта в USD (все монеты: USDT, ARB, ADA и т.д.).
+    Возвращает totalEquity, totalAvailableBalance и разбивку по монетам (coins).
+    """
+    session = get_session()
+    if not session:
+        return None
+    try:
+        result = _with_retry(
+            session.get_wallet_balance,
+            accountType="UNIFIED",
+            label="get_wallet_balance(full)",
+        )
+        if result["retCode"] != 0 or not result.get("result", {}).get("list"):
+            return None
+        acc = result["result"]["list"][0]
+        total_equity = float(acc.get("totalEquity") or 0)
+        total_available = float(acc.get("totalAvailableBalance") or 0)
+        coins = []
+        for c in acc.get("coin", []):
+            coin = c.get("coin") or ""
+            wb = float(c.get("walletBalance") or 0)
+            uv = float(c.get("usdValue") or 0)
+            if coin and (wb > 0 or uv > 0):
+                coins.append({
+                    "coin": coin,
+                    "wallet_balance": wb,
+                    "usd_value": uv,
+                })
+        return {
+            "total": total_equity,
+            "available": total_available,
+            "usdt_wallet": total_equity,
+            "usdt_available": total_available,
+            "coins": coins,
+        }
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_full_account_balance: {e}")
+        return None
+
+
+# Минимальная сумма в USD для попытки продажи (Bybit min order ~1 USDT)
+MIN_USD_TO_SELL = 0.9
+
+
+def _round_qty_to_lot_step(value: float, qty_step: float) -> str:
+    """
+    Округлить qty вниз до шага объёма (lot size) биржи.
+    Bybit ErrCode 170137 = too many decimals — нужна эта округлённая qty.
+    """
+    if value <= 0 or qty_step <= 0:
+        return "0"
+    d = Decimal(str(value))
+    step_d = Decimal(str(qty_step))
+    n = (d / step_d).to_integral_value(rounding=ROUND_DOWN) * step_d
+    if n <= 0:
+        return "0"
+    s = str(n).rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def sell_all_to_usdt() -> list[str]:
+    """
+    Продать все монеты (кроме USDT) в USDT рыночными ордерами.
+    Возвращает список монет, по которым ордер успешно отправлен (например ["ARB", "ADA"]).
+    Монеты с балансом < MIN_USD_TO_SELL USD пропускаются.
+    Qty округляется по lot size инструмента (избегаем ErrCode 170137).
+    """
+    session = get_session()
+    if not session:
+        return []
+    data = get_full_account_balance()
+    if not data or not data.get("coins"):
+        return []
+    sold = []
+    for item in data["coins"]:
+        coin = item.get("coin", "")
+        if coin == "USDT":
+            continue
+        wb = item.get("wallet_balance") or 0
+        uv = item.get("usd_value") or 0
+        if wb <= 0:
+            continue
+        if uv < MIN_USD_TO_SELL:
+            logger.info(f"[BYBIT] Пропуск {coin}: сумма ${uv:.2f} < ${MIN_USD_TO_SELL}")
+            continue
+        currency = f"{coin}_USDT"
+        info = get_spot_instrument_info(session, currency)
+        if info:
+            qty_step = info.get("qty_step") or 0.001
+            min_qty = info.get("min_qty") or 0
+            qty = _round_qty_to_lot_step(wb, qty_step)
+        else:
+            qty = _round_qty_to_lot_step(wb, 0.01)
+            min_qty = 0
+        if not qty or qty == "0":
+            continue
+        if min_qty > 0 and float(qty) < min_qty:
+            logger.info(f"[BYBIT] Пропуск {coin}: qty {qty} < min {min_qty}")
+            continue
+        try:
+            res = place_spot_market_order(session, currency, "Sell", qty)
+            if res:
+                sold.append(coin)
+                logger.info(f"[BYBIT] Продано {coin} -> USDT, qty={qty}")
+            else:
+                logger.warning(f"[BYBIT] Не удалось продать {coin} (qty={qty})")
+        except Exception as e:
+            logger.warning(f"[BYBIT] Ошибка продажи {coin}: {e}")
+    return sold

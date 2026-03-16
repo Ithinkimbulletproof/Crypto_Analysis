@@ -32,6 +32,7 @@ from crypto_analysis.trading.bybit_executor import (
     get_spot_open_orders,
     get_spot_order_detail,
     calc_order_qty,
+    get_coin_balance,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,101 @@ GRID_POSITIONS_FILE = "data_exports/grid_positions.json"
 # Комиссии Bybit Spot (maker лимитный ордер), VIP 0:
 SPOT_MAKER_FEE = 0.0010         # 0.10%
 GRID_FEE_PER_FILL = SPOT_MAKER_FEE * 2  # buy + sell = 0.20% за круг
+
+# =====================================================================
+# Grid: ADX-фильтр + адаптивный sizing
+# =====================================================================
+GRID_MAX_ADX = 30.0                # не грид, если ADX > порога (тренд)
+GRID_BLOCK_STRONG_SIGNAL = False   # ML-фильтр отключён
+
+# Адаптивный sizing: раз ADX отсёк плохие бары, в оставшихся можно быть агрессивнее
+GRID_SIZE_SCALE_MIN = 0.7          # мин. множитель размера ордера (не ниже 70% от базы)
+GRID_SIZE_SCALE_MAX = 2.5          # макс. множитель (до $5 при широком канале)
+GRID_FILLS_SCALE_MIN = 3           # мин. одновременных fill-ов (как в старой версии)
+GRID_FILLS_SCALE_MAX = 5           # макс. одновременных fill-ов при низком ADX
+
+GRID_IDEAL_BB_WIDTH_PCT = 0.04     # BB width при котором order_size = 1× базы
+GRID_IDEAL_ATR_PRICE_PCT = 0.02    # ATR/price при котором step_mult = 1×
+
+# Per-currency overrides: {"BTC_USDT": {"order_size_usd": 3.0, "max_fills": 4, "max_adx": 25}}
+GRID_CURRENCY_CONFIG: dict[str, dict] = {}
+
+
+def compute_grid_params(
+    bb_width_pct: float,
+    atr_pct: float,
+    adx_value: float | None,
+    hmm_state: int,
+    ml_signal: str = "HOLD",
+    ml_signal_strength: str = "weak",
+    currency: str = "",
+) -> dict:
+    """
+    ML-enhanced grid parameter calculator.
+
+    Фильтры (все должны пройти для active=True):
+      1. HMM state == 0 (боковик)
+      2. BB width >= порог
+      3. ADX < порог (не тренд)
+      4. Нет сильного ML-сигнала (strong/very_strong LONG/SHORT)
+
+    Адаптивный sizing:
+      - order_size_usd масштабируется по BB width (шире → крупнее)
+      - max_fills масштабируется по ADX (ниже ADX → больше fills)
+      - step_mult масштабируется по ATR/price (выше vol → шире шаг)
+
+    Returns:
+        active, order_size_usd, max_fills, step_mult, block_reason
+    """
+    cur_cfg = GRID_CURRENCY_CONFIG.get(currency, {})
+    base_size = cur_cfg.get("order_size_usd", GRID_ORDER_SIZE_USD)
+    base_fills = cur_cfg.get("max_fills", GRID_MAX_OPEN_FILLS)
+    min_bb = cur_cfg.get("min_bb_pct", GRID_MIN_RANGE_PCT)
+    max_adx = cur_cfg.get("max_adx", GRID_MAX_ADX)
+
+    result = {
+        "active": False,
+        "order_size_usd": base_size,
+        "max_fills": base_fills,
+        "step_mult": 1.0,
+        "block_reason": "",
+    }
+
+    if hmm_state != 0:
+        result["block_reason"] = "hmm"
+        return result
+
+    if bb_width_pct < min_bb:
+        result["block_reason"] = "bb_narrow"
+        return result
+
+    if adx_value is not None and adx_value > max_adx:
+        result["block_reason"] = "adx"
+        return result
+
+    # --- Все фильтры пройдены: адаптивный sizing ---
+    result["active"] = True
+
+    # Order size ∝ BB width (шире канал → больше ордер)
+    bb_ratio = bb_width_pct / GRID_IDEAL_BB_WIDTH_PCT
+    size_mult = max(GRID_SIZE_SCALE_MIN, min(GRID_SIZE_SCALE_MAX, bb_ratio))
+    result["order_size_usd"] = round(base_size * size_mult, 2)
+
+    # Max fills ∝ (1 - ADX) (чем меньше ADX → тем увереннее боковик → больше fills)
+    if adx_value is not None and adx_value > 0:
+        adx_factor = max(0.0, min(1.0, 1.0 - (adx_value - 10) / 20))
+        fills_range = GRID_FILLS_SCALE_MAX - GRID_FILLS_SCALE_MIN
+        result["max_fills"] = int(GRID_FILLS_SCALE_MIN + fills_range * adx_factor)
+    else:
+        result["max_fills"] = base_fills
+
+    # Step mult ∝ ATR/price (высокая vol → шире шаг, избегаем whipsaws)
+    if atr_pct > 0:
+        atr_ratio = atr_pct / GRID_IDEAL_ATR_PRICE_PCT
+        result["step_mult"] = max(0.8, min(1.5, atr_ratio))
+
+    return result
+
 
 # HMM model cache (loaded once per currency per process lifetime)
 _hmm_cache: dict = {}
@@ -172,9 +268,17 @@ def close_all_grid_positions() -> list[str]:
 
             inventory_qty = ginfo.get("inventory_qty", 0)
             if inventory_qty and float(inventory_qty) > 0:
-                result = place_spot_market_order(session, currency, "Sell", str(inventory_qty))
-                if result:
-                    logger.info(f"[GRID] Продан инвентарь {currency} qty={inventory_qty}")
+                base_coin = currency.replace("_USDT", "").replace("/USDT", "")
+                actual_balance = get_coin_balance(base_coin) or 0
+                to_sell = min(float(inventory_qty), actual_balance)
+                if to_sell > 0:
+                    result = place_spot_market_order(session, currency, "Sell", str(to_sell))
+                    if result:
+                        logger.info(f"[GRID] Продан инвентарь {currency} qty={to_sell}")
+                    if to_sell < float(inventory_qty):
+                        logger.warning(f"[GRID] {currency}: в состоянии было {inventory_qty}, на балансе {actual_balance} — продано {to_sell}")
+                else:
+                    logger.warning(f"[GRID] {currency}: в состоянии инвентарь {inventory_qty}, на балансе 0 — возможно уже продан")
 
             closed.append(currency)
         except Exception as e:
@@ -190,6 +294,20 @@ def close_all_grid_positions() -> list[str]:
 # =====================================================================
 # Main grid cycle
 # =====================================================================
+def _compute_adx(df: pd.DataFrame, window: int = 14) -> float | None:
+    """ADX из DataFrame (последнее значение). Используется для фильтра грида."""
+    try:
+        import ta
+        adx_indicator = ta.trend.ADXIndicator(
+            df["high_price"], df["low_price"], df["close_price"], window=window,
+        )
+        adx_series = adx_indicator.adx()
+        val = adx_series.iloc[-1]
+        return float(val) if not pd.isna(val) else None
+    except Exception:
+        return None
+
+
 def run_grid_cycle(
     currency: str,
     df: pd.DataFrame,
@@ -198,9 +316,15 @@ def run_grid_cycle(
     """
     Один цикл грид-торговли для одной монеты.
 
-    Условие активации (синхрон с backtest.py):
+    Фильтры (через compute_grid_params, синхрон с backtest v4):
       - HMM state == 0  (low-vol / боковик)
       - BB width >= GRID_MIN_RANGE_PCT
+      - ADX < GRID_MAX_ADX (не тренд)
+
+    Адаптивный sizing:
+      - order_size масштабируется по BB width
+      - max_fills масштабируется по ADX
+      - grid step масштабируется по ATR
 
     Args:
         currency: пара (e.g. "BTC_USDT")
@@ -219,15 +343,9 @@ def run_grid_cycle(
     if len(df) < max(GRID_BB_WINDOW, GRID_ATR_WINDOW + 1, 50):
         return {"action": "skipped", "details": "мало данных"}
 
-    # --- HMM state check (синхрон с backtest: hmm_st == 0) ---
+    # --- Вычисляем все фичи для compute_grid_params ---
     hmm_state = get_hmm_state(currency, df)
-    if hmm_state != 0:
-        data = get_grid_positions()
-        if currency in data:
-            logger.info(f"[GRID] {currency}: HMM state={hmm_state} (не боковик), сетка заморожена")
-        return {"action": "skipped", "details": f"HMM state={hmm_state} (нужен 0)"}
 
-    # --- BB & ATR ---
     closes = df["close_price"].tolist()[-50:]
     highs = df["high_price"].tolist()[-50:]
     lows = df["low_price"].tolist()[-50:]
@@ -240,8 +358,30 @@ def run_grid_cycle(
     current_price = closes[-1]
     bb_width_pct = (bb_upper - bb_lower) / current_price if current_price > 0 else 0
 
-    if bb_width_pct < GRID_MIN_RANGE_PCT:
-        return {"action": "skipped", "details": f"BB узкий ({bb_width_pct:.1%} < {GRID_MIN_RANGE_PCT:.0%})"}
+    atr = _compute_atr(highs, lows, closes)
+    atr_pct = atr / current_price if atr and current_price > 0 else 0
+
+    adx_value = _compute_adx(df)
+
+    # --- Единый вызов compute_grid_params (синхрон с бэктестом) ---
+    gp = compute_grid_params(
+        bb_width_pct=bb_width_pct,
+        atr_pct=atr_pct,
+        adx_value=adx_value,
+        hmm_state=hmm_state,
+        currency=currency,
+    )
+
+    if not gp["active"]:
+        reason = gp["block_reason"]
+        data = get_grid_positions()
+        if currency in data:
+            logger.info(f"[GRID] {currency}: блок ({reason}), сетка заморожена")
+        return {"action": "skipped", "details": f"блок: {reason}"}
+
+    order_size_usd = gp["order_size_usd"]
+    max_fills = gp["max_fills"]
+    step_mult = gp["step_mult"]
 
     # --- Instrument info ---
     spot_info = get_spot_instrument_info(session, currency)
@@ -253,14 +393,13 @@ def run_grid_cycle(
     tick_size = spot_info["tick_size"]
     min_notional = spot_info.get("min_notional", 1)
 
-    test_qty = calc_order_qty(current_price, GRID_ORDER_SIZE_USD, qty_step, min_qty)
+    test_qty = calc_order_qty(current_price, order_size_usd, qty_step, min_qty)
     if not test_qty or float(test_qty) * current_price < min_notional:
-        return {"action": "skipped", "details": f"qty < min для ${GRID_ORDER_SIZE_USD}"}
+        return {"action": "skipped", "details": f"qty < min для ${order_size_usd:.1f}"}
 
-    # --- Grid step calculation (синхрон с backtest) ---
-    atr = _compute_atr(highs, lows, closes)
+    # --- Grid step calculation (с адаптивным step_mult) ---
     bb_step = (bb_upper - bb_lower) / (GRID_NUM_LEVELS + 1)
-    min_step = atr * GRID_MIN_STEP_ATR_MULT if atr else bb_step
+    min_step = atr * GRID_MIN_STEP_ATR_MULT * step_mult if atr else bb_step
     grid_step = max(bb_step, min_step)
 
     num_levels = max(2, int((bb_upper - bb_lower) / grid_step) - 1)
@@ -276,11 +415,13 @@ def run_grid_cycle(
             session, currency, data, buy_levels,
             grid_step, bb_lower, bb_upper,
             qty_step, min_qty, tick_size,
+            order_size_usd, max_fills,
         )
 
     return _manage_existing_grid(
         session, currency, data, grid_info,
         grid_step, qty_step, min_qty, tick_size,
+        order_size_usd,
     )
 
 
@@ -291,17 +432,19 @@ def _open_new_grid(
     session, currency, data, buy_levels,
     grid_step, bb_lower, bb_upper,
     qty_step, min_qty, tick_size,
+    order_size_usd: float = GRID_ORDER_SIZE_USD,
+    max_fills: int = GRID_MAX_OPEN_FILLS,
 ) -> dict:
     """Открыть новую сетку: разместить buy-ордера на уровнях ниже цены."""
     balance = check_balance()
     available = balance["available"] if balance else 0
-    needed = GRID_ORDER_SIZE_USD * min(len(buy_levels), GRID_MAX_OPEN_FILLS)
+    needed = order_size_usd * min(len(buy_levels), max_fills)
     if available < needed:
         return {"action": "skipped", "details": f"мало баланса: {available:.1f} < {needed:.0f}"}
 
     placed_levels = []
-    for lvl in buy_levels[:GRID_MAX_OPEN_FILLS]:
-        qty = calc_order_qty(lvl, GRID_ORDER_SIZE_USD, qty_step, min_qty)
+    for lvl in buy_levels[:max_fills]:
+        qty = calc_order_qty(lvl, order_size_usd, qty_step, min_qty)
         if not qty:
             continue
         price_str = _format_price(lvl, tick_size)
@@ -323,6 +466,7 @@ def _open_new_grid(
         "grid_step": grid_step,
         "bb_lower": bb_lower,
         "bb_upper": bb_upper,
+        "order_size_usd": order_size_usd,
         "levels": placed_levels,
         "inventory_qty": 0.0,
         "opened_at": datetime.now(timezone.utc).isoformat(),
@@ -330,9 +474,10 @@ def _open_new_grid(
     _save_grid(data)
     logger.info(
         f"[GRID] {currency}: сетка открыта, {len(placed_levels)} уровней, "
-        f"step={grid_step:.2f}, BB=[{bb_lower:.2f}, {bb_upper:.2f}]"
+        f"step={grid_step:.2f}, BB=[{bb_lower:.2f}, {bb_upper:.2f}], "
+        f"order=${order_size_usd:.1f}, max_fills={max_fills}"
     )
-    return {"action": "opened", "details": f"{len(placed_levels)} уровней"}
+    return {"action": "opened", "details": f"{len(placed_levels)} уровней, ${order_size_usd:.1f}/ордер"}
 
 
 # =====================================================================
@@ -341,10 +486,12 @@ def _open_new_grid(
 def _manage_existing_grid(
     session, currency, data, grid_info,
     grid_step, qty_step, min_qty, tick_size,
+    order_size_usd: float = GRID_ORDER_SIZE_USD,
 ) -> dict:
     """Управление существующей сеткой: проверка fills, размещение новых ордеров."""
     levels_data = grid_info.get("levels", [])
     g_step = grid_info.get("grid_step", grid_step)
+    g_order_size = grid_info.get("order_size_usd", order_size_usd)
     inventory_qty = float(grid_info.get("inventory_qty", 0))
     updated = False
 
@@ -397,15 +544,15 @@ def _manage_existing_grid(
             if fill_status == "filled":
                 inventory_qty -= float(lvl_info["qty"])
                 inventory_qty = max(0, inventory_qty)
-                pnl_est = (g_step / lvl_info["price"]) * GRID_ORDER_SIZE_USD
-                fee_est = GRID_FEE_PER_FILL * GRID_ORDER_SIZE_USD
+                pnl_est = (g_step / lvl_info["price"]) * g_order_size
+                fee_est = GRID_FEE_PER_FILL * g_order_size
                 logger.info(
                     f"[GRID] {currency}: sell filled, уровень {lvl_info['price']:.2f} "
                     f"завершён, ~${pnl_est - fee_est:.3f} профит (fee ${fee_est:.4f})"
                 )
                 new_buy_price = lvl_info["price"]
                 price_str = _format_price(new_buy_price, tick_size)
-                qty = calc_order_qty(new_buy_price, GRID_ORDER_SIZE_USD, qty_step, min_qty)
+                qty = calc_order_qty(new_buy_price, g_order_size, qty_step, min_qty)
                 if qty:
                     buy_result = place_spot_limit_order(
                         session, currency, "Buy", qty, price_str
