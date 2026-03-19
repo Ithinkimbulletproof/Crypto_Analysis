@@ -213,8 +213,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         adx_value = None
         has_trend = True  # По умолчанию True, если не можем посчитать
         
-        # ADX >= 25 — стандартный порог (20 даёт много ложных сигналов); верхний предел убран
-        ADX_MIN = 25
+        # Смягчённый ADX-порог для повышения частоты сигналов.
+        ADX_MIN = 22
         if precomputed_adx is not None and not pd.isna(precomputed_adx):
             adx_value = precomputed_adx
             has_trend = adx_value >= ADX_MIN
@@ -236,6 +236,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         
         # --- HMM Regime Filter ---
         # state 0 (low-vol) блокируется полностью
+        hmm_state = -1
         hmm_min_votes = 1
         hmm_prob_boost = 0.0
         hmm_block_trade = False
@@ -268,7 +269,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         
         # Сила сигнала: стекинг-вероятность определяет strength,
         # soft-votes обеспечивают минимальное согласие базовых моделей
-        VERY_STRONG_PROBA = 0.40
+        VERY_STRONG_PROBA = 0.35
         STRONG_PROBA = 0.30
         
         long_conditions_weak = long_prob_ok and num_soft_long >= hmm_min_votes
@@ -319,7 +320,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
         if signal == "HOLD":
             adx_str = f"ADX={float(adx_value):.1f}" if adx_value is not None else "ADX=?"
             if not has_trend and adx_value is not None:
-                hold_detail_parts.append(f"{adx_str}<25")
+                hold_detail_parts.append(f"{adx_str}<{ADX_MIN}")
             else:
                 hold_detail_parts.append(adx_str)
             hold_detail_parts.append(f"S={proba_short:.2f} H={proba_hold:.2f} L={proba_long:.2f}")
@@ -381,6 +382,7 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
             "agreement_ratio": float(agreement_ratio),
             "num_agreeing_models": int(num_agreeing_models),
             "adx_value": float(adx_value) if adx_value is not None else None,
+            "hmm_state": int(hmm_state),
             "signal_strength": signal_strength,  # "weak", "strong" или "very_strong"
             "adaptive_threshold": float(adaptive_threshold),
             "base_models_confidence": float(avg_base_confidence),
@@ -528,7 +530,7 @@ def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: d
     hist_vol = returns.expanding(min_periods=24).std()
 
     # --- 7. Вычисляем сигналы для каждой строки (только 24h) ---
-    ADX_MIN = 25
+    ADX_MIN = 22
     min_signal_prob = 0.23
     min_advantage = 0.04
     max_hold_dominance = 0.52
@@ -585,7 +587,7 @@ def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: d
         short_base = (has_trend and proba_short >= adj_min_signal_prob and
                       short_vs_hold >= -max_hold_dominance and short_advantage >= min_advantage)
 
-        VERY_STRONG_PROBA = 0.40
+        VERY_STRONG_PROBA = 0.35
         STRONG_PROBA = 0.30
 
         if long_base and proba_long >= VERY_STRONG_PROBA and num_soft_long >= min_votes_regime:

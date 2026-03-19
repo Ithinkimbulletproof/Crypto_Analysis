@@ -119,8 +119,6 @@ def preprocess_data():
                 ignore_conflicts=True,
             )
         inserted += len(objs)
-        if inserted % 100_000 < BATCH:
-            logger.info(f"  Вставлено {inserted}/{total} ...")
 
     logger.info("Новые записи успешно сохранены в БД.")
 

@@ -1,44 +1,17 @@
-"""
-Живой мониторинг — daemon-команда, объединяющая все модули.
-
-Запуск:
-    python manage.py live_monitor
-    python manage.py live_monitor --interval 3600   # каждый час (по умолчанию)
-    python manage.py live_monitor --once             # один цикл и выход
-
-Цикл работы (каждый час):
-    1. prepare_data — обновить данные с бирж
-    2. make_predictions — получить сигналы для всех валют
-    3. Проверить открытые позиции — закрыть по SL/TP/TIMEOUT (на бирже и в БД)
-    4. Открыть новую позицию по сигналу — реальный ордер на Bybit
-    5. performance_monitor — проверить здоровье моделей
-    6. Telegram-уведомления (сигнал+ордер, здоровье, heartbeat)
-
-Ордера:
-    - Размер: $5 за позицию
-    - Максимум 1 открытый ордер на все валюты
-    - SL/TP выставляются на бирже (MarkPrice)
-    - Плечо: 1x (без маржинального плеча)
-
-Telegram-уведомления:
-    - Получен сигнал → выставлен ордер с характеристиками
-    - Мониторинг здоровья моделей (при проблемах)
-    - Heartbeat: если за 24ч нет ни одного нового ордера — отчёт «система жива»
-"""
-
 import hashlib
+import json
 import logging
 import os
 import signal
-import sys
 import time
-from datetime import timedelta
-
+from pathlib import Path
 import numpy as np
 import pandas as pd
+from django.conf import settings as django_settings
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.utils import timezone
+from django.db import close_old_connections
 
 from crypto_analysis.ml_models.predictions import (
     load_model_and_transformer,
@@ -76,22 +49,18 @@ from crypto_analysis.trading import telegram_notifier as tg
 from crypto_analysis.trading.grid_trading import (
     run_grid_cycle,
     get_grid_positions,
-    close_all_grid_positions,
 )
+from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 logger = logging.getLogger(__name__)
 
-# Константы
 DATA_DIR = "data_exports"
-# Путь к файлу остановки: при старте handle() подменяется на <рабочая_папка>/data_exports/live_monitor.stop
-# и рабочая папка пишется в registry, чтобы stop_live_monitor создавал файл там же
 _REGISTRY_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Crypto_Analysis")
 REGISTRY_CWD_FILE = os.path.join(_REGISTRY_DIR, "monitor_cwd.txt")
-STOP_FILE = os.path.join(_REGISTRY_DIR, "live_monitor.stop")  # по умолчанию; в handle() переопределяется
+STOP_FILE = os.path.join(_REGISTRY_DIR, "live_monitor.stop")
 DEFAULT_LOOKBACK = 48
-DEFAULT_INTERVAL = 15 * 60  # 15 минут в секундах (базовый интервал цикла)
-INTERVAL_WITH_POSITION_SEC = 15 * 60  # 15 мин — при открытом ордере (чаще проверять скользящий)
+DEFAULT_INTERVAL = 15 * 60
+INTERVAL_WITH_POSITION_SEC = 15 * 60
 
-# Bybit fees
 MAKER_FEE = 0.0001
 TAKER_FEE = 0.0006
 DEFAULT_SLIPPAGE = 0.0002
@@ -99,30 +68,40 @@ FUNDING_RATE = 0.0001
 FUNDING_INTERVAL_HOURS = 8
 
 MAX_HOLDING_PERIODS = {
-    "24h": 36,  # синхрон с бэктестом (меньше накопление убытков)
+    "24h": 36,
 }
 
-# Входим только по very_strong на 24h (weak/strong по бэктесту дают слабый или отрицательный avg PnL)
-MIN_STRENGTH_FOR_24H = ("very_strong",)
+MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
+MIN_CONFIDENCE_FOR_24H = 0.35
 
-# Per-currency фильтры (синхрон с backtest.py)
 from crypto_analysis.management.commands.backtest import BACKTEST_FILTERS
 
-# Ранг силы сигнала для приоритизации (больше = лучше)
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 
-# Размер ордера: % от доступного баланса, но не менее Bybit min notional
-POSITION_SIZE_PCT = 0.10   # 10% баланса
+POSITION_SIZE_PCT = 0.03   # 3% баланса (консервативный риск-профиль)
 MIN_ORDER_USD = 5.0        # минимум Bybit
+MAX_NEW_ENTRIES_PER_CYCLE = 2
+SIGNAL_GATE_ENABLED = True
+ADAPTIVE_RUNTIME_ENABLED = True
+ADAPTIVE_CONFIG_FILE = Path(DATA_DIR) / "live_adaptive_config.json"
+try:
+    SIGNAL_CAPITAL_RESERVE_PCT = float(os.getenv("SIGNAL_CAPITAL_RESERVE_PCT", "0.25"))
+except Exception:
+    SIGNAL_CAPITAL_RESERVE_PCT = 0.25
+try:
+    GRID_NEW_ORDERS_CAP_PCT = float(os.getenv("GRID_NEW_ORDERS_CAP_PCT", "0.60"))
+except Exception:
+    GRID_NEW_ORDERS_CAP_PCT = 0.60
 
-# Плечо по силе сигнала (синхрон с бэктестом)
+SIGNAL_CAPITAL_RESERVE_PCT = min(0.95, max(0.0, SIGNAL_CAPITAL_RESERVE_PCT))
+GRID_NEW_ORDERS_CAP_PCT = min(0.95, max(0.0, GRID_NEW_ORDERS_CAP_PCT))
+
 LEVERAGE_BY_STRENGTH = {
     "weak": 1,
     "strong": 2,
-    "very_strong": 7,
+    "very_strong": 2,
 }
 
-# Trailing Stop (синхрон с бэктестом)
 TRAILING_ACTIVATION = 1.0    # активация после 100% TP
 TRAILING_LOCK_RATIO = 0.50   # lock 50% профита при 100-149% TP
 TRAILING_LOCK_150 = 0.60     # lock 60% при 150-199% TP
@@ -147,6 +126,10 @@ class Command(BaseCommand):
         self._run_start = None
         self._known_regimes = {}  # {currency: regime}
         self._cycle_count = 0
+        self._signal_gate: SignalQualityGate | None = None
+        self._active_signal_pairs: set[str] = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+        self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_24H
+        self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_24H
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -168,7 +151,6 @@ class Command(BaseCommand):
         run_once = options["once"]
         no_prepare = options["no_prepare"]
 
-        # Файл остановки — в рабочей папке монитора; пишем её в registry, чтобы stop_live_monitor создавал файл там же
         cwd = os.getcwd()
         STOP_FILE = os.path.join(cwd, DATA_DIR, "live_monitor.stop")
         try:
@@ -178,7 +160,6 @@ class Command(BaseCommand):
         except OSError as e:
             logger.warning("Не удалось записать registry для stop_live_monitor: %s", e)
 
-        # Graceful shutdown
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
@@ -190,80 +171,49 @@ class Command(BaseCommand):
 
         from django.conf import settings as django_settings
 
-        # Стартовая проверка грида: если при старте есть сохранённое состояние сетки —
-        # просто логируем и шлём уведомление в Telegram, что грид продолжит работу.
-        # Сами лимитные ордера висят на бирже; синхронизация и управление происходят
-        # в _run_cycle() через run_grid_cycle / _manage_existing_grid.
         try:
-            from crypto_analysis.trading.grid_trading import get_grid_positions as _get_grid_pos
-
-            gr_pos = _get_grid_pos()
+            logger.info("  [STARTUP] Проверка grid_positions.json...")
+            gr_pos = get_grid_positions()
+            logger.info("  [STARTUP] grid_positions.json: %d пар", len(gr_pos))
             if gr_pos:
-                pairs = list(gr_pos.keys())
-                logger.info(
-                    "  [STARTUP] Обнаружено сохранённое состояние грида: %s. "
-                    "Сетка будет продолжена с существующими лимитными ордерами.",
-                    ", ".join(pairs),
-                )
-                tg.send_message(
-                    "🔁 <b>Грид восстановлен после перезапуска</b>\n\n"
-                    f"Пары: {', '.join(pairs)}\n"
-                    "Лимитные ордера на бирже сохранены, управление продолжится "
-                    "с текущего состояния (как на момент старта)."
-                )
+                grid_summary_lines = []
+                for pair, info in gr_pos.items():
+                    lvls = info.get("levels", [])
+                    active_lvls = sum(
+                        1 for l in lvls if l.get("status") in ("buy_pending", "sell_pending", "bought")
+                    )
+                    inv = float(info.get("inventory_qty", 0))
+                    size = info.get("order_size_usd", "?")
+                    grid_summary_lines.append(
+                        f"  {pair}: {active_lvls} уровней, инв={inv:.6f}, ордер=${size}"
+                    )
+                summary = "\n".join(grid_summary_lines)
+                logger.info("  [STARTUP] Грид восстановлен:\n%s", summary)
+                try:
+                    logger.info("  [STARTUP] Пытаемся отправить TG-уведомление о восстановлении грида...")
+                    ok = tg.send_message(
+                        "🔁 <b>Грид восстановлен после перезапуска</b>\n\n"
+                        + summary.replace("  ", "") + "\n\n"
+                    )
+                    logger.info("  [STARTUP] Результат отправки TG о гриде: %s", ok)
+                except Exception as tg_err:
+                    logger.error("  Ошибка отправки TG о восстановлении грида: %s", tg_err)
+            else:
+                logger.info("  [STARTUP] Нет сохранённого грида — начнём с нуля")
         except Exception as e:
             logger.error("  Ошибка проверки состояния грида при старте: %s", e, exc_info=True)
 
-        # Стартовая проверка: подчистка осиротевших спотовых остатков
-        # Пыль (< $1) игнорируется — её можно конвертировать на Bybit вручную
-        from crypto_analysis.trading.bybit_executor import (
-            get_coin_balance, get_session as _get_sess, get_current_price,
-            place_spot_market_order,
-        )
-        MIN_ORPHAN_USD = 1.0
-        try:
-            _sess = _get_sess()
-            if _sess:
-                stablecoin = {"USDT", "USDC", "USD"}
-                all_coins = set()
-                for pair in django_settings.CRYPTOPAIRS:
-                    base = pair.replace("/USDT", "").replace("_USDT", "")
-                    if base not in stablecoin:
-                        all_coins.add(base)
-                orphan_sold = []
-                dust_coins = []
-                for coin in sorted(all_coins):
-                    bal = get_coin_balance(coin)
-                    if not bal or bal <= 0:
-                        continue
-                    cur = f"{coin}_USDT"
-                    price = get_current_price(_sess, cur)
-                    value_usd = bal * price if price else 0
-                    if value_usd < MIN_ORPHAN_USD:
-                        if value_usd > 0.01:
-                            dust_coins.append(f"{coin} (${value_usd:.2f})")
-                        continue
-                    logger.warning(f"  ⚠️ Осиротевший спот: {coin} = {bal} (${value_usd:.2f})")
-                    result = place_spot_market_order(_sess, cur, "Sell", str(bal))
-                    if result:
-                        orphan_sold.append(f"{coin} (${value_usd:.2f})")
-                        logger.info(f"  ✅ Продан осиротевший {coin}")
-                    else:
-                        logger.warning(f"  ❌ Не удалось продать {coin} — продай вручную")
-                if dust_coins:
-                    logger.info(f"  Пыль (< ${MIN_ORPHAN_USD}): {', '.join(dust_coins)}")
-                if orphan_sold:
-                    tg.send_message(
-                        f"🧹 <b>Подчищены спотовые остатки</b>\n"
-                        f"{', '.join(orphan_sold)}"
-                    )
-        except Exception as e:
-            logger.error(f"  Ошибка подчистки спотовых остатков: {e}", exc_info=True)
-
-        # Стартовая проверка: обнаружение моделей и проверка здоровья
         startup_currencies = self._detect_currencies()
         if startup_currencies:
             self._startup_health_check(startup_currencies)
+
+        previous_cfg, runtime_cfg = self._load_and_apply_adaptive_runtime_config()
+        if SIGNAL_GATE_ENABLED:
+            self._signal_gate = SignalQualityGate.build_from_csv(
+                base_conf_floor=min(self._min_conf_long_24h, self._min_conf_short_24h)
+            )
+        if ADAPTIVE_RUNTIME_ENABLED:
+            self._notify_adaptive_config_change(previous_cfg, runtime_cfg)
 
         balance = check_balance()
         bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
@@ -273,7 +223,7 @@ class Command(BaseCommand):
             balance_usdt=bal_total,
             balance_available=bal_avail,
             open_positions=open_count,
-            signal_pairs=list(django_settings.SIGNAL_PAIRS),
+            signal_pairs=sorted(self._active_signal_pairs),
             all_pairs=list(django_settings.CRYPTOPAIRS),
         )
         self._last_status_report = timezone.now()
@@ -288,7 +238,6 @@ class Command(BaseCommand):
                     f"{timezone.now().strftime('%Y-%m-%d %H:%M')} ---"
                 )
 
-                # Остановка по файлу-сигналу (ярлык / python manage.py stop_live_monitor)
                 if os.path.exists(STOP_FILE):
                     try:
                         os.remove(STOP_FILE)
@@ -309,7 +258,6 @@ class Command(BaseCommand):
                     logger.info("Режим --once: выход")
                     break
 
-                # Интервал: 15 мин при открытых позициях, иначе из настроек
                 open_trades = get_open_trades()
                 effective_interval = INTERVAL_WITH_POSITION_SEC if open_trades else interval
                 sleep_time = max(0, effective_interval - elapsed)
@@ -318,7 +266,7 @@ class Command(BaseCommand):
                     logger.info(f"Следующий цикл через {sleep_time:.0f}с ({label})...")
                     slept = 0
                     while slept < sleep_time and self._running:
-                        chunk = min(2, sleep_time - slept)  # проверка каждые 2 сек — быстрая остановка
+                        chunk = min(2, sleep_time - slept)
                         time.sleep(chunk)
                         slept += chunk
                         if os.path.exists(STOP_FILE):
@@ -336,14 +284,11 @@ class Command(BaseCommand):
             except Exception as e:
                 logger.error(f"Ошибка в цикле: {e}", exc_info=True)
                 tg.send_message(
-                    f"⚠️ <b>Ошибка в цикле #{self._cycle_count}</b>\n\n"
+                    f"⚠️ <b>Ошибка в цикле</b>\n\n"
                     f"<code>{str(e)[:500]}</code>"
                 )
-                # Пауза перед повторной попыткой
                 time.sleep(min(interval, 60))
 
-        # При остановке: только показываем итоговый баланс, грид не трогаем (может продолжать жить на бирже)
-        logger.info("Остановка LIVE MONITOR: грид и фоновые стратегии не закрываются автоматически.")
         try:
             balance = check_balance()
             bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
@@ -354,8 +299,6 @@ class Command(BaseCommand):
                 f"🛑 <b>LIVE MONITOR остановлен</b>\n\n"
                 f"💰 Баланс: ${bal_total:.2f}\n"
                 f"   Доступно: ${bal_avail:.2f}\n\n"
-                f"ℹ️ Грид и фоновые спотовые ордера не закрыты автоматически. "
-                f"Используй команду <code>close_grid</code>, если хочешь полностью выйти в USDT."
             )
         except Exception as e:
             logger.error(f"Ошибка отчёта при остановке: {e}", exc_info=True)
@@ -365,12 +308,145 @@ class Command(BaseCommand):
         logger.info(f"Получен сигнал {signum}, останавливаемся...")
         self._running = False
 
-    # ==========================================================
-    # Основной цикл
-    # ==========================================================
+    def _load_and_apply_adaptive_runtime_config(self) -> tuple[dict, dict]:
+        base_pairs = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+        previous_cfg: dict = {}
+        if ADAPTIVE_CONFIG_FILE.exists():
+            try:
+                previous_cfg = json.loads(ADAPTIVE_CONFIG_FILE.read_text(encoding="utf-8"))
+            except Exception as e:
+                logger.warning("  [ADAPTIVE] Не удалось прочитать прошлый конфиг: %s", e)
+                previous_cfg = {}
+
+        runtime_cfg = self._build_adaptive_runtime_config(base_pairs)
+        self._active_signal_pairs = set(runtime_cfg.get("active_pairs", sorted(base_pairs)))
+        self._min_conf_long_24h = float(runtime_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_FOR_24H))
+        self._min_conf_short_24h = float(runtime_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_FOR_24H))
+
+        try:
+            ADAPTIVE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            ADAPTIVE_CONFIG_FILE.write_text(
+                json.dumps(runtime_cfg, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning("  [ADAPTIVE] Не удалось сохранить конфиг: %s", e)
+
+        logger.info(
+            "  [ADAPTIVE] Активных сигнал-пар: %d | min_conf LONG=%.2f SHORT=%.2f",
+            len(self._active_signal_pairs),
+            self._min_conf_long_24h,
+            self._min_conf_short_24h,
+        )
+        if runtime_cfg.get("disabled_pairs"):
+            logger.info(
+                "  [ADAPTIVE] Отключены пары: %s",
+                ", ".join(runtime_cfg["disabled_pairs"]),
+            )
+        return previous_cfg, runtime_cfg
+
+    def _build_adaptive_runtime_config(self, base_pairs: set[str]) -> dict:
+        default_cfg = {
+            "enabled": bool(ADAPTIVE_RUNTIME_ENABLED),
+            "generated_at": timezone.now().isoformat(),
+            "source": "prediction_attempts.csv",
+            "rows_used": 0,
+            "active_pairs": sorted(base_pairs),
+            "disabled_pairs": [],
+            "min_conf_long_24h": float(MIN_CONFIDENCE_FOR_24H),
+            "min_conf_short_24h": float(MIN_CONFIDENCE_FOR_24H),
+            "reason": "defaults",
+        }
+        if not ADAPTIVE_RUNTIME_ENABLED:
+            default_cfg["reason"] = "adaptive_disabled"
+            return default_cfg
+
+        attempts_csv = Path("predictions") / "prediction_attempts.csv"
+        if not attempts_csv.exists():
+            default_cfg["reason"] = "attempts_file_missing"
+            return default_cfg
+
+        try:
+            df = pd.read_csv(attempts_csv)
+        except Exception as e:
+            default_cfg["reason"] = f"read_error:{e}"
+            return default_cfg
+
+        required = {"currency", "signal", "confidence", "virtual_pnl"}
+        if not required.issubset(df.columns):
+            default_cfg["reason"] = "missing_required_columns"
+            return default_cfg
+
+        directional = df[df["signal"].isin(["LONG", "SHORT"])].copy()
+        directional["confidence"] = pd.to_numeric(directional["confidence"], errors="coerce")
+        directional["virtual_pnl"] = pd.to_numeric(directional["virtual_pnl"], errors="coerce")
+        directional = directional.dropna(subset=["confidence", "virtual_pnl"])
+        directional = directional[directional["currency"].isin(base_pairs)]
+        if directional.empty:
+            default_cfg["reason"] = "no_valid_directional_rows"
+            return default_cfg
+
+        pair_stats = directional.groupby("currency").agg(
+            samples=("virtual_pnl", "size"),
+            avg_pnl=("virtual_pnl", "mean"),
+            win_rate=("virtual_pnl", lambda s: float((s > 0).mean())),
+        )
+        disable_mask = (
+            (pair_stats["samples"] >= 25)
+            & (pair_stats["avg_pnl"] < 0.0)
+            & (pair_stats["win_rate"] < 0.42)
+        )
+        disabled_pairs = sorted(pair_stats.index[disable_mask].tolist())
+        active_pairs = sorted(base_pairs - set(disabled_pairs))
+        if not active_pairs:
+            active_pairs = sorted(base_pairs)
+            disabled_pairs = []
+
+        def _direction_conf_floor(direction: str) -> float:
+            d = directional[directional["signal"] == direction]
+            if len(d) < 40:
+                return float(MIN_CONFIDENCE_FOR_24H)
+            winners = d[d["virtual_pnl"] > 0]["confidence"]
+            if len(winners) < 10:
+                return float(MIN_CONFIDENCE_FOR_24H)
+            q = float(winners.quantile(0.35))
+            return float(max(MIN_CONFIDENCE_FOR_24H, min(0.75, q)))
+
+        cfg = {
+            "enabled": True,
+            "generated_at": timezone.now().isoformat(),
+            "source": "prediction_attempts.csv",
+            "rows_used": int(len(directional)),
+            "active_pairs": active_pairs,
+            "disabled_pairs": disabled_pairs,
+            "min_conf_long_24h": _direction_conf_floor("LONG"),
+            "min_conf_short_24h": _direction_conf_floor("SHORT"),
+            "reason": "adaptive_from_history",
+        }
+        return cfg
+
+    def _notify_adaptive_config_change(self, previous_cfg: dict, runtime_cfg: dict) -> None:
+        keys = ("active_pairs", "disabled_pairs", "min_conf_long_24h", "min_conf_short_24h")
+        prev_cmp = {k: previous_cfg.get(k) for k in keys} if previous_cfg else {}
+        curr_cmp = {k: runtime_cfg.get(k) for k in keys}
+        if prev_cmp == curr_cmp:
+            logger.info("  [ADAPTIVE] Изменений в конфиге нет")
+            return
+
+        disabled = runtime_cfg.get("disabled_pairs", [])
+        disabled_text = ", ".join(disabled) if disabled else "нет"
+        active_count = len(runtime_cfg.get("active_pairs", []))
+        msg = (
+            "🧠 <b>Adaptive-конфиг обновлён при старте</b>\n\n"
+            f"🎯 MIN_CONF LONG: {float(runtime_cfg.get('min_conf_long_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
+            f"🎯 MIN_CONF SHORT: {float(runtime_cfg.get('min_conf_short_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
+            f"📊 Строк истории: {int(runtime_cfg.get('rows_used', 0))}"
+        )
+        tg.send_message(msg)
 
     def _run_cycle(self, no_prepare: bool):
         """Один цикл мониторинга."""
+        close_old_connections()
         if os.path.exists(STOP_FILE):
             try:
                 os.remove(STOP_FILE)
@@ -380,7 +456,6 @@ class Command(BaseCommand):
             self._running = False
             return
 
-        # === 1. Обновление данных ===
         if not no_prepare:
             logger.info("[1/6] Обновление данных (prepare_data)...")
             try:
@@ -399,7 +474,6 @@ class Command(BaseCommand):
             self._running = False
             return
 
-        # === 2. Определение доступных валют ===
         unified_files = []
         if os.path.exists(DATA_DIR):
             unified_files = [
@@ -416,19 +490,15 @@ class Command(BaseCommand):
             for f in unified_files
         ]
         from django.conf import settings as django_settings
-        # Вселенная для live: все монеты из CRYPTOPAIRS (фон) ИЛИ SIGNAL_PAIRS (сигналы)
         allowed_all = set(django_settings.CRYPTOPAIRS_UNDERSCORE) | set(
             django_settings.SIGNAL_PAIRS_UNDERSCORE
         )
         currencies = [c for c in currencies if c in allowed_all]
         logger.info(f"[2/6] Валюты: {', '.join(currencies)}")
 
-        # === 3. Проверка и закрытие открытых позиций ===
         logger.info("[3/6] Проверка открытых позиций...")
         self._check_open_positions(currencies)
 
-        # === 4. Получение сигналов и открытие позиций ===
-        # Если на паузе — проверяем, обновились ли модели
         if self._trading_paused:
             logger.info("[4/6] ⏸ Торговля на паузе — проверка обновления моделей...")
             self._check_model_update(currencies)
@@ -437,7 +507,8 @@ class Command(BaseCommand):
 
         logger.info("[4/6] Получение сигналов...")
         regime_changes = {}
-        signal_candidates = []  # Кандидаты: dict с данными сигнала по каждой монете
+        signal_candidates = []
+        prediction_attempts = []
 
         all_open = get_open_trades()
         open_currencies = {t.currency for t in all_open}
@@ -461,7 +532,6 @@ class Command(BaseCommand):
                     logger.warning(f"Недостаточно данных для {currency}: {len(df)}")
                     continue
 
-                # Определение режима
                 regime_result = detect_regime_change(
                     df, previous_regime=self._known_regimes.get(currency)
                 )
@@ -477,15 +547,16 @@ class Command(BaseCommand):
 
                 self._known_regimes[currency] = current_regime
 
-                # Собираем сигналы: пропускаем монеты с открытой позицией
                 if not self._trading_paused and currency not in open_currencies:
                     window = df.tail(DEFAULT_LOOKBACK).copy()
-                    candidate = self._evaluate_signal(
+                    candidate, attempt_row = self._evaluate_signal(
                         currency=currency,
                         window=window,
                         df_full=df,
                         regime=current_regime,
                     )
+                    if currency in django_settings.SIGNAL_PAIRS_UNDERSCORE and attempt_row is not None:
+                        prediction_attempts.append(attempt_row)
                     if candidate is not None:
                         signal_candidates.append(candidate)
 
@@ -494,32 +565,52 @@ class Command(BaseCommand):
                     f"Ошибка обработки {currency}: {e}", exc_info=True
                 )
 
-        # === 4b. Открываем по одному ордеру на каждый сильный сигнал (макс. 1 на монету) ===
         if signal_candidates and not self._trading_paused:
-            # Перед ордером: закрываем фоновые стратегии, освобождая капитал
-            gr_active = get_grid_positions()
-            if gr_active:
+            signal_candidates.sort(
+                key=lambda s: (
+                    STRENGTH_RANK.get(s.get("signal_strength", "weak"), 0),
+                    float(s.get("confidence", 0)),
+                    float(s.get("adx_value") or 0),
+                ),
+                reverse=True,
+            )
+            if len(signal_candidates) > MAX_NEW_ENTRIES_PER_CYCLE:
+                dropped = len(signal_candidates) - MAX_NEW_ENTRIES_PER_CYCLE
+                signal_candidates = signal_candidates[:MAX_NEW_ENTRIES_PER_CYCLE]
                 logger.info(
-                    f"  🔄 Есть сигнал — закрываем фоновые стратегии "
-                    f"(grid={len(gr_active)})..."
+                    f"  🔒 Лимит входов за цикл: {MAX_NEW_ENTRIES_PER_CYCLE} "
+                    f"(отсечено {dropped} кандидатов)"
                 )
-                bg_closed = [f"grid:{c}" for c in close_all_grid_positions()]
-                if bg_closed:
-                    tg.notify_background_strategy(
-                        "Фон закрыт",
-                        f"Закрыто: {', '.join(bg_closed)}\nПричина: сигнал на вход",
-                    )
 
-            opened_count = 0
-            for sig in signal_candidates:
-                opened = self._execute_signal(sig)
-                if opened:
-                    opened_count += 1
-            if opened_count:
-                logger.info(f"  📈 Открыто {opened_count} новых позиций")
+            bal_info = check_balance()
+            avail = (
+                bal_info.get("usdt_available", bal_info.get("available", 0))
+                if bal_info else 0
+            )
+            if avail < MIN_ORDER_USD:
+                logger.warning(
+                    "  ⏭ Сигналы пропущены: доступно $%.2f < минимального ордера $%.2f",
+                    float(avail),
+                    float(MIN_ORDER_USD),
+                )
+                tg.send_message(
+                    "⏭ <b>Сигнал пропущен</b>\n\n"
+                    f"Недостаточно свободного USDT для входа: ${float(avail):.2f} "
+                    f"(минимум ${float(MIN_ORDER_USD):.2f}).\n"
+                    "Позиции не открывались."
+                )
+            else:
+                opened_count = 0
+                for sig in signal_candidates:
+                    opened = self._execute_signal(sig)
+                    if opened:
+                        opened_count += 1
+                        for attempt in prediction_attempts:
+                            if attempt["currency"] == sig["currency"] and attempt["horizon"] == sig["horizon"]:
+                                attempt["order_placed"] = 1
+                if opened_count:
+                    logger.info(f"  📈 Открыто {opened_count} новых позиций")
 
-        # === 4c. Фоновые стратегии (Grid) ===
-        # Grid решает сам (по HMM state == 0), активировать ли сетку — синхрон с backtest
         try:
             _fresh_open = get_open_trades()
             dir_currencies = {t.currency for t in _fresh_open}
@@ -531,6 +622,25 @@ class Command(BaseCommand):
                     f"фон пропущен"
                 )
             else:
+                bal_info = check_balance()
+                wallet = (
+                    bal_info.get("usdt_wallet", bal_info.get("total", 0))
+                    if bal_info else 0
+                )
+                avail = (
+                    bal_info.get("usdt_available", bal_info.get("available", 0))
+                    if bal_info else 0
+                )
+                signal_reserve_usd = max(MIN_ORDER_USD, float(wallet) * SIGNAL_CAPITAL_RESERVE_PCT)
+                grid_cap_usd = float(wallet) * GRID_NEW_ORDERS_CAP_PCT
+                grid_new_budget_remaining = max(0.0, min(float(avail) - signal_reserve_usd, grid_cap_usd))
+
+                logger.info(
+                    "  [GRID] Бюджет новых сеток: $%.2f (avail=$%.2f, reserve_signals=$%.2f)",
+                    grid_new_budget_remaining,
+                    float(avail),
+                    float(signal_reserve_usd),
+                )
                 logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
                 for currency in bg_currencies:
                     try:
@@ -542,12 +652,20 @@ class Command(BaseCommand):
                         else:
                             df["date"] = pd.to_datetime(df["date"])
 
-                        gr_result = run_grid_cycle(currency, df, dir_currencies)
+                        gr_result = run_grid_cycle(
+                            currency,
+                            df,
+                            dir_currencies,
+                            max_new_grid_usdt=grid_new_budget_remaining,
+                        )
                         if gr_result["action"] in ("opened", "managed"):
                             logger.info(
                                 f"  [GRID] {currency}: {gr_result['action']} "
                                 f"— {gr_result['details']}"
                             )
+                            if gr_result["action"] == "opened":
+                                reserved = float(gr_result.get("reserved_usd", 0) or 0)
+                                grid_new_budget_remaining = max(0.0, grid_new_budget_remaining - reserved)
                         elif gr_result["action"] == "skipped":
                             logger.info(
                                 f"  [GRID] {currency}: пропуск — {gr_result['details']}"
@@ -571,18 +689,31 @@ class Command(BaseCommand):
             self._running = False
             return
 
-        # === 5. Мониторинг здоровья моделей ===
+        try:
+            from crypto_analysis.management.commands.make_predictions import (
+                ATTEMPTS_CSV,
+                _save_prediction_attempts,
+                _validate_old_attempts,
+                _log_threshold_analysis,
+            )
+            if prediction_attempts:
+                _save_prediction_attempts(prediction_attempts)
+                logger.info(f"  [VALIDATE] Записано попыток: {len(prediction_attempts)}")
+            if not os.path.exists(ATTEMPTS_CSV):
+                logger.info(f"  [VALIDATE] Файл не найден: {ATTEMPTS_CSV}")
+            else:
+                validated = _validate_old_attempts()
+                logger.info(f"  [VALIDATE] Провалидировано предиктов: {validated}")
+                _log_threshold_analysis()
+        except Exception as e:
+            logger.warning(f"  [VALIDATE] Ошибка валидации предиктов: {e}")
+
         logger.info("[5/6] Проверка здоровья моделей...")
         alerts = check_all_models(currencies, regime_changes)
         self._process_alerts(alerts)
 
-        # === 6. Heartbeat — если давно не было ордеров ===
         logger.info("[6/6] Проверка heartbeat...")
         self._check_heartbeat()
-
-    # ==========================================================
-    # Обработка сигналов и ордеров
-    # ==========================================================
 
     def _evaluate_signal(
         self,
@@ -590,13 +721,14 @@ class Command(BaseCommand):
         window: pd.DataFrame,
         df_full: pd.DataFrame,
         regime: str,
-    ) -> dict | None:
+    ) -> tuple[dict | None, dict | None]:
         """
         Оценить сигнал для одной валюты (без открытия позиции).
         Возвращает dict с данными лучшего кандидата или None, если сигнала нет.
         Проверка открытых позиций выполняется в _run_cycle (один раз перед циклом).
         """
         best_candidate = None
+        attempt_row = None
 
         for horizon in ["24h"]:
             try:
@@ -606,7 +738,6 @@ class Command(BaseCommand):
                 if not models or "stacking" not in models:
                     continue
 
-                # ADX
                 import ta
                 try:
                     adx_indicator = ta.trend.ADXIndicator(
@@ -634,35 +765,20 @@ class Command(BaseCommand):
 
                 pred = results[horizon]
                 signal_type = pred["signal"]
-                if signal_type == "HOLD":
-                    continue
-
+                proba = pred.get("probabilities", [0, 0, 0])
+                confidence = float(pred.get("confidence", 0) or 0)
                 signal_strength = pred.get("signal_strength", "weak")
-                # Фильтр по силе сигнала: в бою используем только very_strong на 24h
-                if signal_strength not in MIN_STRENGTH_FOR_24H:
-                    continue
+                adx_value = pred.get("adx_value", adx_value)
+                hmm_state = pred.get("hmm_state", -1)
 
-                if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
-                    continue
+                if signal_type == "HOLD":
+                    lean_direction = "LONG" if proba[2] >= proba[0] else "SHORT"
+                else:
+                    lean_direction = signal_type
 
-                # Per-currency фильтры (ADX/HMM) — синхрон с бэктестом
-                cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-                allowed_hmm = cf.get("hmm_states")
-                min_adx_f = cf.get("min_adx")
-                if allowed_hmm is not None:
-                    hmm_state = pred.get("hmm_state", -1)
-                    if hmm_state not in allowed_hmm:
-                        continue
-                if min_adx_f is not None:
-                    adx_val = pred.get("adx_value")
-                    if adx_val is None or pd.isna(adx_val) or float(adx_val) <= min_adx_f:
-                        continue
-
-                confidence = pred["confidence"]
                 current_price = float(window["close_price"].iloc[-1])
                 current_time = window["date"].iloc[-1]
 
-                # ATR для адаптивных SL/TP
                 high_low = df_full["high_price"] - df_full["low_price"]
                 high_close = (
                     df_full["high_price"] - df_full["close_price"].shift()
@@ -677,7 +793,6 @@ class Command(BaseCommand):
                     tr.rolling(14, min_periods=1).mean().iloc[-1]
                 )
 
-                # Волатильность
                 returns = df_full["close_price"].pct_change().dropna()
                 volatility = (
                     float(returns.rolling(24).std().iloc[-1])
@@ -685,7 +800,6 @@ class Command(BaseCommand):
                     else None
                 )
 
-                # Адаптивные SL/TP
                 sltp = compute_adaptive_sl_tp(
                     currency=currency,
                     horizon=horizon,
@@ -698,7 +812,7 @@ class Command(BaseCommand):
                 tp_pct = sltp["tp_percent"]
 
                 # Расчёт SL/TP цен
-                if signal_type == "LONG":
+                if lean_direction == "LONG":
                     entry_price = current_price
                     sl_price = entry_price * (1 - sl_pct)
                     tp_price = entry_price * (1 + tp_pct)
@@ -706,6 +820,74 @@ class Command(BaseCommand):
                     entry_price = current_price
                     sl_price = entry_price * (1 + sl_pct)
                     tp_price = entry_price * (1 - tp_pct)
+
+                skip_reason = ""
+                gate_reason = ""
+                if signal_type == "HOLD":
+                    skip_reason = "HOLD"
+                elif signal_strength not in MIN_STRENGTH_FOR_24H:
+                    skip_reason = f"strength={signal_strength}"
+                elif horizon == "24h" and currency not in self._active_signal_pairs:
+                    skip_reason = "монета вне adaptive SIGNAL_PAIRS"
+                else:
+                    cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                    allowed_hmm = cf.get("hmm_states")
+                    min_adx_f = cf.get("min_adx")
+                    if allowed_hmm is not None and hmm_state not in allowed_hmm:
+                        skip_reason = f"HMM {hmm_state}"
+                    elif min_adx_f is not None and (
+                        adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f
+                    ):
+                        skip_reason = f"ADX <= {min_adx_f}"
+                    else:
+                        conf_floor = (
+                            self._min_conf_long_24h
+                            if signal_type == "LONG"
+                            else self._min_conf_short_24h
+                        )
+                        if confidence < conf_floor:
+                            skip_reason = f"confidence < {conf_floor:.2f}"
+                        elif self._signal_gate is not None:
+                            allowed, reason = self._signal_gate.should_take(
+                                currency, signal_type, float(confidence)
+                            )
+                            if not allowed:
+                                gate_reason = reason
+                                skip_reason = f"gate: {reason}"
+                                logger.info(f"  [GATE] {currency} {signal_type}: пропуск — {reason}")
+
+                attempt_row = {
+                    "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
+                    "currency": currency,
+                    "horizon": horizon,
+                    "signal": signal_type,
+                    "lean_direction": lean_direction,
+                    "confidence": confidence,
+                    "adaptive_threshold": pred.get("adaptive_threshold", ""),
+                    "signal_strength": signal_strength,
+                    "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
+                    "proba_short": proba[0],
+                    "proba_hold": proba[1],
+                    "proba_long": proba[2],
+                    "entry_price": entry_price,
+                    "sl_price": sl_price,
+                    "tp_price": tp_price,
+                    "adx_value": adx_value if adx_value is not None else "",
+                    "hmm_state": hmm_state,
+                    "market_regime": regime,
+                    "passed_filters": 0 if skip_reason else 1,
+                    "skip_reason": skip_reason,
+                    "gate_reason": gate_reason,
+                    "order_placed": 0,
+                    "validated_at": "",
+                    "outcome": "",
+                    "virtual_pnl": "",
+                    "bars_held": "",
+                    "source": "live_monitor",
+                }
+
+                if skip_reason:
+                    break
 
                 candidate = {
                     "currency": currency,
@@ -730,10 +912,9 @@ class Command(BaseCommand):
                 logger.info(
                     f"  📊 Кандидат: {currency}/{horizon} {signal_type} "
                     f"(сила={signal_strength}, conf={confidence:.2f}, "
-                    f"ADX={adx_value:.1f if adx_value else '?'})"
+                    f"ADX={f'{float(adx_value):.1f}' if adx_value is not None and not pd.isna(adx_value) else '?'})"
                 )
 
-                # Берём лучший горизонт для этой монеты
                 if best_candidate is None:
                     best_candidate = candidate
                 else:
@@ -744,7 +925,7 @@ class Command(BaseCommand):
                     if new_key > old_key:
                         best_candidate = candidate
 
-                break  # Одна попытка на горизонт для валюты
+                break
 
             except Exception as e:
                 logger.error(
@@ -752,7 +933,7 @@ class Command(BaseCommand):
                     exc_info=True,
                 )
 
-        return best_candidate
+        return best_candidate, attempt_row
 
     def _select_best_signal(self, candidates: list[dict]) -> dict | None:
         """
@@ -819,6 +1000,15 @@ class Command(BaseCommand):
 
         bal = check_balance()
         avail = bal.get("usdt_available", bal.get("available", 0)) if bal else 0
+        if avail < MIN_ORDER_USD:
+            logger.warning(
+                "  ⏭ Пропуск %s %s: доступно $%.2f < минимального ордера $%.2f",
+                signal_type,
+                currency,
+                float(avail),
+                float(MIN_ORDER_USD),
+            )
+            return False
         order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
         logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
 
@@ -836,7 +1026,6 @@ class Command(BaseCommand):
             actual_qty = bybit_result.get("qty", "?")
             order_id = bybit_result.get("order_id", "?")
 
-            # Записываем в журнал сделок
             trade = open_trade(
                 currency=currency,
                 horizon=horizon,
@@ -860,8 +1049,6 @@ class Command(BaseCommand):
                 is_paper=False,
             )
 
-            # В уведомлении TP/SL пересчитываем от фактической цены входа:
-            # для SHORT — TP < entry < SL, для LONG — SL < entry < TP
             entry = float(actual_entry)
             if signal_type == "SHORT":
                 display_sl = entry * (1 + sl_pct)
@@ -903,10 +1090,6 @@ class Command(BaseCommand):
             )
             return False
 
-    # ==========================================================
-    # Проверка и закрытие позиций
-    # ==========================================================
-
     def _check_open_positions(self, currencies: list[str]):
         """
         Проверить открытые позиции в БД.
@@ -934,11 +1117,9 @@ class Command(BaseCommand):
 
         currency = trade.currency
 
-        # Проверяем на бирже — возможно, SL/TP уже сработал
         exchange_pos = check_exchange_position(currency)
 
         if exchange_pos and exchange_pos["size"] == 0:
-            # Позиция size=0 на бирже. Нужно убедиться, что это именно ТЕКУЩАЯ сделка закрылась.
             closed = get_recent_closed_pnl(currency, limit=3)
 
             trade_entry_ms = int(trade.entry_time.timestamp() * 1000) if trade.entry_time else 0
@@ -1019,7 +1200,6 @@ class Command(BaseCommand):
             )
             return
 
-        # Позиция ещё открыта на бирже — trailing stop + TIMEOUT
         data_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
         if not os.path.exists(data_file):
             return
@@ -1043,7 +1223,6 @@ class Command(BaseCommand):
         hours_held = (current_ts - entry_time).total_seconds() / 3600
         bars_held = int(hours_held)
 
-        # --- Trailing Stop: подтягиваем SL если цена прошла TP ---
         if trade.tp_percent and trade.tp_percent > 0:
             df_since_entry = df[df["date"] >= entry_time]
             if trade.direction == "LONG":
@@ -1133,10 +1312,6 @@ class Command(BaseCommand):
                 f"открыта {bars_held}ч/{max_bars}ч{unrealised}"
             )
 
-    # ==========================================================
-    # Мониторинг здоровья и алерты
-    # ==========================================================
-
     def _process_alerts(self, alerts: list[dict]):
         """Обработать алерты от performance monitor."""
         stop_details = {}
@@ -1154,12 +1329,10 @@ class Command(BaseCommand):
                     ),
                 )
 
-            # Собираем модели с критической деградацией
             if alert.get("stop_trading"):
                 key = f"{alert['currency']}/{alert['horizon']}"
                 stop_details[key] = {"score": alert["degradation_score"]}
 
-        # Если есть модели, требующие остановки — ставим на паузу
         if stop_details and not self._trading_paused:
             self._trading_paused = True
             tg.notify_trading_paused(
@@ -1170,10 +1343,6 @@ class Command(BaseCommand):
                 "[MONITOR] Торговля приостановлена — "
                 "критическая деградация моделей"
             )
-
-    # ==========================================================
-    # Управление версиями моделей и паузой торговли
-    # ==========================================================
 
     def _detect_currencies(self) -> list[str]:
         """Определить доступные валюты по файлам данных."""
@@ -1216,12 +1385,10 @@ class Command(BaseCommand):
             self._trading_paused = False
             return
 
-        # Есть стопы — сравниваем версию моделей с последней сделкой
         last_trade = TradeRecord.objects.order_by("-entry_time").first()
         last_version = last_trade.model_version if last_trade else ""
 
         if last_version and self._model_version != last_version:
-            # Модели обновлены! Сбрасываем стопы
             stopped.update(
                 stop_trading=False,
                 reduce_position=False,
@@ -1241,7 +1408,6 @@ class Command(BaseCommand):
                 f"Торговля возобновлена."
             )
         else:
-            # Те же модели — торговля запрещена
             self._trading_paused = True
             details = {
                 f"{s.currency}/{s.horizon}": {"score": s.degradation_score}
@@ -1290,10 +1456,6 @@ class Command(BaseCommand):
         )
         return True
 
-    # ==========================================================
-    # Статус-отчёт каждые 6ч (без дублирования при старте)
-    # ==========================================================
-
     def _check_status_report(self):
         """Раз в 6ч отправить полный статус-отчёт в Telegram (при старте уже отправлено «LIVE MONITOR запущен»)."""
         if self._last_status_report is None or self._run_start is None:
@@ -1327,10 +1489,6 @@ class Command(BaseCommand):
         except Exception as e:
             logger.warning("Ошибка отправки 6-часового отчёта: %s", e)
 
-    # ==========================================================
-    # Heartbeat
-    # ==========================================================
-
     def _check_heartbeat(self):
         """
         Если за 24ч от последнего ордера не было ни одного нового ордера,
@@ -1338,7 +1496,6 @@ class Command(BaseCommand):
         """
         now = timezone.now()
 
-        # Находим последний ордер
         last_trade = (
             TradeRecord.objects.order_by("-entry_time").first()
         )
@@ -1347,9 +1504,8 @@ class Command(BaseCommand):
             time_since_last = (now - last_trade.created_at).total_seconds()
             hours_since = time_since_last / 3600
         else:
-            hours_since = 999  # Ни одного ордера никогда
+            hours_since = 999
 
-        # Проверяем, нужно ли слать heartbeat
         should_send = False
         if hours_since >= HEARTBEAT_INTERVAL_HOURS:
             if (

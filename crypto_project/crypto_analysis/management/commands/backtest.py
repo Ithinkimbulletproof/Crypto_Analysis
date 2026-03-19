@@ -20,10 +20,11 @@ USE_MAKER_ORDERS = False  # False = Market ордера (taker), как в live_
 DEFAULT_SLIPPAGE = 0.0002  # 0.02% проскальзывание (минимальное для лимитных ордеров)
 
 DEFAULT_LOOKBACK = 48
-POSITION_SIZE_PCT = 0.10          # 10% баланса на сделку
+POSITION_SIZE_PCT = 0.03          # 3% баланса на сделку (консервативный риск-профиль)
 MIN_ORDER_USD = 5.0               # минимум Bybit
 INITIAL_BALANCE_USD = 100.0       # стартовый депо для бэктеста
 MODEL_DIR = "models"
+MAX_NEW_ENTRIES_PER_STEP = 2
 
 # Дополнительные фильтры
 COOLDOWN_AFTER_LOSS = 0  # 0 = без паузы. Кулдаун 2 ухудшал результат (пропуск прибыльных входов после убытка).
@@ -33,8 +34,10 @@ MAX_HOLDING_PERIODS = {
     "24h": 36,
 }
 
-MIN_STRENGTH_FOR_LONG_24H = ("very_strong",)
-MIN_STRENGTH_FOR_SHORT_24H = ("very_strong",)
+MIN_STRENGTH_FOR_LONG_24H = ("strong", "very_strong")
+MIN_STRENGTH_FOR_SHORT_24H = ("strong", "very_strong")
+MIN_CONFIDENCE_LONG_24H = 0.35
+MIN_CONFIDENCE_SHORT_24H = 0.35
 
 from django.conf import settings as django_settings
 _bt_currencies = sorted(
@@ -60,7 +63,7 @@ ADAPTIVE_TP_MULTIPLIERS = {
 LEVERAGE_BY_STRENGTH = {
     "weak": 1,
     "strong": 2,
-    "very_strong": 7,
+    "very_strong": 2,
 }
 ADAPTIVE_SL_MIN = 0.005   # 0.5%
 ADAPTIVE_SL_MAX = 0.05    # 5%
@@ -306,6 +309,14 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 i += 1
                 continue
             if signal == "SHORT" and horizon == "24h" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
+                skip_hold += 1
+                i += 1
+                continue
+            if signal == "LONG" and horizon == "24h" and confidence < MIN_CONFIDENCE_LONG_24H:
+                skip_hold += 1
+                i += 1
+                continue
+            if signal == "SHORT" and horizon == "24h" and confidence < MIN_CONFIDENCE_SHORT_24H:
                 skip_hold += 1
                 i += 1
                 continue
@@ -1385,12 +1396,17 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             entry_adx = row["adx_value"]
             entry_hmm_state = int(row.get("hmm_state", -1))
 
-            # Фильтр силы сигнала: для 24h LONG допускаем strong+very_strong,
-            # для 24h SHORT — только very_strong.
+            # Фильтр силы сигнала: для 24h LONG/SHORT допускаем strong+very_strong.
             if signal == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
                 skip_filter += 1
                 continue
             if signal == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
+                skip_filter += 1
+                continue
+            if signal == "LONG" and confidence < MIN_CONFIDENCE_LONG_24H:
+                skip_filter += 1
+                continue
+            if signal == "SHORT" and confidence < MIN_CONFIDENCE_SHORT_24H:
                 skip_filter += 1
                 continue
             if signal_strength == "strong":
@@ -1421,6 +1437,18 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                 "atr": atr,
                 "row": row,
             })
+
+        # Открываем только top-N сигналов за шаг (ограничение портфельного риска).
+        candidates.sort(
+            key=lambda s: (
+                {"weak": 1, "strong": 2, "very_strong": 3}.get(s.get("signal_strength", "weak"), 0),
+                float(s.get("confidence", 0)),
+                float(s.get("adx_value") or 0),
+            ),
+            reverse=True,
+        )
+        if len(candidates) > MAX_NEW_ENTRIES_PER_STEP:
+            candidates = candidates[:MAX_NEW_ENTRIES_PER_STEP]
 
         # Открываем по одной позиции на каждый прошедший фильтры сигнал (разные монеты)
         for best in candidates:

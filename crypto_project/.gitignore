@@ -79,3 +79,4 @@ predictions/
 /latest_predictions/
 /lightning_logs/
 /checkpoints/
+/Остановить монитор.bat

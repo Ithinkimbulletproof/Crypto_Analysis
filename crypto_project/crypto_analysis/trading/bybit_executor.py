@@ -333,7 +333,11 @@ def place_market_order(
             f"[BYBIT] Выставляю ордер: {symbol} {side} qty={qty} "
             f"SL={sl_price} TP={tp_price}"
         )
-        result = session.place_order(**params)
+        result = _with_retry(
+            session.place_order,
+            label=f"place_market_order({symbol})",
+            **params,
+        )
 
         if result["retCode"] == 0:
             order_id = result["result"]["orderId"]
@@ -385,9 +389,12 @@ def close_position(session, currency: str) -> dict | None:
 
         # Закрываем в обратном направлении
         close_side = "Sell" if pos["side"] == "Buy" else "Buy"
-        qty = _round_step(abs(pos["size"]), pos.get("qty_step", 0.001))
+        info = get_instrument_info(session, currency)
+        qty_step = info["qty_step"] if info else 0.001
+        qty = _round_step(abs(pos["size"]), qty_step)
 
-        result = session.place_order(
+        result = _with_retry(
+            session.place_order,
             category="linear",
             symbol=symbol,
             side=close_side,
@@ -395,6 +402,7 @@ def close_position(session, currency: str) -> dict | None:
             qty=qty,
             reduceOnly=True,
             positionIdx=0,  # one-way mode
+            label=f"close_position({symbol})",
         )
 
         if result["retCode"] == 0:
@@ -626,7 +634,13 @@ def open_position(
         )
         return None
 
-    # 4. Плечо
+    # 4. Плечо (не выше лимита инструмента)
+    max_lev = max(1, int(info.get("max_leverage", 1)))
+    if leverage > max_lev:
+        logger.warning(
+            f"[BYBIT] {currency}: leverage {leverage}x > max {max_lev}x, ограничиваем до {max_lev}x"
+        )
+        leverage = max_lev
     set_leverage(session, currency, leverage=leverage)
 
     # 5. Проверяем TP/SL валидность относительно ТЕКУЩЕЙ цены
@@ -746,7 +760,8 @@ def place_spot_market_order(
         return None
     symbol = _to_bybit_symbol(currency)
     try:
-        result = session.place_order(
+        result = _with_retry(
+            session.place_order,
             category="spot",
             symbol=symbol,
             side=side,
@@ -754,6 +769,7 @@ def place_spot_market_order(
             qty=qty,
             marketUnit="baseCoin",
             timeInForce="IOC",
+            label=f"place_spot_market_order({symbol})",
         )
         if result["retCode"] == 0:
             return {"order_id": result["result"]["orderId"], "symbol": symbol}
@@ -776,7 +792,8 @@ def place_spot_limit_order(
         return None
     symbol = _to_bybit_symbol(currency)
     try:
-        result = session.place_order(
+        result = _with_retry(
+            session.place_order,
             category="spot",
             symbol=symbol,
             side=side,
@@ -784,6 +801,7 @@ def place_spot_limit_order(
             qty=qty,
             price=price,
             timeInForce="GTC",
+            label=f"place_spot_limit_order({symbol})",
         )
         if result["retCode"] == 0:
             oid = result["result"]["orderId"]
@@ -881,9 +899,10 @@ def get_spot_instrument_info(session, currency: str) -> dict | None:
         pf = info["priceFilter"]
         return {
             "min_qty": float(lot.get("minOrderQty", 0)),
-            "qty_step": float(lot.get("basePrecision", 0.001)),
+            # Для Spot шаг количества корректно брать из qtyStep (basePrecision только fallback)
+            "qty_step": float(lot.get("qtyStep", lot.get("basePrecision", 0.001))),
             "tick_size": float(pf.get("tickSize", 0.01)),
-            "min_notional": float(lot.get("minOrderAmt", 1)),
+            "min_notional": float(lot.get("minNotionalValue", lot.get("minOrderAmt", 1))),
         }
     except Exception as e:
         logger.error(f"[BYBIT] Ошибка get_spot_instrument_info({symbol}): {e}")
@@ -896,7 +915,12 @@ def get_coin_balance(coin: str = "BTC") -> float:
     if not session:
         return 0.0
     try:
-        result = session.get_wallet_balance(accountType="UNIFIED", coin=coin)
+        result = _with_retry(
+            session.get_wallet_balance,
+            accountType="UNIFIED",
+            coin=coin,
+            label=f"get_coin_balance({coin})",
+        )
         if result["retCode"] != 0 or not result["result"]["list"]:
             return 0.0
         for c in result["result"]["list"][0].get("coin", []):

@@ -11,6 +11,7 @@ from django.utils import timezone
 from django.db import close_old_connections
 
 from crypto_analysis.ml_models.predictions import make_predictions
+from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.management.commands.backtest import (
     DEFAULT_LOOKBACK,
     ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
@@ -25,9 +26,12 @@ from crypto_analysis.management.commands.backtest import (
 
 logger = logging.getLogger(__name__)
 
-POSITION_SIZE_PCT = 0.10   # 10% баланса
+POSITION_SIZE_PCT = 0.03   # 3% баланса (консервативный риск-профиль)
 MIN_ORDER_USD = 5.0        # минимум Bybit
 MIN_PROBA_FOR_STRONG_24H = 0.28
+MIN_CONFIDENCE_LONG_24H = 0.35
+MIN_CONFIDENCE_SHORT_24H = 0.35
+MAX_NEW_ENTRIES_PER_CYCLE = 2
 
 DATA_DIR = "data_exports"
 PREDICTIONS_DIR = "predictions"
@@ -101,14 +105,25 @@ def _validate_old_attempts():
     if df.empty:
         return 0
 
-    df["created_at"] = pd.to_datetime(df["created_at"], utc=True)
+    # Исторически в CSV могли накопиться разные форматы timestamp:
+    # "2026-03-14T04:40:15.971359+00:00", "2026-03-14 04:40:15+00:00", и т.д.
+    # mixed + coerce не роняет весь цикл из-за одной "битой" строки.
+    df["created_at"] = pd.to_datetime(
+        df["created_at"],
+        utc=True,
+        errors="coerce",
+        format="mixed",
+    )
+    bad_created_at = int(df["created_at"].isna().sum())
+    if bad_created_at > 0:
+        logger.warning(f"  [VALIDATE] Пропущено {bad_created_at} записей: невалидный created_at")
     if "validated_at" not in df.columns:
         df["validated_at"] = pd.NaT
     df["validated_at"] = pd.to_datetime(df["validated_at"], errors="coerce", utc=True)
     now = pd.Timestamp.now(tz="UTC")
     cutoff = now - pd.Timedelta(hours=36)
 
-    needs_validation = df["validated_at"].isna() & (df["created_at"] <= cutoff)
+    needs_validation = df["validated_at"].isna() & df["created_at"].notna() & (df["created_at"] <= cutoff)
     if not needs_validation.any():
         return 0
 
@@ -134,7 +149,7 @@ def _validate_old_attempts():
                         h["date"] = pd.to_datetime(h["date"], utc=True)
                     _history_cache[currency] = h
                 except Exception as e:
-                    logger.debug(f"  [VALIDATE] {currency}: ошибка чтения данных: {e}")
+                    logger.warning(f"  [VALIDATE] {currency}: ошибка чтения данных: {e}")
                     _history_cache[currency] = None
 
         history = _history_cache[currency]
@@ -168,7 +183,7 @@ def _validate_old_attempts():
     if validated_count > 0:
         df.to_csv(ATTEMPTS_CSV, index=False)
     if skipped_no_data > 0:
-        logger.debug(f"  [VALIDATE] Пропущено {skipped_no_data} записей (нет данных/баров)")
+        logger.info(f"  [VALIDATE] Пропущено {skipped_no_data} записей (нет данных/баров)")
     return validated_count
 
 
@@ -438,7 +453,10 @@ def _check_open_positions():
             entry_time = pd.Timestamp(trade.entry_time)
             if hasattr(entry_time, "tz") and entry_time.tz is not None:
                 entry_time = entry_time.tz_localize(None)
-            now_ts = pd.Timestamp.now()
+            now_dt = timezone.now()
+            now_ts = pd.Timestamp(now_dt)
+            if hasattr(now_ts, "tz") and now_ts.tz is not None:
+                now_ts = now_ts.tz_localize(None)
             hours_held = (now_ts - entry_time).total_seconds() / 3600
             bars_held = int(hours_held)
 
@@ -491,7 +509,7 @@ def _check_open_positions():
                 close_trade(
                     trade=trade,
                     exit_price=actual_exit_price,
-                    exit_time=now_ts,
+                    exit_time=now_dt,
                     exit_reason=exit_reason,
                     bars_held=bars_held,
                     fees_paid=TAKER_FEE * 2,
@@ -527,7 +545,7 @@ def _check_open_positions():
                 close_trade(
                     trade=trade,
                     exit_price=current_price,
-                    exit_time=now_ts,
+                    exit_time=now_dt,
                     exit_reason="TIMEOUT",
                     bars_held=bars_held,
                     fees_paid=TAKER_FEE * 2,
@@ -749,7 +767,7 @@ class Command(BaseCommand):
                 logger.info(f"  Провалидировано предиктов: {validated}")
             _log_threshold_analysis()
         except Exception as e:
-            logger.debug(f"Валидация предиктов: {e}")
+            logger.warning(f"Валидация предиктов: {e}")
 
         # ============================================================
         # Phase 2: Проверка и закрытие открытых позиций
@@ -822,6 +840,9 @@ class Command(BaseCommand):
         signals_to_execute = []
         prediction_attempts = []
         executed_orders = set()
+        signal_gate = SignalQualityGate.build_from_csv(
+            base_conf_floor=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H)
+        )
 
         for currency in currencies:
             try:
@@ -907,9 +928,13 @@ class Command(BaseCommand):
                         skip_reason = None
                         # Фильтр по силе: для 24h LONG и SHORT только very_strong (синхрон с бэктестом)
                         if signal_val == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
-                            skip_reason = f"LONG только very_strong (сила {signal_strength})"
+                            skip_reason = f"LONG только strong/very_strong (сила {signal_strength})"
                         elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
-                            skip_reason = "SHORT только very_strong"
+                            skip_reason = "SHORT только strong/very_strong"
+                        elif signal_val == "LONG" and confidence < MIN_CONFIDENCE_LONG_24H:
+                            skip_reason = f"confidence < {MIN_CONFIDENCE_LONG_24H:.2f} (LONG)"
+                        elif signal_val == "SHORT" and confidence < MIN_CONFIDENCE_SHORT_24H:
+                            skip_reason = f"confidence < {MIN_CONFIDENCE_SHORT_24H:.2f} (SHORT)"
                         else:
                             if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
                                 skip_reason = f"монета вне SIGNAL_PAIRS"
@@ -922,6 +947,10 @@ class Command(BaseCommand):
                                     skip_reason = f"HMM {hmm_state}"
                                 elif min_adx_f is not None and (adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f):
                                     skip_reason = f"ADX <= {min_adx_f}"
+                        if not skip_reason:
+                            allowed, gate_reason = signal_gate.should_take(currency, signal_val, float(confidence))
+                            if not allowed:
+                                skip_reason = f"gate: {gate_reason}"
                         if not skip_reason and currency in open_currencies:
                             skip_reason = "позиция уже открыта"
 
@@ -953,6 +982,10 @@ class Command(BaseCommand):
                         logger.info("")
 
                     if currency in django_settings.SIGNAL_PAIRS_UNDERSCORE:
+                        hmm_state_val = res.get("hmm_state", -1)
+                        gate_reason = ""
+                        if isinstance(skip_reason, str) and skip_reason.startswith("gate:"):
+                            gate_reason = skip_reason
                         prediction_attempts.append({
                             "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
                             "currency": currency,
@@ -969,13 +1002,18 @@ class Command(BaseCommand):
                             "entry_price": current_price,
                             "sl_price": sl_price,
                             "tp_price": tp_price,
+                            "adx_value": adx_value if adx_value is not None else "",
+                            "hmm_state": hmm_state_val,
+                            "market_regime": current_regime,
                             "passed_filters": 0 if skip_reason else 1,
                             "skip_reason": skip_reason or "",
+                            "gate_reason": gate_reason,
                             "order_placed": 0,
                             "validated_at": "",
                             "outcome": "",
                             "virtual_pnl": "",
                             "bars_held": "",
+                            "source": "make_predictions",
                         })
 
             except Exception as e:
@@ -985,6 +1023,21 @@ class Command(BaseCommand):
         # Phase 5: Итог и ордера
         # ============================================================
         logger.info("[5/6] Итог")
+        if len(signals_to_execute) > MAX_NEW_ENTRIES_PER_CYCLE:
+            signals_to_execute.sort(
+                key=lambda s: (
+                    {"weak": 1, "strong": 2, "very_strong": 3}.get(s.get("signal_strength", "weak"), 0),
+                    float(s.get("confidence", 0)),
+                    float(s.get("adx_value") or 0),
+                ),
+                reverse=True,
+            )
+            dropped = len(signals_to_execute) - MAX_NEW_ENTRIES_PER_CYCLE
+            signals_to_execute = signals_to_execute[:MAX_NEW_ENTRIES_PER_CYCLE]
+            logger.info(
+                f"  🔒 Лимит входов за цикл: {MAX_NEW_ENTRIES_PER_CYCLE} "
+                f"(отсечено {dropped} кандидатов)"
+            )
         logger.info(f"  Прошли фильтры: {len(signals_to_execute)} сигнал(ов)")
         logger.info(f"  Режим: {'DRY-RUN (ордера не выставлены)' if dry_run else 'LIVE (ордера на Bybit)'}")
 
