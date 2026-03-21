@@ -12,6 +12,8 @@ from django.db import close_old_connections
 
 from crypto_analysis.ml_models.predictions import make_predictions
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
+from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.trading.adaptive_controller import AdaptiveController
 from crypto_analysis.management.commands.backtest import (
     DEFAULT_LOOKBACK,
     ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
@@ -32,6 +34,17 @@ MIN_PROBA_FOR_STRONG_24H = 0.28
 MIN_CONFIDENCE_LONG_24H = 0.35
 MIN_CONFIDENCE_SHORT_24H = 0.35
 MAX_NEW_ENTRIES_PER_CYCLE = 2
+try:
+    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
+except Exception:
+    MAX_SIDE_EXPOSURE_SHARE = 0.75
+MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
+EXCHANGE_HARD_TP_ENABLED = os.getenv("EXCHANGE_HARD_TP_ENABLED", "0").lower() in ("1", "true", "yes")
+
+REGIME_CONF_MULT = {
+    "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
+    "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
+}
 
 DATA_DIR = "data_exports"
 PREDICTIONS_DIR = "predictions"
@@ -841,8 +854,23 @@ class Command(BaseCommand):
         prediction_attempts = []
         executed_orders = set()
         signal_gate = SignalQualityGate.build_from_csv(
-            base_conf_floor=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H)
+            base_conf_floor=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H),
+            lookback_per_pair=140,
+            recency_halflife_days=21.0,
         )
+        confidence_calibrator = ConfidenceCalibrator.build_from_csv()
+        adaptive_cfg = AdaptiveController.build_from_csv(
+            base_pairs=set(django_settings.SIGNAL_PAIRS_UNDERSCORE),
+            attempts_csv=ATTEMPTS_CSV,
+            base_conf=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H),
+            max_conf=0.75,
+            max_conf_step=0.03,
+            default_regime_conf_mult=REGIME_CONF_MULT,
+        )
+        active_signal_pairs = set(adaptive_cfg.get("active_pairs", django_settings.SIGNAL_PAIRS_UNDERSCORE))
+        conf_long_floor = float(adaptive_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_LONG_24H))
+        conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
+        regime_conf_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
 
         for currency in currencies:
             try:
@@ -889,7 +917,8 @@ class Command(BaseCommand):
 
                 for horizon, res in results.items():
                     signal_val = res['signal']
-                    confidence = res['confidence']
+                    raw_confidence = float(res['confidence'])
+                    confidence = raw_confidence
                     signal_strength = res.get('signal_strength', 'unknown')
                     proba = res.get('probabilities', [0, 0, 0])
                     adx_value = res.get('adx_value', None)
@@ -903,6 +932,13 @@ class Command(BaseCommand):
                         lean_direction = "LONG" if proba[2] >= proba[0] else "SHORT"
                     else:
                         lean_direction = signal_val
+                    if signal_val in ("LONG", "SHORT"):
+                        confidence = confidence_calibrator.calibrate(
+                            currency=currency,
+                            signal=signal_val,
+                            raw_conf=raw_confidence,
+                            regime=current_regime,
+                        )
 
                     if atr_value and atr_value > 0 and current_price > 0:
                         sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(signal_strength, 2.0)
@@ -931,13 +967,11 @@ class Command(BaseCommand):
                             skip_reason = f"LONG только strong/very_strong (сила {signal_strength})"
                         elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                             skip_reason = "SHORT только strong/very_strong"
-                        elif signal_val == "LONG" and confidence < MIN_CONFIDENCE_LONG_24H:
-                            skip_reason = f"confidence < {MIN_CONFIDENCE_LONG_24H:.2f} (LONG)"
-                        elif signal_val == "SHORT" and confidence < MIN_CONFIDENCE_SHORT_24H:
-                            skip_reason = f"confidence < {MIN_CONFIDENCE_SHORT_24H:.2f} (SHORT)"
                         else:
                             if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
                                 skip_reason = f"монета вне SIGNAL_PAIRS"
+                            elif horizon == "24h" and currency not in active_signal_pairs:
+                                skip_reason = "монета отключена adaptive controller"
                             else:
                                 hmm_state = res.get("hmm_state", -1)
                                 cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
@@ -947,8 +981,22 @@ class Command(BaseCommand):
                                     skip_reason = f"HMM {hmm_state}"
                                 elif min_adx_f is not None and (adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f):
                                     skip_reason = f"ADX <= {min_adx_f}"
+                                else:
+                                    base_conf = (
+                                        conf_long_floor
+                                        if signal_val == "LONG"
+                                        else conf_short_floor
+                                    )
+                                    reg_mult = float(
+                                        regime_conf_mult.get(signal_val, {}).get(current_regime, 1.0)
+                                    )
+                                    conf_floor = min(0.80, max(0.35, base_conf * reg_mult))
+                                    if confidence < conf_floor:
+                                        skip_reason = f"confidence < {conf_floor:.2f} ({current_regime})"
                         if not skip_reason:
-                            allowed, gate_reason = signal_gate.should_take(currency, signal_val, float(confidence))
+                            allowed, gate_reason = signal_gate.should_take(
+                                currency, signal_val, float(confidence), regime=current_regime
+                            )
                             if not allowed:
                                 skip_reason = f"gate: {gate_reason}"
                         if not skip_reason and currency in open_currencies:
@@ -993,6 +1041,7 @@ class Command(BaseCommand):
                             "signal": signal_val,
                             "lean_direction": lean_direction,
                             "confidence": confidence,
+                            "raw_confidence": raw_confidence,
                             "adaptive_threshold": res.get("adaptive_threshold", ""),
                             "signal_strength": signal_strength,
                             "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
@@ -1023,21 +1072,50 @@ class Command(BaseCommand):
         # Phase 5: Итог и ордера
         # ============================================================
         logger.info("[5/6] Итог")
-        if len(signals_to_execute) > MAX_NEW_ENTRIES_PER_CYCLE:
-            signals_to_execute.sort(
-                key=lambda s: (
-                    {"weak": 1, "strong": 2, "very_strong": 3}.get(s.get("signal_strength", "weak"), 0),
-                    float(s.get("confidence", 0)),
-                    float(s.get("adx_value") or 0),
-                ),
-                reverse=True,
-            )
-            dropped = len(signals_to_execute) - MAX_NEW_ENTRIES_PER_CYCLE
-            signals_to_execute = signals_to_execute[:MAX_NEW_ENTRIES_PER_CYCLE]
-            logger.info(
-                f"  🔒 Лимит входов за цикл: {MAX_NEW_ENTRIES_PER_CYCLE} "
-                f"(отсечено {dropped} кандидатов)"
-            )
+        dropped_map: dict[str, str] = {}
+        signals_to_execute.sort(
+            key=lambda s: (
+                {"weak": 1, "strong": 2, "very_strong": 3}.get(s.get("signal_strength", "weak"), 0),
+                float(s.get("confidence", 0)),
+                float(s.get("adx_value") or 0),
+            ),
+            reverse=True,
+        )
+        side_open = {"LONG": 0, "SHORT": 0}
+        for t in open_trades:
+            d = str(getattr(t, "direction", "")).upper()
+            if d in side_open:
+                side_open[d] += 1
+        selected = []
+        side_new = {"LONG": 0, "SHORT": 0}
+        for sig in signals_to_execute:
+            key = (sig["currency"], sig["horizon"])
+            if len(selected) >= MAX_NEW_ENTRIES_PER_CYCLE:
+                dropped_map[key] = "cycle_limit"
+                continue
+            side = str(sig["signal"]).upper()
+            if side in ("LONG", "SHORT"):
+                total_after = side_open["LONG"] + side_open["SHORT"] + side_new["LONG"] + side_new["SHORT"] + 1
+                side_after = side_open[side] + side_new[side] + 1
+                side_share = side_after / max(1, total_after)
+                if side_share > MAX_SIDE_EXPOSURE_SHARE:
+                    opp = "SHORT" if side == "LONG" else "LONG"
+                    has_opp = any(str(x.get("signal", "")).upper() == opp for x in signals_to_execute)
+                    if has_opp:
+                        dropped_map[key] = f"direction_cap_{side.lower()}"
+                        continue
+                side_new[side] += 1
+            selected.append(sig)
+        if len(selected) < len(signals_to_execute):
+            logger.info("  🔒 Портфельные ограничения: отсечено %d кандидатов", len(signals_to_execute) - len(selected))
+        signals_to_execute = selected
+        if dropped_map:
+            for attempt in prediction_attempts:
+                akey = (attempt.get("currency"), attempt.get("horizon"))
+                reason = dropped_map.get(akey)
+                if reason and int(attempt.get("passed_filters", 0)) == 1:
+                    attempt["passed_filters"] = 0
+                    attempt["skip_reason"] = reason
         logger.info(f"  Прошли фильтры: {len(signals_to_execute)} сигнал(ов)")
         logger.info(f"  Режим: {'DRY-RUN (ордера не выставлены)' if dry_run else 'LIVE (ордера на Bybit)'}")
 
@@ -1055,20 +1133,6 @@ class Command(BaseCommand):
                 from crypto_analysis.trading.bybit_executor import open_position as bybit_open_position
                 from crypto_analysis.trading.telegram_notifier import notify_order_placed, send_message as tg_send_msg
                 from crypto_analysis.trading.trade_journal import open_trade
-                from crypto_analysis.trading.grid_trading import (
-                    get_grid_positions as gr_get_positions,
-                    close_all_grid_positions as gr_close_all,
-                )
-
-                gr_active = gr_get_positions()
-                if gr_active:
-                    logger.info(
-                        f"  🔄 Закрываем фоновые стратегии "
-                        f"(grid={len(gr_active)})..."
-                    )
-                    bg_closed = [f"grid:{c}" for c in gr_close_all()]
-                    if bg_closed:
-                        logger.info(f"  Фон закрыт: {bg_closed}")
 
                 opened_count = 0
                 for sig in signals_to_execute:
@@ -1084,7 +1148,7 @@ class Command(BaseCommand):
                         currency=sig["currency"],
                         direction=sig["signal"],
                         sl_price=sig["sl_price"],
-                        tp_price=sig["tp_price"],
+                        tp_price=sig["tp_price"] if EXCHANGE_HARD_TP_ENABLED else None,
                         order_size_usd=order_size_usd,
                         leverage=leverage,
                     )
@@ -1180,8 +1244,6 @@ class Command(BaseCommand):
             try:
                 from crypto_analysis.trading.grid_trading import (
                     run_grid_cycle,
-                    get_grid_positions as gr_get_pos,
-                    close_all_grid_positions as gr_close_all_bg,
                 )
                 from crypto_analysis.trading.telegram_notifier import notify_background_strategy as tg_bg_notify
 

@@ -51,6 +51,8 @@ from crypto_analysis.trading.grid_trading import (
     get_grid_positions,
 )
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
+from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.trading.adaptive_controller import AdaptiveController
 logger = logging.getLogger(__name__)
 
 DATA_DIR = "data_exports"
@@ -95,6 +97,17 @@ except Exception:
 
 SIGNAL_CAPITAL_RESERVE_PCT = min(0.95, max(0.0, SIGNAL_CAPITAL_RESERVE_PCT))
 GRID_NEW_ORDERS_CAP_PCT = min(0.95, max(0.0, GRID_NEW_ORDERS_CAP_PCT))
+try:
+    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
+except Exception:
+    MAX_SIDE_EXPOSURE_SHARE = 0.75
+MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
+EXCHANGE_HARD_TP_ENABLED = os.getenv("EXCHANGE_HARD_TP_ENABLED", "0").lower() in ("1", "true", "yes")
+
+ADAPTIVE_MAX_CONF_STEP = 0.03
+ADAPTIVE_DISABLE_STREAK = 2
+ADAPTIVE_ENABLE_STREAK = 2
+ADAPTIVE_COOLDOWN_STARTS = 2
 
 LEVERAGE_BY_STRENGTH = {
     "weak": 1,
@@ -127,9 +140,15 @@ class Command(BaseCommand):
         self._known_regimes = {}  # {currency: regime}
         self._cycle_count = 0
         self._signal_gate: SignalQualityGate | None = None
+        self._confidence_calibrator: ConfidenceCalibrator | None = None
         self._active_signal_pairs: set[str] = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
         self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_24H
         self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_24H
+        self._tp_detached_trade_ids: set[int] = set()
+        self._regime_conf_mult: dict[str, dict[str, float]] = {
+            "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
+            "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
+        }
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -167,6 +186,11 @@ class Command(BaseCommand):
         logger.info(f"  LIVE MONITOR запущен (TRADING)")
         logger.info(f"  Интервал: {interval}с ({interval/3600:.1f}ч) | Once: {run_once}")
         logger.info(f"  Размер ордера: {POSITION_SIZE_PCT*100:.0f}% баланса (мин ${MIN_ORDER_USD})")
+        logger.info(
+            "  Deep controls: side_cap=%.0f%% | hard_tp=%s",
+            MAX_SIDE_EXPOSURE_SHARE * 100,
+            "ON" if EXCHANGE_HARD_TP_ENABLED else "OFF (custom trailing)",
+        )
         logger.info(f"{'='*60}")
 
         from django.conf import settings as django_settings
@@ -210,8 +234,11 @@ class Command(BaseCommand):
         previous_cfg, runtime_cfg = self._load_and_apply_adaptive_runtime_config()
         if SIGNAL_GATE_ENABLED:
             self._signal_gate = SignalQualityGate.build_from_csv(
-                base_conf_floor=min(self._min_conf_long_24h, self._min_conf_short_24h)
+                base_conf_floor=min(self._min_conf_long_24h, self._min_conf_short_24h),
+                lookback_per_pair=140,
+                recency_halflife_days=21.0,
             )
+        self._confidence_calibrator = ConfidenceCalibrator.build_from_csv()
         if ADAPTIVE_RUNTIME_ENABLED:
             self._notify_adaptive_config_change(previous_cfg, runtime_cfg)
 
@@ -318,10 +345,11 @@ class Command(BaseCommand):
                 logger.warning("  [ADAPTIVE] Не удалось прочитать прошлый конфиг: %s", e)
                 previous_cfg = {}
 
-        runtime_cfg = self._build_adaptive_runtime_config(base_pairs)
+        runtime_cfg = self._build_adaptive_runtime_config(base_pairs, previous_cfg)
         self._active_signal_pairs = set(runtime_cfg.get("active_pairs", sorted(base_pairs)))
         self._min_conf_long_24h = float(runtime_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_FOR_24H))
         self._min_conf_short_24h = float(runtime_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_FOR_24H))
+        self._regime_conf_mult = runtime_cfg.get("regime_conf_mult", self._regime_conf_mult)
 
         try:
             ADAPTIVE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -345,88 +373,44 @@ class Command(BaseCommand):
             )
         return previous_cfg, runtime_cfg
 
-    def _build_adaptive_runtime_config(self, base_pairs: set[str]) -> dict:
-        default_cfg = {
-            "enabled": bool(ADAPTIVE_RUNTIME_ENABLED),
-            "generated_at": timezone.now().isoformat(),
-            "source": "prediction_attempts.csv",
-            "rows_used": 0,
-            "active_pairs": sorted(base_pairs),
-            "disabled_pairs": [],
-            "min_conf_long_24h": float(MIN_CONFIDENCE_FOR_24H),
-            "min_conf_short_24h": float(MIN_CONFIDENCE_FOR_24H),
-            "reason": "defaults",
-        }
+    def _clamp_conf_step(self, previous: float | None, target: float) -> float:
+        if previous is None:
+            return float(target)
+        lo = float(previous) - ADAPTIVE_MAX_CONF_STEP
+        hi = float(previous) + ADAPTIVE_MAX_CONF_STEP
+        return float(min(max(float(target), lo), hi))
+
+    def _build_adaptive_runtime_config(self, base_pairs: set[str], previous_cfg: dict | None = None) -> dict:
         if not ADAPTIVE_RUNTIME_ENABLED:
-            default_cfg["reason"] = "adaptive_disabled"
-            return default_cfg
+            return {
+                "enabled": False,
+                "generated_at": timezone.now().isoformat(),
+                "source": "prediction_attempts.csv",
+                "rows_used": 0,
+                "active_pairs": sorted(base_pairs),
+                "disabled_pairs": [],
+                "min_conf_long_24h": float(MIN_CONFIDENCE_FOR_24H),
+                "min_conf_short_24h": float(MIN_CONFIDENCE_FOR_24H),
+                "regime_conf_mult": self._regime_conf_mult,
+                "pair_states": {},
+                "reason": "adaptive_disabled",
+            }
 
-        attempts_csv = Path("predictions") / "prediction_attempts.csv"
-        if not attempts_csv.exists():
-            default_cfg["reason"] = "attempts_file_missing"
-            return default_cfg
-
-        try:
-            df = pd.read_csv(attempts_csv)
-        except Exception as e:
-            default_cfg["reason"] = f"read_error:{e}"
-            return default_cfg
-
-        required = {"currency", "signal", "confidence", "virtual_pnl"}
-        if not required.issubset(df.columns):
-            default_cfg["reason"] = "missing_required_columns"
-            return default_cfg
-
-        directional = df[df["signal"].isin(["LONG", "SHORT"])].copy()
-        directional["confidence"] = pd.to_numeric(directional["confidence"], errors="coerce")
-        directional["virtual_pnl"] = pd.to_numeric(directional["virtual_pnl"], errors="coerce")
-        directional = directional.dropna(subset=["confidence", "virtual_pnl"])
-        directional = directional[directional["currency"].isin(base_pairs)]
-        if directional.empty:
-            default_cfg["reason"] = "no_valid_directional_rows"
-            return default_cfg
-
-        pair_stats = directional.groupby("currency").agg(
-            samples=("virtual_pnl", "size"),
-            avg_pnl=("virtual_pnl", "mean"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean())),
+        return AdaptiveController.build_from_csv(
+            base_pairs=base_pairs,
+            previous_cfg=previous_cfg,
+            attempts_csv=Path("predictions") / "prediction_attempts.csv",
+            base_conf=float(MIN_CONFIDENCE_FOR_24H),
+            max_conf=0.75,
+            max_conf_step=ADAPTIVE_MAX_CONF_STEP,
+            disable_streak_need=ADAPTIVE_DISABLE_STREAK,
+            enable_streak_need=ADAPTIVE_ENABLE_STREAK,
+            reenable_cooldown_starts=ADAPTIVE_COOLDOWN_STARTS,
+            default_regime_conf_mult=self._regime_conf_mult,
         )
-        disable_mask = (
-            (pair_stats["samples"] >= 25)
-            & (pair_stats["avg_pnl"] < 0.0)
-            & (pair_stats["win_rate"] < 0.42)
-        )
-        disabled_pairs = sorted(pair_stats.index[disable_mask].tolist())
-        active_pairs = sorted(base_pairs - set(disabled_pairs))
-        if not active_pairs:
-            active_pairs = sorted(base_pairs)
-            disabled_pairs = []
-
-        def _direction_conf_floor(direction: str) -> float:
-            d = directional[directional["signal"] == direction]
-            if len(d) < 40:
-                return float(MIN_CONFIDENCE_FOR_24H)
-            winners = d[d["virtual_pnl"] > 0]["confidence"]
-            if len(winners) < 10:
-                return float(MIN_CONFIDENCE_FOR_24H)
-            q = float(winners.quantile(0.35))
-            return float(max(MIN_CONFIDENCE_FOR_24H, min(0.75, q)))
-
-        cfg = {
-            "enabled": True,
-            "generated_at": timezone.now().isoformat(),
-            "source": "prediction_attempts.csv",
-            "rows_used": int(len(directional)),
-            "active_pairs": active_pairs,
-            "disabled_pairs": disabled_pairs,
-            "min_conf_long_24h": _direction_conf_floor("LONG"),
-            "min_conf_short_24h": _direction_conf_floor("SHORT"),
-            "reason": "adaptive_from_history",
-        }
-        return cfg
 
     def _notify_adaptive_config_change(self, previous_cfg: dict, runtime_cfg: dict) -> None:
-        keys = ("active_pairs", "disabled_pairs", "min_conf_long_24h", "min_conf_short_24h")
+        keys = ("active_pairs", "disabled_pairs", "min_conf_long_24h", "min_conf_short_24h", "regime_conf_mult")
         prev_cmp = {k: previous_cfg.get(k) for k in keys} if previous_cfg else {}
         curr_cmp = {k: runtime_cfg.get(k) for k in keys}
         if prev_cmp == curr_cmp:
@@ -438,6 +422,8 @@ class Command(BaseCommand):
         active_count = len(runtime_cfg.get("active_pairs", []))
         msg = (
             "🧠 <b>Adaptive-конфиг обновлён при старте</b>\n\n"
+            f"📡 Активных пар: {active_count}\n"
+            f"🚫 Отключены: {disabled_text}\n"
             f"🎯 MIN_CONF LONG: {float(runtime_cfg.get('min_conf_long_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
             f"🎯 MIN_CONF SHORT: {float(runtime_cfg.get('min_conf_short_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
             f"📊 Строк истории: {int(runtime_cfg.get('rows_used', 0))}"
@@ -574,13 +560,19 @@ class Command(BaseCommand):
                 ),
                 reverse=True,
             )
-            if len(signal_candidates) > MAX_NEW_ENTRIES_PER_CYCLE:
-                dropped = len(signal_candidates) - MAX_NEW_ENTRIES_PER_CYCLE
-                signal_candidates = signal_candidates[:MAX_NEW_ENTRIES_PER_CYCLE]
-                logger.info(
-                    f"  🔒 Лимит входов за цикл: {MAX_NEW_ENTRIES_PER_CYCLE} "
-                    f"(отсечено {dropped} кандидатов)"
-                )
+            signal_candidates, dropped_reasons = self._apply_portfolio_caps(
+                signal_candidates,
+                all_open,
+            )
+            if dropped_reasons:
+                for attempt in prediction_attempts:
+                    if attempt.get("passed_filters") != 1:
+                        continue
+                    key = f"{attempt.get('currency')}::{attempt.get('horizon')}"
+                    reason = dropped_reasons.get(key)
+                    if reason:
+                        attempt["passed_filters"] = 0
+                        attempt["skip_reason"] = reason
 
             bal_info = check_balance()
             avail = (
@@ -766,7 +758,7 @@ class Command(BaseCommand):
                 pred = results[horizon]
                 signal_type = pred["signal"]
                 proba = pred.get("probabilities", [0, 0, 0])
-                confidence = float(pred.get("confidence", 0) or 0)
+                raw_confidence = float(pred.get("confidence", 0) or 0)
                 signal_strength = pred.get("signal_strength", "weak")
                 adx_value = pred.get("adx_value", adx_value)
                 hmm_state = pred.get("hmm_state", -1)
@@ -775,6 +767,14 @@ class Command(BaseCommand):
                     lean_direction = "LONG" if proba[2] >= proba[0] else "SHORT"
                 else:
                     lean_direction = signal_type
+                confidence = raw_confidence
+                if self._confidence_calibrator is not None and signal_type in ("LONG", "SHORT"):
+                    confidence = self._confidence_calibrator.calibrate(
+                        currency=currency,
+                        signal=signal_type,
+                        raw_conf=raw_confidence,
+                        regime=str(regime),
+                    )
 
                 current_price = float(window["close_price"].iloc[-1])
                 current_time = window["date"].iloc[-1]
@@ -845,11 +845,15 @@ class Command(BaseCommand):
                             if signal_type == "LONG"
                             else self._min_conf_short_24h
                         )
+                        regime_mult = float(
+                            self._regime_conf_mult.get(signal_type, {}).get(str(regime), 1.0)
+                        )
+                        conf_floor = min(0.80, max(MIN_CONFIDENCE_FOR_24H, conf_floor * regime_mult))
                         if confidence < conf_floor:
                             skip_reason = f"confidence < {conf_floor:.2f}"
                         elif self._signal_gate is not None:
                             allowed, reason = self._signal_gate.should_take(
-                                currency, signal_type, float(confidence)
+                                currency, signal_type, float(confidence), regime=str(regime)
                             )
                             if not allowed:
                                 gate_reason = reason
@@ -863,6 +867,7 @@ class Command(BaseCommand):
                     "signal": signal_type,
                     "lean_direction": lean_direction,
                     "confidence": confidence,
+                    "raw_confidence": raw_confidence,
                     "adaptive_threshold": pred.get("adaptive_threshold", ""),
                     "signal_strength": signal_strength,
                     "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
@@ -970,6 +975,63 @@ class Command(BaseCommand):
 
         return best
 
+    def _apply_portfolio_caps(
+        self,
+        candidates: list[dict],
+        open_trades: list,
+    ) -> tuple[list[dict], dict[str, str]]:
+        """
+        Отсечь кандидатов по портфельным лимитам:
+        - максимум новых входов за цикл;
+        - direction-cap (не перегружать портфель в одну сторону).
+        """
+        dropped: dict[str, str] = {}
+        if not candidates:
+            return [], dropped
+
+        side_open = {"LONG": 0, "SHORT": 0}
+        for t in open_trades:
+            d = str(getattr(t, "direction", "") or getattr(t, "type", "")).upper()
+            if d in side_open:
+                side_open[d] += 1
+
+        selected: list[dict] = []
+        side_new = {"LONG": 0, "SHORT": 0}
+
+        for c in candidates:
+            if len(selected) >= MAX_NEW_ENTRIES_PER_CYCLE:
+                key = f"{c.get('currency')}::{c.get('horizon')}"
+                dropped[key] = "cycle_limit"
+                continue
+
+            side = str(c.get("signal_type", "")).upper()
+            if side not in ("LONG", "SHORT"):
+                key = f"{c.get('currency')}::{c.get('horizon')}"
+                dropped[key] = "non_directional"
+                continue
+
+            after_side = side_open[side] + side_new[side] + 1
+            opp = "SHORT" if side == "LONG" else "LONG"
+            total_after = (
+                side_open["LONG"] + side_open["SHORT"] +
+                side_new["LONG"] + side_new["SHORT"] + 1
+            )
+            side_share = after_side / max(1, total_after)
+
+            if side_share > MAX_SIDE_EXPOSURE_SHARE:
+                has_opp_candidate = any(
+                    str(x.get("signal_type", "")).upper() == opp for x in candidates
+                )
+                if has_opp_candidate:
+                    key = f"{c.get('currency')}::{c.get('horizon')}"
+                    dropped[key] = f"direction_cap_{side.lower()}"
+                    continue
+
+            selected.append(c)
+            side_new[side] += 1
+
+        return selected, dropped
+
     def _execute_signal(self, sig: dict) -> bool:
         """
         Выставить ордер по выбранному сигналу.
@@ -1012,11 +1074,12 @@ class Command(BaseCommand):
         order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
         logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
 
+        exchange_tp = tp_price if EXCHANGE_HARD_TP_ENABLED else None
         bybit_result = bybit_open_position(
             currency=currency,
             direction=signal_type,
             sl_price=sl_price,
-            tp_price=tp_price,
+            tp_price=exchange_tp,
             order_size_usd=order_size_usd,
             leverage=leverage,
         )
@@ -1209,6 +1272,8 @@ class Command(BaseCommand):
             df["date"] = pd.to_datetime(df["date"], unit="s")
         else:
             df["date"] = pd.to_datetime(df["date"])
+        if getattr(df["date"].dt, "tz", None) is not None:
+            df["date"] = df["date"].dt.tz_localize(None)
 
         current_price = float(df["close_price"].iloc[-1])
         current_time = df["date"].iloc[-1]
@@ -1222,6 +1287,25 @@ class Command(BaseCommand):
             current_ts = current_ts.tz_localize(None)
         hours_held = (current_ts - entry_time).total_seconds() / 3600
         bars_held = int(hours_held)
+
+        # Для кастомного trailing отключаем биржевой TP (один раз за запуск на сделку),
+        # иначе позиция часто закрывается на TP до активации trailing.
+        if (
+            not EXCHANGE_HARD_TP_ENABLED
+            and trade.id not in self._tp_detached_trade_ids
+        ):
+            detached = update_trading_stop(
+                currency=currency,
+                sl_price=float(trade.sl_price),
+                tp_price=None,
+            )
+            if detached:
+                self._tp_detached_trade_ids.add(int(trade.id))
+                logger.info(
+                    "  TRAILING MODE: TP отключен на бирже для сделки #%s %s",
+                    trade.id,
+                    currency,
+                )
 
         if trade.tp_percent and trade.tp_percent > 0:
             df_since_entry = df[df["date"] >= entry_time]

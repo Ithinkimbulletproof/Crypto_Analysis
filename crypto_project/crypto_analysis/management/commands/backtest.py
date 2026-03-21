@@ -12,6 +12,9 @@ from crypto_analysis.ml_models.predictions import (
     make_predictions,
     precompute_signals_bulk,
 )
+from crypto_analysis.trading.adaptive_controller import AdaptiveController
+from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.trading.regime_detector import detect_regimes
 
 MAKER_FEE = 0.0002        # 0.02% для лимитных ордеров (futures maker)
 TAKER_FEE = 0.00055       # 0.055% для рыночных ордеров (futures taker)
@@ -25,6 +28,11 @@ MIN_ORDER_USD = 5.0               # минимум Bybit
 INITIAL_BALANCE_USD = 100.0       # стартовый депо для бэктеста
 MODEL_DIR = "models"
 MAX_NEW_ENTRIES_PER_STEP = 2
+try:
+    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
+except Exception:
+    MAX_SIDE_EXPOSURE_SHARE = 0.75
+MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
 
 # Дополнительные фильтры
 COOLDOWN_AFTER_LOSS = 0  # 0 = без паузы. Кулдаун 2 ухудшал результат (пропуск прибыльных входов после убытка).
@@ -38,6 +46,10 @@ MIN_STRENGTH_FOR_LONG_24H = ("strong", "very_strong")
 MIN_STRENGTH_FOR_SHORT_24H = ("strong", "very_strong")
 MIN_CONFIDENCE_LONG_24H = 0.35
 MIN_CONFIDENCE_SHORT_24H = 0.35
+REGIME_CONF_MULT = {
+    "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
+    "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
+}
 
 from django.conf import settings as django_settings
 _bt_currencies = sorted(
@@ -89,6 +101,30 @@ from crypto_analysis.trading.grid_trading import (
 )
 
 BACKTEST_START_DATE = pd.Timestamp("2025-01-01").date()
+
+
+def _normalize_unified_dataframe_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Единый парсинг колонки ``date`` из ``unified_data_*.csv``.
+
+    Без этого у разных файлов после read_csv могут получиться tz-aware и tz-naive
+    Timestamp с одним и тем же моментом времени — они не равны в ``set``,
+    и портфельный бэктест даёт пустое пересечение дат.
+    """
+    out = df.copy()
+    col = out["date"]
+    if np.issubdtype(col.dtype, np.number):
+        out["date"] = pd.to_datetime(col, unit="s", utc=True)
+    else:
+        out["date"] = pd.to_datetime(col, utc=True)
+    if getattr(out["date"].dt, "tz", None) is not None:
+        out["date"] = out["date"].dt.tz_convert("UTC").dt.tz_localize(None)
+    bad = out["date"].isna().sum()
+    if bad:
+        logging.warning(f"  Отброшено строк с некорректной date: {bad}")
+        out = out.dropna(subset=["date"]).reset_index(drop=True)
+    return out
+
 
 def _trailing_sl(pos_type, entry_price, tp_pct, extreme_price, current_sl):
     """Вычислить новый trailing SL на основе максимума/минимума цены."""
@@ -149,10 +185,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         return
 
     history = pd.read_csv(history_file)
-    if np.issubdtype(history["date"].dtype, np.number):
-        history["date"] = pd.to_datetime(history["date"], unit="s")
-    else:
-        history["date"] = pd.to_datetime(history["date"])
+    history = _normalize_unified_dataframe_dates(history)
 
     # Ограничиваем период бэктеста снизу (актуальный рынок)
     history = history[history["date"].dt.date >= BACKTEST_START_DATE].reset_index(drop=True)
@@ -169,6 +202,20 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         return
 
     # --- Инициализация ---
+    adaptive_cfg = AdaptiveController.build_from_csv(
+        base_pairs={currency},
+        attempts_csv=os.path.join("predictions", "prediction_attempts.csv"),
+        base_conf=MIN_CONFIDENCE_LONG_24H,
+        max_conf=0.75,
+        max_conf_step=0.03,
+        default_regime_conf_mult=REGIME_CONF_MULT,
+    )
+    adaptive_pairs = set(adaptive_cfg.get("active_pairs", [currency]))
+    conf_long_floor = float(adaptive_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_LONG_24H))
+    conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
+    regime_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
+    conf_calibrator = ConfidenceCalibrator.build_from_csv()
+
     max_holding_period = MAX_HOLDING_PERIODS.get(horizon, 24)
     balance = 1.0
     position = None
@@ -205,6 +252,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     CIRCUIT_BREAKER_MULT = 3.0
     rolling_vol_cb = returns_series.rolling(CIRCUIT_BREAKER_WINDOW, min_periods=1).std()
     expanding_vol_cb = returns_series.expanding(min_periods=CIRCUIT_BREAKER_WINDOW).std()
+
+    regime_series = detect_regimes(history) if len(history) >= 100 else pd.Series(["transition"] * len(history), index=history.index)
 
     logging.info("  Предвычисление сигналов для всего датасета...")
     precomp_start = time.time()
@@ -312,16 +361,28 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 skip_hold += 1
                 i += 1
                 continue
-            if signal == "LONG" and horizon == "24h" and confidence < MIN_CONFIDENCE_LONG_24H:
-                skip_hold += 1
-                i += 1
-                continue
-            if signal == "SHORT" and horizon == "24h" and confidence < MIN_CONFIDENCE_SHORT_24H:
-                skip_hold += 1
-                i += 1
-                continue
+            market_regime = str(regime_series.iloc[i]) if i < len(regime_series) else "transition"
+            confidence = conf_calibrator.calibrate(currency, signal, confidence, regime=market_regime)
+            if signal == "LONG" and horizon == "24h":
+                conf_floor = min(
+                    0.80,
+                    max(0.35, conf_long_floor * float(regime_mult.get("LONG", {}).get(market_regime, 1.0))),
+                )
+                if confidence < conf_floor:
+                    skip_hold += 1
+                    i += 1
+                    continue
+            if signal == "SHORT" and horizon == "24h":
+                conf_floor = min(
+                    0.80,
+                    max(0.35, conf_short_floor * float(regime_mult.get("SHORT", {}).get(market_regime, 1.0))),
+                )
+                if confidence < conf_floor:
+                    skip_hold += 1
+                    i += 1
+                    continue
 
-            if signal in ["LONG", "SHORT"] and horizon == "24h" and currency not in ALLOWED_SIGNAL_COINS_24H:
+            if signal in ["LONG", "SHORT"] and horizon == "24h" and currency not in adaptive_pairs:
                 skip_hold += 1
                 i += 1
                 continue
@@ -1117,6 +1178,25 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     currencies = list(BACKTEST_FILTERS.keys())
     horizon = "24h"
     max_holding_period = MAX_HOLDING_PERIODS.get(horizon, 36)
+    adaptive_cfg = AdaptiveController.build_from_csv(
+        base_pairs=set(ALLOWED_SIGNAL_COINS_24H),
+        attempts_csv=os.path.join("predictions", "prediction_attempts.csv"),
+        base_conf=MIN_CONFIDENCE_LONG_24H,
+        max_conf=0.75,
+        max_conf_step=0.03,
+        default_regime_conf_mult=REGIME_CONF_MULT,
+    )
+    adaptive_signal_coins = set(adaptive_cfg.get("active_pairs", ALLOWED_SIGNAL_COINS_24H))
+    conf_long_floor = float(adaptive_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_LONG_24H))
+    conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
+    regime_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
+    conf_calibrator = ConfidenceCalibrator.build_from_csv()
+    logging.info(
+        "🧠 Adaptive(backtest): pairs=%d long_conf=%.2f short_conf=%.2f",
+        len(adaptive_signal_coins),
+        conf_long_floor,
+        conf_short_floor,
+    )
 
     # ===================== Phase 1: Загрузка и предвычисление ===========
     logging.info(f"📦 Загрузка данных и моделей для {len(currencies)} монет: {currencies}")
@@ -1129,10 +1209,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             continue
 
         history = pd.read_csv(history_file)
-        if np.issubdtype(history["date"].dtype, np.number):
-            history["date"] = pd.to_datetime(history["date"], unit="s")
-        else:
-            history["date"] = pd.to_datetime(history["date"])
+        history = _normalize_unified_dataframe_dates(history)
 
         if len(history) < lookback + max_holding_period:
             logging.warning(f"  Недостаточно данных для {currency} ({len(history)} строк)")
@@ -1181,9 +1258,12 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
         for i, d in enumerate(history["date"]):
             date_to_idx[d] = i
 
+        regime_series = detect_regimes(history) if len(history) >= 100 else pd.Series(["transition"] * len(history), index=history.index)
+
         currency_data[currency] = {
             "history": history,
             "signals": signals_df,
+            "regimes": regime_series,
             "atr": atr_series,
             "adx": adx_series,
             "rolling_vol": rolling_vol_cb,
@@ -1197,10 +1277,32 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
     # ===================== Phase 2: Общий диапазон дат ==================
     all_date_sets = [set(cd["history"]["date"]) for cd in currency_data.values()]
-    common_dates = sorted(set.intersection(*all_date_sets))
+    common_dates_raw = sorted(set.intersection(*all_date_sets))
+
+    if not common_dates_raw:
+        sample = next(iter(currency_data.values()))["history"]["date"]
+        logging.error(
+            "Пересечение дат по всем монетам пусто (0 общих меток времени). "
+            "Проверьте, что по всем парам одна и та же сетка свечей и что даты в CSV "
+            "парсятся одинаково (tz-aware vs naive ломает пересечение — используйте "
+            "актуальный backtest.py с нормализацией дат)."
+        )
+        if len(sample) > 0:
+            logging.error(
+                f"  Пример date у первой монеты: {sample.iloc[0]!r} (dtype={sample.dtype})"
+            )
+        return
 
     # Ограничиваем общий период бэктеста снизу по календарной дате
-    common_dates = [d for d in common_dates if d.date() >= BACKTEST_START_DATE]
+    common_dates = [d for d in common_dates_raw if d.date() >= BACKTEST_START_DATE]
+
+    if not common_dates:
+        logging.error(
+            f"После фильтра BACKTEST_START_DATE={BACKTEST_START_DATE} не осталось общих дат "
+            f"(в пересечении до фильтра: {len(common_dates_raw)}). "
+            f"Сдвиньте BACKTEST_START_DATE назад или расширьте историю в БД / prepare_data."
+        )
+        return
 
     # Оставляем даты, где у КАЖДОЙ монеты idx >= lookback
     valid_dates = []
@@ -1215,7 +1317,11 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             valid_dates.append(d)
 
     if len(valid_dates) < max_holding_period + 1:
-        logging.error(f"Слишком мало общих дат ({len(valid_dates)}) для бэктеста.")
+        logging.error(
+            f"Слишком мало валидных общих дат ({len(valid_dates)}) для бэктеста "
+            f"(нужно >= {max_holding_period + 1}, с учётом lookback={lookback}). "
+            f"Общих дат после фильтра по дате: {len(common_dates)}."
+        )
         return
 
     logging.info(f"📅 Общий диапазон: {valid_dates[0].date()} → {valid_dates[-1].date()}, "
@@ -1364,7 +1470,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
         for currency, cd in currency_data.items():
             # Сигнальная часть портфеля торгует только монеты из SIGNAL_PAIRS
-            if currency not in ALLOWED_SIGNAL_COINS_24H:
+            if currency not in adaptive_signal_coins:
                 continue
             if currency in open_currencies:
                 continue
@@ -1403,10 +1509,22 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             if signal == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                 skip_filter += 1
                 continue
-            if signal == "LONG" and confidence < MIN_CONFIDENCE_LONG_24H:
+            regime_name = str(cd["regimes"].iloc[idx]) if idx < len(cd["regimes"]) else "transition"
+            confidence = conf_calibrator.calibrate(currency, signal, confidence, regime=regime_name)
+            if signal == "LONG":
+                conf_floor = min(
+                    0.80,
+                    max(0.35, conf_long_floor * float(regime_mult.get("LONG", {}).get(regime_name, 1.0))),
+                )
+            else:
+                conf_floor = min(
+                    0.80,
+                    max(0.35, conf_short_floor * float(regime_mult.get("SHORT", {}).get(regime_name, 1.0))),
+                )
+            if signal == "LONG" and confidence < conf_floor:
                 skip_filter += 1
                 continue
-            if signal == "SHORT" and confidence < MIN_CONFIDENCE_SHORT_24H:
+            if signal == "SHORT" and confidence < conf_floor:
                 skip_filter += 1
                 continue
             if signal_strength == "strong":
@@ -1447,8 +1565,28 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             ),
             reverse=True,
         )
-        if len(candidates) > MAX_NEW_ENTRIES_PER_STEP:
-            candidates = candidates[:MAX_NEW_ENTRIES_PER_STEP]
+        selected_candidates = []
+        side_open = {
+            "LONG": sum(1 for p in open_positions if p.get("type") == "LONG"),
+            "SHORT": sum(1 for p in open_positions if p.get("type") == "SHORT"),
+        }
+        side_new = {"LONG": 0, "SHORT": 0}
+        for c in candidates:
+            if len(selected_candidates) >= MAX_NEW_ENTRIES_PER_STEP:
+                continue
+            side = str(c.get("signal", "")).upper()
+            if side in ("LONG", "SHORT"):
+                total_after = side_open["LONG"] + side_open["SHORT"] + side_new["LONG"] + side_new["SHORT"] + 1
+                side_after = side_open[side] + side_new[side] + 1
+                side_share = side_after / max(1, total_after)
+                if side_share > MAX_SIDE_EXPOSURE_SHARE:
+                    opp = "SHORT" if side == "LONG" else "LONG"
+                    has_opp = any(str(x.get("signal", "")).upper() == opp for x in candidates)
+                    if has_opp:
+                        continue
+                side_new[side] += 1
+            selected_candidates.append(c)
+        candidates = selected_candidates
 
         # Открываем по одной позиции на каждый прошедший фильтры сигнал (разные монеты)
         for best in candidates:
@@ -1637,7 +1775,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     logging.info(f"{'='*60}")
     # Для сигнальной стратегии логируем только монеты из SIGNAL_PAIRS,
     # фоновые стратегии ниже всё равно считаются по всему списку CRYPTOPAIRS.
-    signal_coins = [c for c in sorted(currency_data.keys()) if c in ALLOWED_SIGNAL_COINS_24H]
+    signal_coins = [c for c in sorted(currency_data.keys()) if c in adaptive_signal_coins]
     logging.info(f"Монеты:          {', '.join(signal_coins)}")
     logging.info(f"Горизонт:        {horizon}")
     logging.info(f"Период:          {valid_dates[0].date()} → {valid_dates[-1].date()}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+import math
 
 import pandas as pd
 
@@ -16,6 +17,8 @@ class GateRule:
     avg_pnl: float
     conf_floor: float
     blocked: bool
+    regime_conf_floor: dict[str, float]
+    regime_blocked: dict[str, bool]
 
 
 class SignalQualityGate:
@@ -46,6 +49,8 @@ class SignalQualityGate:
         conf_quantile: float = 0.35,
         base_conf_floor: float = 0.35,
         max_conf_floor: float = 0.55,
+        recency_halflife_days: float = 21.0,
+        regime_min_samples: int = 20,
     ) -> "SignalQualityGate":
         path = Path(csv_path)
         if not path.exists():
@@ -81,6 +86,15 @@ class SignalQualityGate:
             return cls(rules={}, base_conf_floor=base_conf_floor)
 
         valid = valid.sort_values("created_at")
+        now = pd.Timestamp.now(tz="UTC")
+        if recency_halflife_days > 0:
+            age_days = (now - valid["created_at"]).dt.total_seconds() / 86400.0
+            age_days = age_days.fillna(9999.0)
+            decay = math.log(2.0) / recency_halflife_days
+            valid["sample_weight"] = age_days.map(lambda d: math.exp(-decay * max(0.0, float(d))))
+        else:
+            valid["sample_weight"] = 1.0
+        valid["market_regime"] = valid.get("market_regime", "unknown").astype(str)
         rules: dict[tuple[str, str], GateRule] = {}
 
         for (currency, signal), g in valid.groupby(["currency", "signal"], dropna=False):
@@ -89,8 +103,11 @@ class SignalQualityGate:
             if n < min_samples:
                 continue
 
-            win_rate = float((g["virtual_pnl"] > 0).mean())
-            avg_pnl = float(g["virtual_pnl"].mean())
+            w = g["sample_weight"].clip(lower=1e-6)
+            pnl = g["virtual_pnl"]
+            win_mask = (pnl > 0).astype(float)
+            win_rate = float((win_mask * w).sum() / w.sum())
+            avg_pnl = float((pnl * w).sum() / w.sum())
 
             winners = g[g["virtual_pnl"] > 0]
             conf_floor = base_conf_floor
@@ -102,12 +119,33 @@ class SignalQualityGate:
 
             # Блокируем только при одновременно плохом WR и плохом avg PnL.
             blocked = (win_rate < min_win_rate) and (avg_pnl < min_avg_pnl)
+            regime_conf_floor: dict[str, float] = {}
+            regime_blocked: dict[str, bool] = {}
+            for regime_name, rg in g.groupby("market_regime", dropna=False):
+                if len(rg) < regime_min_samples:
+                    continue
+                rw = rg["sample_weight"].clip(lower=1e-6)
+                rpnl = rg["virtual_pnl"]
+                rwr = float((((rpnl > 0).astype(float)) * rw).sum() / rw.sum())
+                ravg = float((rpnl * rw).sum() / rw.sum())
+                r_winners = rg[rg["virtual_pnl"] > 0]["confidence"]
+                r_floor = conf_floor
+                if len(r_winners) >= max(4, regime_min_samples // 4):
+                    rq = r_winners.quantile(conf_quantile)
+                    if pd.notna(rq):
+                        r_floor = min(max_conf_floor, max(conf_floor, float(rq)))
+                regime_conf_floor[str(regime_name)] = float(r_floor)
+                regime_blocked[str(regime_name)] = bool(
+                    (rwr < min_win_rate - 0.02) and (ravg < min_avg_pnl - 0.03)
+                )
             rules[(currency, signal)] = GateRule(
                 n=n,
                 win_rate=win_rate,
                 avg_pnl=avg_pnl,
                 conf_floor=conf_floor,
                 blocked=blocked,
+                regime_conf_floor=regime_conf_floor,
+                regime_blocked=regime_blocked,
             )
 
         gate = cls(rules=rules, base_conf_floor=base_conf_floor)
@@ -117,7 +155,13 @@ class SignalQualityGate:
         )
         return gate
 
-    def should_take(self, currency: str, signal: str, confidence: float) -> tuple[bool, str]:
+    def should_take(
+        self,
+        currency: str,
+        signal: str,
+        confidence: float,
+        regime: str | None = None,
+    ) -> tuple[bool, str]:
         if signal not in ("LONG", "SHORT"):
             return True, "not_directional"
 
@@ -127,13 +171,19 @@ class SignalQualityGate:
                 return False, f"conf<{self.base_conf_floor:.2f} (base)"
             return True, "no_rule"
 
+        regime_key = (regime or "").strip().lower()
         if rule.blocked:
             return (
                 False,
                 f"blocked edge n={rule.n} wr={rule.win_rate:.2f} avg={rule.avg_pnl:.2f}",
             )
+        if regime_key and rule.regime_blocked.get(regime_key):
+            return False, f"blocked regime={regime_key}"
 
-        if confidence < rule.conf_floor:
-            return False, f"conf<{rule.conf_floor:.2f} (dynamic)"
+        conf_floor = rule.regime_conf_floor.get(regime_key, rule.conf_floor)
+        if confidence < conf_floor:
+            if regime_key and regime_key in rule.regime_conf_floor:
+                return False, f"conf<{conf_floor:.2f} (regime)"
+            return False, f"conf<{conf_floor:.2f} (dynamic)"
 
         return True, "ok"
