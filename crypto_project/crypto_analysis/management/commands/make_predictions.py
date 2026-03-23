@@ -14,6 +14,7 @@ from crypto_analysis.ml_models.predictions import make_predictions
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
+from crypto_analysis.trading.coin_filters import check_coin_signal_filter
 from crypto_analysis.management.commands.backtest import (
     DEFAULT_LOOKBACK,
     ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
@@ -975,18 +976,28 @@ class Command(BaseCommand):
                             else:
                                 hmm_state = res.get("hmm_state", -1)
                                 cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-                                allowed_hmm = cf.get("hmm_states")
-                                min_adx_f = cf.get("min_adx")
-                                if allowed_hmm is not None and hmm_state not in allowed_hmm:
-                                    skip_reason = f"HMM {hmm_state}"
-                                elif min_adx_f is not None and (adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f):
-                                    skip_reason = f"ADX <= {min_adx_f}"
+                                adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
+                                passed_filter, filter_reason = check_coin_signal_filter(
+                                    signal=signal_val,
+                                    adx_value=adx_for_filter,
+                                    hmm_state=int(hmm_state),
+                                    currency_filters=cf,
+                                )
+                                if not passed_filter:
+                                    skip_reason = filter_reason
                                 else:
                                     base_conf = (
                                         conf_long_floor
                                         if signal_val == "LONG"
                                         else conf_short_floor
                                     )
+                                    coin_conf_floor = (
+                                        cf.get("min_confidence_long")
+                                        if signal_val == "LONG"
+                                        else cf.get("min_confidence_short")
+                                    )
+                                    if coin_conf_floor is not None:
+                                        base_conf = max(base_conf, float(coin_conf_floor))
                                     reg_mult = float(
                                         regime_conf_mult.get(signal_val, {}).get(current_regime, 1.0)
                                     )

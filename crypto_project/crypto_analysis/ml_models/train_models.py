@@ -34,6 +34,23 @@ warnings.filterwarnings("ignore", message=".*does not have valid feature names.*
 logger = logging.getLogger(__name__)
 
 
+def _class_balance_triplet(y_arr):
+    """
+    Доли классов 0/1/2 (SHORT/HOLD/LONG) в % и индекс дисбаланса: max(%) - min(%).
+    Чем меньше дисбаланс, тем ближе к равномерному распределению по трём классам.
+    """
+    y = np.asarray(y_arr).ravel()
+    n = len(y)
+    if n == 0:
+        return "—/—/—", 0.0
+    c0 = float(np.sum(y == 0)) / n * 100.0
+    c1 = float(np.sum(y == 1)) / n * 100.0
+    c2 = float(np.sum(y == 2)) / n * 100.0
+    s = f"{c0:.0f}/{c1:.0f}/{c2:.0f}"
+    imb = max(c0, c1, c2) - min(c0, c1, c2)
+    return s, round(imb, 1)
+
+
 SEED = 42
 random.seed(SEED)
 np.random.seed(SEED)
@@ -243,7 +260,7 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, sample_weigh
     return model
 
 def train_all_models(
-    df_unified, df_processed, currency, horizon, ab_test_features=False
+    df_unified, df_processed, currency, horizon, ab_test_features=False, detailed_eval_logs=False
 ):
     logger.info(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
 
@@ -523,6 +540,9 @@ def train_all_models(
     min_len = min(len(p) for p in base_preds_holdout)
     base_preds_holdout_aligned = [p[:min_len] for p in base_preds_holdout]
     y_holdout_aligned = y_holdout.iloc[:min_len].values
+
+    labels_all_str, labels_all_imb = _class_balance_triplet(y)
+    holdout_str, holdout_imb = _class_balance_triplet(y_holdout_aligned)
     
     X_stacking = np.concatenate(base_preds_holdout_aligned, axis=1)
     X_stacking = np.nan_to_num(X_stacking)
@@ -568,14 +588,36 @@ def train_all_models(
     logger.info(f"\n🎉 Обучение для {currency} на горизонте {horizon} завершено!")
 
     if len(y_holdout_aligned) < 2 or len(np.unique(y_holdout_aligned)) < 2:
-        logger.warning(f"Holdout-набор слишком мал или содержит только один класс ({len(y_holdout_aligned)} записей). Финальная оценка невозможна.")
-        return
+        logger.warning(
+            f"Holdout-набор слишком мал или содержит только один класс "
+            f"({len(y_holdout_aligned)} записей). Финальная оценка невозможна."
+        )
+        return {
+            "currency": currency,
+            "horizon": horizon,
+            "holdout_size": int(len(y_holdout_aligned)),
+            "evaluated_models": 0,
+            "best_model": "",
+            "best_f1": 0.0,
+            "best_roc_auc": 0.0,
+            "status": "holdout_insufficient",
+            "labels_all": labels_all_str,
+            "labels_holdout": holdout_str,
+            "imbalance_all": labels_all_imb,
+            "imbalance_holdout": holdout_imb,
+            "holdout_classes": int(len(np.unique(y_holdout_aligned))),
+        }
 
-    logger.info(f"\n📈 Финальная оценка моделей на holdout-наборе ({len(y_holdout_aligned)} записей):")
-    
+    if detailed_eval_logs:
+        logger.info(
+            f"\n📈 Финальная оценка моделей на holdout-наборе "
+            f"({len(y_holdout_aligned)} записей):"
+        )
+
     models_to_evaluate = {"XGBoost": xgb_model, "LightGBM": lgb_model, "CatBoost": cat_model}
 
     X_holdout_aligned_sklearn = X_holdout.iloc[:min_len]
+    eval_rows = []
 
     for name, model in models_to_evaluate.items():
         if name == "TFT":
@@ -590,9 +632,22 @@ def train_all_models(
         precision = precision_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
         recall = recall_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
         roc_auc = roc_auc_score(y_holdout_aligned, proba, multi_class='ovr', average='weighted', labels=classes)
-        logger.info(f"Holdout {name} -> F1: {f1:.4f}, Precision: {precision:.4f}, Recall: {recall:.4f}, ROC-AUC: {roc_auc:.4f}")
-        logger.info(f"Confusion Matrix for {name} on holdout:")
-        logger.info(confusion_matrix(y_holdout_aligned, preds))
+        eval_rows.append(
+            {
+                "model": name,
+                "f1": float(f1),
+                "precision": float(precision),
+                "recall": float(recall),
+                "roc_auc": float(roc_auc),
+            }
+        )
+        if detailed_eval_logs:
+            logger.info(
+                f"Holdout {name} -> F1: {f1:.4f}, Precision: {precision:.4f}, "
+                f"Recall: {recall:.4f}, ROC-AUC: {roc_auc:.4f}"
+            )
+            logger.info(f"Confusion Matrix for {name} on holdout:")
+            logger.info(confusion_matrix(y_holdout_aligned, preds))
 
     if stacking_model:
         stacking_preds = stacking_model.predict(X_stacking)
@@ -601,9 +656,24 @@ def train_all_models(
         precision_stacking = precision_score(y_holdout_aligned, stacking_preds, average="weighted")
         recall_stacking = recall_score(y_holdout_aligned, stacking_preds, average="weighted")
         roc_auc_stacking = roc_auc_score(y_holdout_aligned, stacking_proba, multi_class='ovr', average='weighted', labels=classes)
-        logger.info(f"Holdout Advanced Stacking ({stacking_model.best_meta_name}) -> F1: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}, Recall: {recall_stacking:.4f}, ROC-AUC: {roc_auc_stacking:.4f}")
-        logger.info("Confusion Matrix for Advanced Stacking on holdout:")
-        logger.info(confusion_matrix(y_holdout_aligned, stacking_preds))
+        model_name = f"AdvancedStacking:{stacking_model.best_meta_name}"
+        eval_rows.append(
+            {
+                "model": model_name,
+                "f1": float(f1_stacking),
+                "precision": float(precision_stacking),
+                "recall": float(recall_stacking),
+                "roc_auc": float(roc_auc_stacking),
+            }
+        )
+        if detailed_eval_logs:
+            logger.info(
+                f"Holdout Advanced Stacking ({stacking_model.best_meta_name}) -> "
+                f"F1: {f1_stacking:.4f}, Precision: {precision_stacking:.4f}, "
+                f"Recall: {recall_stacking:.4f}, ROC-AUC: {roc_auc_stacking:.4f}"
+            )
+            logger.info("Confusion Matrix for Advanced Stacking on holdout:")
+            logger.info(confusion_matrix(y_holdout_aligned, stacking_preds))
 
     if multi_level_stacking:
         ml_stacking_preds = multi_level_stacking.predict(base_preds_holdout_aligned)
@@ -612,6 +682,56 @@ def train_all_models(
         precision_ml_stacking = precision_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
         recall_ml_stacking = recall_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
         roc_auc_ml_stacking = roc_auc_score(y_holdout_aligned, ml_stacking_proba, multi_class='ovr', average='weighted', labels=classes)
-        logger.info(f"Holdout Multi-Level Stacking (L1:{multi_level_stacking.level1_name}, L2:{multi_level_stacking.level2_name}) -> F1: {f1_ml_stacking:.4f}, Precision: {precision_ml_stacking:.4f}, Recall: {recall_ml_stacking:.4f}, ROC-AUC: {roc_auc_ml_stacking:.4f}")
-        logger.info("Confusion Matrix for Multi-Level Stacking on holdout:")
-        logger.info(confusion_matrix(y_holdout_aligned, ml_stacking_preds))
+        model_name = f"MultiLevelStacking:{multi_level_stacking.level2_name}"
+        eval_rows.append(
+            {
+                "model": model_name,
+                "f1": float(f1_ml_stacking),
+                "precision": float(precision_ml_stacking),
+                "recall": float(recall_ml_stacking),
+                "roc_auc": float(roc_auc_ml_stacking),
+            }
+        )
+        if detailed_eval_logs:
+            logger.info(
+                f"Holdout Multi-Level Stacking (L1:{multi_level_stacking.level1_name}, "
+                f"L2:{multi_level_stacking.level2_name}) -> F1: {f1_ml_stacking:.4f}, "
+                f"Precision: {precision_ml_stacking:.4f}, Recall: {recall_ml_stacking:.4f}, "
+                f"ROC-AUC: {roc_auc_ml_stacking:.4f}"
+            )
+            logger.info("Confusion Matrix for Multi-Level Stacking on holdout:")
+            logger.info(confusion_matrix(y_holdout_aligned, ml_stacking_preds))
+
+    if not eval_rows:
+        return {
+            "currency": currency,
+            "horizon": horizon,
+            "holdout_size": int(len(y_holdout_aligned)),
+            "evaluated_models": 0,
+            "best_model": "",
+            "best_f1": 0.0,
+            "best_roc_auc": 0.0,
+            "status": "no_models_evaluated",
+            "labels_all": labels_all_str,
+            "labels_holdout": holdout_str,
+            "imbalance_all": labels_all_imb,
+            "imbalance_holdout": holdout_imb,
+            "holdout_classes": int(len(np.unique(y_holdout_aligned))),
+        }
+
+    best = max(eval_rows, key=lambda r: (r["f1"], r["roc_auc"]))
+    return {
+        "currency": currency,
+        "horizon": horizon,
+        "holdout_size": int(len(y_holdout_aligned)),
+        "evaluated_models": int(len(eval_rows)),
+        "best_model": str(best["model"]),
+        "best_f1": float(best["f1"]),
+        "best_roc_auc": float(best["roc_auc"]),
+        "status": "ok",
+        "labels_all": labels_all_str,
+        "labels_holdout": holdout_str,
+        "imbalance_all": labels_all_imb,
+        "imbalance_holdout": holdout_imb,
+        "holdout_classes": int(len(np.unique(y_holdout_aligned))),
+    }

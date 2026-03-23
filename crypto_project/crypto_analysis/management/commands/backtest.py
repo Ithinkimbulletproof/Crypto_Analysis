@@ -1,5 +1,6 @@
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from django.core.management.base import BaseCommand
 import pandas as pd
 import numpy as np
@@ -14,7 +15,12 @@ from crypto_analysis.ml_models.predictions import (
 )
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
 from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.trading.coin_filters import (
+    build_backtest_filters,
+    check_coin_signal_filter,
+)
 from crypto_analysis.trading.regime_detector import detect_regimes
+from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 
 MAKER_FEE = 0.0002        # 0.02% для лимитных ордеров (futures maker)
 TAKER_FEE = 0.00055       # 0.055% для рыночных ордеров (futures taker)
@@ -23,7 +29,7 @@ USE_MAKER_ORDERS = False  # False = Market ордера (taker), как в live_
 DEFAULT_SLIPPAGE = 0.0002  # 0.02% проскальзывание (минимальное для лимитных ордеров)
 
 DEFAULT_LOOKBACK = 48
-POSITION_SIZE_PCT = 0.03          # 3% баланса на сделку (консервативный риск-профиль)
+POSITION_SIZE_PCT = 0.05          # 5% баланса на сделку (умеренно агрессивный риск-профиль)
 MIN_ORDER_USD = 5.0               # минимум Bybit
 INITIAL_BALANCE_USD = 100.0       # стартовый депо для бэктеста
 MODEL_DIR = "models"
@@ -57,8 +63,7 @@ _bt_currencies = sorted(
     | set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
 )
 
-BACKTEST_FILTERS = {cur: {"24h": {}} for cur in _bt_currencies}
-BACKTEST_FILTERS["ADA_USDT"] = {"24h": {"min_adx": 25.0}}
+BACKTEST_FILTERS = build_backtest_filters(_bt_currencies)
 
 ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
 
@@ -100,7 +105,7 @@ from crypto_analysis.trading.grid_trading import (
     compute_grid_params,
 )
 
-BACKTEST_START_DATE = pd.Timestamp("2025-01-01").date()
+BACKTEST_START_DATE = pd.Timestamp("2024-01-01").date()
 
 
 def _normalize_unified_dataframe_dates(df: pd.DataFrame) -> pd.DataFrame:
@@ -215,6 +220,11 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
     regime_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
     conf_calibrator = ConfidenceCalibrator.build_from_csv()
+    signal_gate = SignalQualityGate.build_from_csv(
+        base_conf_floor=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H),
+        lookback_per_pair=140,
+        recency_halflife_days=21.0,
+    )
 
     max_holding_period = MAX_HOLDING_PERIODS.get(horizon, 24)
     balance = 1.0
@@ -361,6 +371,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 skip_hold += 1
                 i += 1
                 continue
+            currency_filters = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
             market_regime = str(regime_series.iloc[i]) if i < len(regime_series) else "transition"
             confidence = conf_calibrator.calibrate(currency, signal, confidence, regime=market_regime)
             if signal == "LONG" and horizon == "24h":
@@ -368,6 +379,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     0.80,
                     max(0.35, conf_long_floor * float(regime_mult.get("LONG", {}).get(market_regime, 1.0))),
                 )
+                coin_conf_floor = currency_filters.get("min_confidence_long")
+                if coin_conf_floor is not None:
+                    conf_floor = max(conf_floor, float(coin_conf_floor))
                 if confidence < conf_floor:
                     skip_hold += 1
                     i += 1
@@ -377,7 +391,21 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     0.80,
                     max(0.35, conf_short_floor * float(regime_mult.get("SHORT", {}).get(market_regime, 1.0))),
                 )
+                coin_conf_floor = currency_filters.get("min_confidence_short")
+                if coin_conf_floor is not None:
+                    conf_floor = max(conf_floor, float(coin_conf_floor))
                 if confidence < conf_floor:
+                    skip_hold += 1
+                    i += 1
+                    continue
+            if signal in ("LONG", "SHORT"):
+                allowed, _reason = signal_gate.should_take(
+                    currency=currency,
+                    signal=signal,
+                    confidence=float(confidence),
+                    regime=market_regime,
+                )
+                if not allowed:
                     skip_hold += 1
                     i += 1
                     continue
@@ -388,19 +416,17 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 continue
 
             if signal in ["LONG", "SHORT"]:
-                currency_filters = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-                allowed_hmm = currency_filters.get("hmm_states")  # None = без ограничения
-                min_adx_filter = currency_filters.get("min_adx")  # None = без ограничения
-                if allowed_hmm is not None and entry_hmm_state not in allowed_hmm:
+                adx_for_filter = None if (entry_adx is None or pd.isna(entry_adx)) else float(entry_adx)
+                passed_filter, _reason = check_coin_signal_filter(
+                    signal=signal,
+                    adx_value=adx_for_filter,
+                    hmm_state=entry_hmm_state,
+                    currency_filters=currency_filters,
+                )
+                if not passed_filter:
                     skip_hold += 1
                     i += 1
                     continue
-                if min_adx_filter is not None:
-                    adx_ok = (entry_adx is not None and not pd.isna(entry_adx) and float(entry_adx) > min_adx_filter)
-                    if not adx_ok:
-                        skip_hold += 1
-                        i += 1
-                        continue
 
             if signal in ["LONG", "SHORT"]:
                 position = signal
@@ -1164,13 +1190,78 @@ def _select_best_signal(candidates: list[dict]) -> dict | None:
     return max(candidates, key=sort_key)
 
 
+def _prepare_currency_backtest_data(currency: str, horizon: str, lookback: int, max_holding_period: int):
+    history_file = os.path.join("data_exports", f"unified_data_{currency}.csv")
+    if not os.path.exists(history_file):
+        logging.warning(f"  Файл не найден: {history_file}, пропускаем {currency}")
+        return None
+
+    history = pd.read_csv(history_file)
+    history = _normalize_unified_dataframe_dates(history)
+    if len(history) < lookback + max_holding_period:
+        logging.warning(f"  Недостаточно данных для {currency} ({len(history)} строк)")
+        return None
+
+    try:
+        models, transformers = load_model_and_transformer(currency, horizon=horizon)
+    except Exception as e:
+        logging.error(f"  Ошибка загрузки моделей {currency}: {e}")
+        return None
+
+    high_low = history["high_price"] - history["low_price"]
+    high_close = np.abs(history["high_price"] - history["close_price"].shift())
+    low_close = np.abs(history["low_price"] - history["close_price"].shift())
+    tr = pd.DataFrame({"hl": high_low, "hc": high_close, "lc": low_close}).max(axis=1)
+    atr_series = tr.rolling(14, min_periods=1).mean()
+
+    try:
+        import ta
+        adx_indicator = ta.trend.ADXIndicator(
+            history["high_price"], history["low_price"], history["close_price"], window=14
+        )
+        adx_series = adx_indicator.adx()
+    except Exception:
+        adx_series = pd.Series([30.0] * len(history))
+
+    returns_series = history["close_price"].pct_change()
+    rolling_vol_cb = returns_series.rolling(5, min_periods=1).std()
+    expanding_vol_cb = returns_series.expanding(min_periods=5).std()
+
+    logging.info(f"  Предвычисление сигналов {currency}...")
+    signals_df = precompute_signals_bulk(
+        history,
+        models,
+        transformers,
+        horizon=horizon,
+        currency=currency,
+        lookback=lookback,
+        adx_series=adx_series,
+    )
+    date_to_idx = {d: i for i, d in enumerate(history["date"])}
+    regime_series = (
+        detect_regimes(history)
+        if len(history) >= 100
+        else pd.Series(["transition"] * len(history), index=history.index)
+    )
+    return currency, {
+        "history": history,
+        "signals": signals_df,
+        "regimes": regime_series,
+        "atr": atr_series,
+        "adx": adx_series,
+        "rolling_vol": rolling_vol_cb,
+        "expanding_vol": expanding_vol_cb,
+        "date_to_idx": date_to_idx,
+    }
+
+
 # =====================================================================
 # ПОРТФЕЛЬНЫЙ БЭКТЕСТ — воспроизводит логику live_monitor:
 #   - Каждый бар: собрать сигналы со всех монет
 #   - Выбрать один лучший (strength > confidence > ADX > BTC)
 #   - Одна позиция за раз
 # =====================================================================
-def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
+def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_workers=0):
     """
     Портфельный бэктест: одна позиция за раз, выбор лучшего сигнала
     среди всех монет — как в live_monitor.
@@ -1191,6 +1282,11 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
     regime_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
     conf_calibrator = ConfidenceCalibrator.build_from_csv()
+    signal_gate = SignalQualityGate.build_from_csv(
+        base_conf_floor=min(MIN_CONFIDENCE_LONG_24H, MIN_CONFIDENCE_SHORT_24H),
+        lookback_per_pair=140,
+        recency_halflife_days=21.0,
+    )
     logging.info(
         "🧠 Adaptive(backtest): pairs=%d long_conf=%.2f short_conf=%.2f",
         len(adaptive_signal_coins),
@@ -1201,75 +1297,43 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     # ===================== Phase 1: Загрузка и предвычисление ===========
     logging.info(f"📦 Загрузка данных и моделей для {len(currencies)} монет: {currencies}")
     currency_data = {}
-
-    for currency in currencies:
-        history_file = os.path.join("data_exports", f"unified_data_{currency}.csv")
-        if not os.path.exists(history_file):
-            logging.warning(f"  Файл не найден: {history_file}, пропускаем {currency}")
-            continue
-
-        history = pd.read_csv(history_file)
-        history = _normalize_unified_dataframe_dates(history)
-
-        if len(history) < lookback + max_holding_period:
-            logging.warning(f"  Недостаточно данных для {currency} ({len(history)} строк)")
-            continue
-
-        # Модели
-        try:
-            models, transformers = load_model_and_transformer(currency, horizon=horizon)
-        except Exception as e:
-            logging.error(f"  Ошибка загрузки моделей {currency}: {e}")
-            continue
-
-        # ATR
-        high_low = history["high_price"] - history["low_price"]
-        high_close = np.abs(history["high_price"] - history["close_price"].shift())
-        low_close = np.abs(history["low_price"] - history["close_price"].shift())
-        tr = pd.DataFrame({"hl": high_low, "hc": high_close, "lc": low_close}).max(axis=1)
-        atr_series = tr.rolling(14, min_periods=1).mean()
-
-        # ADX
-        try:
-            import ta
-            adx_indicator = ta.trend.ADXIndicator(
-                history["high_price"], history["low_price"],
-                history["close_price"], window=14,
+    requested_workers = int(precompute_workers or 0)
+    if requested_workers <= 0:
+        cpu = os.cpu_count() or 2
+        workers = max(2, min(8, cpu))
+    else:
+        workers = max(1, requested_workers)
+    if workers == 1:
+        for currency in currencies:
+            prepared = _prepare_currency_backtest_data(
+                currency=currency,
+                horizon=horizon,
+                lookback=lookback,
+                max_holding_period=max_holding_period,
             )
-            adx_series = adx_indicator.adx()
-        except Exception:
-            adx_series = pd.Series([30.0] * len(history))
-
-        # Circuit breaker volatility
-        returns_series = history["close_price"].pct_change()
-        rolling_vol_cb = returns_series.rolling(5, min_periods=1).std()
-        expanding_vol_cb = returns_series.expanding(min_periods=5).std()
-
-        # Предвычисление сигналов
-        logging.info(f"  Предвычисление сигналов {currency}...")
-        t0 = time.time()
-        signals_df = precompute_signals_bulk(
-            history, models, transformers,
-            horizon=horizon, currency=currency, lookback=lookback,
-            adx_series=adx_series,
-        )
-
-        date_to_idx = {}
-        for i, d in enumerate(history["date"]):
-            date_to_idx[d] = i
-
-        regime_series = detect_regimes(history) if len(history) >= 100 else pd.Series(["transition"] * len(history), index=history.index)
-
-        currency_data[currency] = {
-            "history": history,
-            "signals": signals_df,
-            "regimes": regime_series,
-            "atr": atr_series,
-            "adx": adx_series,
-            "rolling_vol": rolling_vol_cb,
-            "expanding_vol": expanding_vol_cb,
-            "date_to_idx": date_to_idx,
-        }
+            if prepared is None:
+                continue
+            cur, payload = prepared
+            currency_data[cur] = payload
+    else:
+        logging.info("⚙️ Параллельная подготовка монет: workers=%d", workers)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(
+                    _prepare_currency_backtest_data,
+                    currency,
+                    horizon,
+                    lookback,
+                    max_holding_period,
+                )
+                for currency in currencies
+            ]
+            for fut in as_completed(futures):
+                prepared = fut.result()
+                if prepared is None:
+                    continue
+                cur, payload = prepared
+                currency_data[cur] = payload
 
     if not currency_data:
         logging.error("Нет данных ни по одной монете.")
@@ -1338,6 +1402,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
     skip_atr = 0
     skip_hold = 0
     skip_filter = 0
+    side_diag = defaultdict(int)
 
     total_iterations = len(valid_dates)
     start_time = time.time()
@@ -1496,6 +1561,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             if signal not in ("LONG", "SHORT"):
                 skip_hold += 1
                 continue
+            side_diag[f"raw_{signal.lower()}"] += 1
 
             signal_strength = row["signal_strength"]
             confidence = row["confidence"]
@@ -1505,45 +1571,69 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
             # Фильтр силы сигнала: для 24h LONG/SHORT допускаем strong+very_strong.
             if signal == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
                 skip_filter += 1
+                side_diag["drop_strength_long"] += 1
                 continue
             if signal == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
                 skip_filter += 1
+                side_diag["drop_strength_short"] += 1
                 continue
             regime_name = str(cd["regimes"].iloc[idx]) if idx < len(cd["regimes"]) else "transition"
             confidence = conf_calibrator.calibrate(currency, signal, confidence, regime=regime_name)
+            cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
             if signal == "LONG":
                 conf_floor = min(
                     0.80,
                     max(0.35, conf_long_floor * float(regime_mult.get("LONG", {}).get(regime_name, 1.0))),
                 )
+                coin_conf_floor = cf.get("min_confidence_long")
+                if coin_conf_floor is not None:
+                    conf_floor = max(conf_floor, float(coin_conf_floor))
             else:
                 conf_floor = min(
                     0.80,
                     max(0.35, conf_short_floor * float(regime_mult.get("SHORT", {}).get(regime_name, 1.0))),
                 )
+                coin_conf_floor = cf.get("min_confidence_short")
+                if coin_conf_floor is not None:
+                    conf_floor = max(conf_floor, float(coin_conf_floor))
             if signal == "LONG" and confidence < conf_floor:
                 skip_filter += 1
+                side_diag["drop_conf_long"] += 1
                 continue
             if signal == "SHORT" and confidence < conf_floor:
                 skip_filter += 1
+                side_diag["drop_conf_short"] += 1
+                continue
+            allowed, _reason = signal_gate.should_take(
+                currency=currency,
+                signal=signal,
+                confidence=float(confidence),
+                regime=regime_name,
+            )
+            if not allowed:
+                skip_filter += 1
+                side_diag[f"drop_gate_{signal.lower()}"] += 1
                 continue
             if signal_strength == "strong":
                 sig_proba = row.get("proba_long", 0) if signal == "LONG" else row.get("proba_short", 0)
                 if sig_proba < 0.28:
                     skip_filter += 1
+                    side_diag[f"drop_proba_{signal.lower()}"] += 1
                     continue
 
-            cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-            allowed_hmm = cf.get("hmm_states")
-            min_adx_f = cf.get("min_adx")
-            if allowed_hmm is not None and entry_hmm_state not in allowed_hmm:
+            adx_for_filter = None if (entry_adx is None or pd.isna(entry_adx)) else float(entry_adx)
+            passed_filter, _reason = check_coin_signal_filter(
+                signal=signal,
+                adx_value=adx_for_filter,
+                hmm_state=entry_hmm_state,
+                currency_filters=cf,
+            )
+            if not passed_filter:
                 skip_filter += 1
+                side_diag[f"drop_coin_filter_{signal.lower()}"] += 1
                 continue
-            if min_adx_f is not None:
-                if entry_adx is None or pd.isna(entry_adx) or float(entry_adx) <= min_adx_f:
-                    skip_filter += 1
-                    continue
 
+            side_diag[f"pass_filters_{signal.lower()}"] += 1
             candidates.append({
                 "currency": currency,
                 "signal": signal,
@@ -1573,6 +1663,9 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
         side_new = {"LONG": 0, "SHORT": 0}
         for c in candidates:
             if len(selected_candidates) >= MAX_NEW_ENTRIES_PER_STEP:
+                side = str(c.get("signal", "")).upper()
+                if side in ("LONG", "SHORT"):
+                    side_diag[f"drop_topn_{side.lower()}"] += 1
                 continue
             side = str(c.get("signal", "")).upper()
             if side in ("LONG", "SHORT"):
@@ -1583,9 +1676,12 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
                     opp = "SHORT" if side == "LONG" else "LONG"
                     has_opp = any(str(x.get("signal", "")).upper() == opp for x in candidates)
                     if has_opp:
+                        side_diag[f"drop_side_share_{side.lower()}"] += 1
                         continue
                 side_new[side] += 1
             selected_candidates.append(c)
+            if side in ("LONG", "SHORT"):
+                side_diag[f"selected_{side.lower()}"] += 1
         candidates = selected_candidates
 
         # Открываем по одной позиции на каждый прошедший фильтры сигнал (разные монеты)
@@ -1753,6 +1849,40 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
     if verbose:
         logging.info(f"  [verbose] Пропуски: ATR={skip_atr}, HOLD={skip_hold}, Filter={skip_filter}")
+        if side_diag:
+            logging.info(
+                "  [verbose] Стороны (raw): LONG=%s SHORT=%s",
+                side_diag.get("raw_long", 0),
+                side_diag.get("raw_short", 0),
+            )
+            logging.info(
+                "  [verbose] После фильтров: LONG=%s SHORT=%s",
+                side_diag.get("pass_filters_long", 0),
+                side_diag.get("pass_filters_short", 0),
+            )
+            logging.info(
+                "  [verbose] Выбрано в top-N: LONG=%s SHORT=%s",
+                side_diag.get("selected_long", 0),
+                side_diag.get("selected_short", 0),
+            )
+            logging.info(
+                "  [verbose] Отсев LONG: strength=%s conf=%s gate=%s coin_filter=%s topN=%s side_share=%s",
+                side_diag.get("drop_strength_long", 0),
+                side_diag.get("drop_conf_long", 0),
+                side_diag.get("drop_gate_long", 0),
+                side_diag.get("drop_coin_filter_long", 0),
+                side_diag.get("drop_topn_long", 0),
+                side_diag.get("drop_side_share_long", 0),
+            )
+            logging.info(
+                "  [verbose] Отсев SHORT: strength=%s conf=%s gate=%s coin_filter=%s topN=%s side_share=%s",
+                side_diag.get("drop_strength_short", 0),
+                side_diag.get("drop_conf_short", 0),
+                side_diag.get("drop_gate_short", 0),
+                side_diag.get("drop_coin_filter_short", 0),
+                side_diag.get("drop_topn_short", 0),
+                side_diag.get("drop_side_share_short", 0),
+            )
 
     if len(trades_df) == 0:
         logging.warning("Нет сделок для анализа")
@@ -1933,14 +2063,31 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False):
 
 
 class Command(BaseCommand):
-    help = 'Бэктест стратегии: сигнал → вход → выход по SL/TP'
+    help = 'Бэктест стратегии: сигнал -> вход -> выход по SL/TP'
 
     def add_arguments(self, parser):
         parser.add_argument('currency', nargs='?', type=str, default=None,
                             help='Конкретная монета (напр. BTC_USDT). Без аргумента — портфельный бэктест.')
         parser.add_argument('--horizon', type=str, default=None)
-        parser.add_argument('--verbose', action='store_true',
-                            help='Логировать причины пропусков')
+        parser.set_defaults(verbose=True)
+        parser.add_argument(
+            '--verbose',
+            action='store_true',
+            dest='verbose',
+            help='Подробный лог (включен по умолчанию).',
+        )
+        parser.add_argument(
+            '--no-verbose',
+            action='store_false',
+            dest='verbose',
+            help='Отключить подробный лог.',
+        )
+        parser.add_argument(
+            '--portfolio-workers',
+            type=int,
+            default=0,
+            help='Потоки для подготовки монет в портфельном бэктесте (0 = авто, по умолчанию асинхронно).',
+        )
 
     def handle(self, *args, **options):
         target_currency = options['currency']
@@ -1951,6 +2098,7 @@ class Command(BaseCommand):
                 run_portfolio_backtest(
                     lookback=DEFAULT_LOOKBACK,
                     verbose=options.get('verbose', False),
+                    precompute_workers=max(1, int(options.get('portfolio_workers', 1))),
                 )
             except Exception as e:
                 logging.error(f"Ошибка портфельного бэктеста: {e}")

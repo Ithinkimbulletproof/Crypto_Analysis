@@ -77,6 +77,7 @@ MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
 MIN_CONFIDENCE_FOR_24H = 0.35
 
 from crypto_analysis.management.commands.backtest import BACKTEST_FILTERS
+from crypto_analysis.trading.coin_filters import check_coin_signal_filter
 
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 
@@ -831,20 +832,28 @@ class Command(BaseCommand):
                     skip_reason = "монета вне adaptive SIGNAL_PAIRS"
                 else:
                     cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
-                    allowed_hmm = cf.get("hmm_states")
-                    min_adx_f = cf.get("min_adx")
-                    if allowed_hmm is not None and hmm_state not in allowed_hmm:
-                        skip_reason = f"HMM {hmm_state}"
-                    elif min_adx_f is not None and (
-                        adx_value is None or pd.isna(adx_value) or float(adx_value) <= min_adx_f
-                    ):
-                        skip_reason = f"ADX <= {min_adx_f}"
+                    adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
+                    passed_filter, filter_reason = check_coin_signal_filter(
+                        signal=signal_type,
+                        adx_value=adx_for_filter,
+                        hmm_state=hmm_state,
+                        currency_filters=cf,
+                    )
+                    if not passed_filter:
+                        skip_reason = filter_reason
                     else:
                         conf_floor = (
                             self._min_conf_long_24h
                             if signal_type == "LONG"
                             else self._min_conf_short_24h
                         )
+                        coin_conf_floor = (
+                            cf.get("min_confidence_long")
+                            if signal_type == "LONG"
+                            else cf.get("min_confidence_short")
+                        )
+                        if coin_conf_floor is not None:
+                            conf_floor = max(conf_floor, float(coin_conf_floor))
                         regime_mult = float(
                             self._regime_conf_mult.get(signal_type, {}).get(str(regime), 1.0)
                         )
