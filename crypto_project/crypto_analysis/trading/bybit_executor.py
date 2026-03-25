@@ -35,6 +35,7 @@ BYBIT_TESTNET = settings.BYBIT_TESTNET
 
 # Код ошибки Bybit: IP не совпадает с привязкой ключа (например при VPN)
 BYBIT_ERR_UNMATCHED_IP = 10010
+BYBIT_ERR_NOT_MODIFIED = 34040
 
 # Кэш рабочей сессии (после успешной проверки в make_predictions — primary или fallback)
 _cached_session = None
@@ -732,6 +733,12 @@ def update_trading_stop(
                 f"SL={sl_price}, TP={tp_price}"
             )
             return True
+        elif result.get("retCode") == BYBIT_ERR_NOT_MODIFIED:
+            logger.debug(
+                f"[BYBIT] Trading stop без изменений {symbol}: "
+                f"SL={sl_price}, TP={tp_price} (code={BYBIT_ERR_NOT_MODIFIED})"
+            )
+            return True
         else:
             logger.error(
                 f"[BYBIT] Ошибка set_trading_stop: "
@@ -739,6 +746,15 @@ def update_trading_stop(
             )
             return False
     except Exception as e:
+        # Bybit retCode=34040: стоп уже установлен на эти же значения.
+        # pybit иногда выбрасывает это как исключение InvalidRequestError.
+        err_text = str(e)
+        if f"ErrCode: {BYBIT_ERR_NOT_MODIFIED}" in err_text or "not modified" in err_text.lower():
+            logger.debug(
+                f"[BYBIT] Trading stop без изменений {symbol}: "
+                f"SL={sl_price}, TP={tp_price} (code={BYBIT_ERR_NOT_MODIFIED})"
+            )
+            return True
         logger.error(
             f"[BYBIT] Ошибка update_trading_stop({symbol}): {e}",
             exc_info=True,

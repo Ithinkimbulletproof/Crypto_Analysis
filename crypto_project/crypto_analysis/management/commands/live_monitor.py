@@ -81,7 +81,7 @@ from crypto_analysis.trading.coin_filters import check_coin_signal_filter
 
 STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
 
-POSITION_SIZE_PCT = 0.03   # 3% баланса (консервативный риск-профиль)
+POSITION_SIZE_PCT = 0.05   # 5% баланса (умеренно агрессивный риск-профиль)
 MIN_ORDER_USD = 5.0        # минимум Bybit
 MAX_NEW_ENTRIES_PER_CYCLE = 2
 SIGNAL_GATE_ENABLED = True
@@ -103,7 +103,14 @@ try:
 except Exception:
     MAX_SIDE_EXPOSURE_SHARE = 0.75
 MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
-EXCHANGE_HARD_TP_ENABLED = os.getenv("EXCHANGE_HARD_TP_ENABLED", "0").lower() in ("1", "true", "yes")
+# Гибридный режим по умолчанию:
+# - базовый TP стоит на бирже
+# - trailing подтягивает SL, не снимая TP
+# Для обратной совместимости допускаем старый флаг EXCHANGE_HARD_TP_ENABLED.
+EXCHANGE_KEEP_TP_WITH_TRAILING = os.getenv(
+    "EXCHANGE_KEEP_TP_WITH_TRAILING",
+    os.getenv("EXCHANGE_HARD_TP_ENABLED", "1"),
+).lower() in ("1", "true", "yes")
 
 ADAPTIVE_MAX_CONF_STEP = 0.03
 ADAPTIVE_DISABLE_STREAK = 2
@@ -145,7 +152,6 @@ class Command(BaseCommand):
         self._active_signal_pairs: set[str] = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
         self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_24H
         self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_24H
-        self._tp_detached_trade_ids: set[int] = set()
         self._regime_conf_mult: dict[str, dict[str, float]] = {
             "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
             "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
@@ -188,9 +194,9 @@ class Command(BaseCommand):
         logger.info(f"  Интервал: {interval}с ({interval/3600:.1f}ч) | Once: {run_once}")
         logger.info(f"  Размер ордера: {POSITION_SIZE_PCT*100:.0f}% баланса (мин ${MIN_ORDER_USD})")
         logger.info(
-            "  Deep controls: side_cap=%.0f%% | hard_tp=%s",
+            "  Deep controls: side_cap=%.0f%% | keep_tp_with_trailing=%s",
             MAX_SIDE_EXPOSURE_SHARE * 100,
-            "ON" if EXCHANGE_HARD_TP_ENABLED else "OFF (custom trailing)",
+            "ON" if EXCHANGE_KEEP_TP_WITH_TRAILING else "OFF (custom trailing only)",
         )
         logger.info(f"{'='*60}")
 
@@ -1083,7 +1089,7 @@ class Command(BaseCommand):
         order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
         logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
 
-        exchange_tp = tp_price if EXCHANGE_HARD_TP_ENABLED else None
+        exchange_tp = tp_price if EXCHANGE_KEEP_TP_WITH_TRAILING else None
         bybit_result = bybit_open_position(
             currency=currency,
             direction=signal_type,
@@ -1299,17 +1305,13 @@ class Command(BaseCommand):
 
         # Для кастомного trailing отключаем биржевой TP (один раз за запуск на сделку),
         # иначе позиция часто закрывается на TP до активации trailing.
-        if (
-            not EXCHANGE_HARD_TP_ENABLED
-            and trade.id not in self._tp_detached_trade_ids
-        ):
+        if not EXCHANGE_KEEP_TP_WITH_TRAILING:
             detached = update_trading_stop(
                 currency=currency,
                 sl_price=float(trade.sl_price),
                 tp_price=None,
             )
             if detached:
-                self._tp_detached_trade_ids.add(int(trade.id))
                 logger.info(
                     "  TRAILING MODE: TP отключен на бирже для сделки #%s %s",
                     trade.id,
@@ -1341,7 +1343,12 @@ class Command(BaseCommand):
                     should_update = new_sl < trade.sl_price
 
                 if should_update:
-                    ok = update_trading_stop(currency, sl_price=new_sl, tp_price=None)
+                    exchange_tp = (
+                        float(trade.tp_price)
+                        if EXCHANGE_KEEP_TP_WITH_TRAILING and trade.tp_price
+                        else None
+                    )
+                    ok = update_trading_stop(currency, sl_price=new_sl, tp_price=exchange_tp)
                     if ok:
                         old_sl = trade.sl_price
                         trade.sl_price = new_sl

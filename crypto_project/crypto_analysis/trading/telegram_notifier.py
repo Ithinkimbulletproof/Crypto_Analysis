@@ -13,6 +13,7 @@ Telegram-уведомления для торговой системы.
 """
 
 import logging
+import os
 from typing import Optional
 
 from django.conf import settings
@@ -34,10 +35,13 @@ async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
     from telegram import Bot
     try:
         from telegram.request import HTTPXRequest
+        connect_timeout = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT", "20.0"))
+        read_timeout = float(os.getenv("TELEGRAM_READ_TIMEOUT", "60.0"))
+        write_timeout = float(os.getenv("TELEGRAM_WRITE_TIMEOUT", "60.0"))
         request = HTTPXRequest(
-            connect_timeout=15.0,
-            read_timeout=30.0,
-            write_timeout=30.0,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            write_timeout=write_timeout,
         )
         bot = Bot(token=TELEGRAM_BOT_TOKEN, request=request)
     except ImportError:
@@ -53,11 +57,16 @@ async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
             return True
         except Exception as e:
             last_err = e
-            is_timeout = "timed out" in str(e).lower() or "TimedOut" in type(e).__name__
+            err_name = type(e).__name__.lower()
+            msg = str(e).lower()
+            is_timeout = "timeout" in err_name or "timed out" in msg
             if attempt < 2 and is_timeout:
                 await asyncio.sleep(2.0 * (attempt + 1))
                 continue
-            logger.error(f"[TG] Ошибка отправки: {e}")
+            logger.error(
+                "[TG] Ошибка отправки "
+                f"(attempt {attempt + 1}/3, timeout={is_timeout}, type={type(e).__name__}): {e}"
+            )
             return False
     return False
 

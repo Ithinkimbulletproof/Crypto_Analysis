@@ -29,7 +29,7 @@ from crypto_analysis.management.commands.backtest import (
 
 logger = logging.getLogger(__name__)
 
-POSITION_SIZE_PCT = 0.03   # 3% баланса (консервативный риск-профиль)
+POSITION_SIZE_PCT = 0.05   # 5% баланса (умеренно агрессивный риск-профиль)
 MIN_ORDER_USD = 5.0        # минимум Bybit
 MIN_PROBA_FOR_STRONG_24H = 0.28
 MIN_CONFIDENCE_LONG_24H = 0.35
@@ -40,7 +40,10 @@ try:
 except Exception:
     MAX_SIDE_EXPOSURE_SHARE = 0.75
 MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
-EXCHANGE_HARD_TP_ENABLED = os.getenv("EXCHANGE_HARD_TP_ENABLED", "0").lower() in ("1", "true", "yes")
+EXCHANGE_KEEP_TP_WITH_TRAILING = os.getenv(
+    "EXCHANGE_KEEP_TP_WITH_TRAILING",
+    os.getenv("EXCHANGE_HARD_TP_ENABLED", "1"),
+).lower() in ("1", "true", "yes")
 
 REGIME_CONF_MULT = {
     "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
@@ -1159,7 +1162,7 @@ class Command(BaseCommand):
                         currency=sig["currency"],
                         direction=sig["signal"],
                         sl_price=sig["sl_price"],
-                        tp_price=sig["tp_price"] if EXCHANGE_HARD_TP_ENABLED else None,
+                        tp_price=sig["tp_price"] if EXCHANGE_KEEP_TP_WITH_TRAILING else None,
                         order_size_usd=order_size_usd,
                         leverage=leverage,
                     )
