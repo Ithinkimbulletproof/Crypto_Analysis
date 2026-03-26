@@ -948,6 +948,31 @@ def get_coin_balance(coin: str = "BTC") -> float:
         return 0.0
 
 
+def get_coin_available_balance(coin: str = "BTC") -> float:
+    """Доступный баланс монеты (walletBalance - locked) для sell без 170131."""
+    session = get_session()
+    if not session:
+        return 0.0
+    try:
+        result = _with_retry(
+            session.get_wallet_balance,
+            accountType="UNIFIED",
+            coin=coin,
+            label=f"get_coin_available_balance({coin})",
+        )
+        if result["retCode"] != 0 or not result["result"]["list"]:
+            return 0.0
+        for c in result["result"]["list"][0].get("coin", []):
+            if c.get("coin") == coin:
+                wallet = float(c.get("walletBalance", 0) or 0)
+                locked = float(c.get("locked", 0) or 0)
+                return max(0.0, wallet - locked)
+        return 0.0
+    except Exception as e:
+        logger.error(f"[BYBIT] Ошибка get_coin_available_balance({coin}): {e}")
+        return 0.0
+
+
 def get_funding_rate(currency: str) -> float | None:
     """Получить текущий funding rate с Bybit."""
     session = get_session()
