@@ -384,11 +384,28 @@ def run_grid_cycle(
         currency=currency,
     )
 
+    # --- Существующая сетка: ВСЕГДА управляем (проверяем fills, ставим sell),
+    #     даже если фильтры сейчас не пускают открытие новой сетки.
+    data = get_grid_positions()
+    existing_grid = data.get(currency)
+
     if not gp["active"]:
         reason = gp["block_reason"]
-        data = get_grid_positions()
-        if currency in data:
-            logger.info(f"[GRID] {currency}: блок ({reason}), сетка заморожена")
+        if existing_grid:
+            spot_info = get_spot_instrument_info(session, currency)
+            if not spot_info:
+                logger.info(f"[GRID] {currency}: блок ({reason}), сетка есть, но нет spot info")
+                return {"action": "skipped", "details": f"блок: {reason}", "reserved_usd": 0.0}
+            grid_step = existing_grid.get("grid_step", (bb_upper - bb_lower) / (GRID_NUM_LEVELS + 1))
+            order_size_usd = existing_grid.get("order_size_usd", gp["order_size_usd"])
+            logger.info(f"[GRID] {currency}: блок ({reason}), но управляем существующей сеткой")
+            return _manage_existing_grid(
+                session, currency, data, existing_grid,
+                grid_step,
+                spot_info["qty_step"], spot_info["min_qty"],
+                spot_info["tick_size"], spot_info.get("min_notional", 1),
+                order_size_usd,
+            )
         return {"action": "skipped", "details": f"блок: {reason}", "reserved_usd": 0.0}
 
     order_size_usd = gp["order_size_usd"]
@@ -419,10 +436,7 @@ def run_grid_cycle(
     levels = [bb_lower + grid_step * (k + 1) for k in range(num_levels)]
     buy_levels = [lvl for lvl in levels if lvl < current_price]
 
-    data = get_grid_positions()
-    grid_info = data.get(currency)
-
-    if not grid_info:
+    if not existing_grid:
         return _open_new_grid(
             session, currency, data, buy_levels,
             grid_step, bb_lower, bb_upper,
@@ -431,7 +445,7 @@ def run_grid_cycle(
         )
 
     return _manage_existing_grid(
-        session, currency, data, grid_info,
+        session, currency, data, existing_grid,
         grid_step, qty_step, min_qty, tick_size, min_notional,
         order_size_usd,
     )
@@ -546,6 +560,16 @@ def _manage_existing_grid(
                 inventory_qty += exec_qty
                 sell_price = lvl_info["price"] + g_step
                 price_str = _format_price(sell_price, tick_size)
+                existing_sell_id = _find_existing_open_sell_order_id(open_orders, price_str)
+                if existing_sell_id:
+                    lvl_info["sell_order_id"] = existing_sell_id
+                    lvl_info["status"] = "sell_pending"
+                    logger.info(
+                        f"[GRID] {currency}: buy filled @ {lvl_info['price']:.2f}, "
+                        f"обнаружен существующий sell @ {sell_price:.2f}"
+                    )
+                    updated = True
+                    continue
                 sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
                 if not sell_qty:
                     logger.warning(
@@ -577,6 +601,16 @@ def _manage_existing_grid(
         elif status == "bought":
             sell_price = lvl_info["price"] + g_step
             price_str = _format_price(sell_price, tick_size)
+            existing_sell_id = _find_existing_open_sell_order_id(open_orders, price_str)
+            if existing_sell_id:
+                lvl_info["sell_order_id"] = existing_sell_id
+                lvl_info["status"] = "sell_pending"
+                logger.info(
+                    f"[GRID] {currency}: найден уже выставленный sell @ {sell_price:.2f} "
+                    f"для bought-уровня {lvl_info['price']:.2f}"
+                )
+                updated = True
+                continue
             sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
             if not sell_qty:
                 logger.warning(
@@ -652,8 +686,13 @@ def _manage_existing_grid(
                 if sell_result:
                     lvl_info["qty"] = sell_qty
                     lvl_info["sell_order_id"] = sell_result["order_id"]
+                    lvl_info["status"] = "sell_pending"
                 else:
-                    lvl_info["status"] = "inactive"
+                    # Сеть/API могли отвалиться в момент ответа.
+                    # Не переводим уровень в inactive: оставляем bought,
+                    # чтобы в следующем цикле снова попробовать выставить sell.
+                    lvl_info["sell_order_id"] = None
+                    lvl_info["status"] = "bought"
                 updated = True
 
     if updated:
@@ -696,6 +735,31 @@ def _check_order_filled(session, currency: str, order_id: str) -> tuple[str, flo
             return "filled", cum_exec_qty
         return "cancelled", cum_exec_qty
     return "unknown", cum_exec_qty
+
+
+def _find_existing_open_sell_order_id(open_orders: list[dict], target_price_str: str) -> str | None:
+    """Найти уже открытый Sell-ордер по цене уровня (защита от дублей после таймаутов)."""
+    if not open_orders:
+        return None
+    try:
+        target = Decimal(str(target_price_str))
+    except Exception:
+        return None
+
+    for order in open_orders:
+        side = str(order.get("side", "")).lower()
+        if side != "sell":
+            continue
+        raw_price = order.get("price") or order.get("orderPrice") or order.get("triggerPrice")
+        if raw_price in (None, ""):
+            continue
+        try:
+            order_price = Decimal(str(raw_price))
+        except Exception:
+            continue
+        if order_price == target:
+            return str(order.get("orderId") or "")
+    return None
 
 
 def _get_sell_qty_by_balance(currency: str, requested_qty: str | float, qty_step: float, min_qty: float) -> str | None:
