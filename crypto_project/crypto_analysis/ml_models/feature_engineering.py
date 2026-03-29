@@ -232,10 +232,13 @@ class FeatureEngineer:
             # Является ли выходным (суббота/воскресенье) - важный паттерн
             df['is_weekend'] = (df['day_of_week'] >= 5).astype(int)
         
-        # Только один ключевой временной паттерн: средняя доходность по часам (если достаточно данных)
-        if 'hour' in df.columns and 'close_price' in df.columns and len(df) > 168:  # Минимум неделя данных
+        # Средняя доходность по часам (causal: expanding mean, только прошлые данные)
+        if 'hour' in df.columns and 'close_price' in df.columns and len(df) > 168:
             returns = df['close_price'].pct_change()
-            df['hourly_avg_return'] = returns.groupby(df['hour']).transform('mean')
+            df['hourly_avg_return'] = (
+                returns.groupby(df['hour']).expanding().mean()
+                .reset_index(level=0, drop=True).sort_index()
+            )
         
         return df
     
@@ -400,7 +403,7 @@ class FeatureEngineer:
         numeric_columns = df.select_dtypes(include=[np.number]).columns
         for col in numeric_columns:
             if col not in ['date', 'target', 'trend_strength', 'market_regime']:
-                df[col] = df[col].fillna(df[col].median())
+                df[col] = df[col].ffill().bfill()
         
         logger.info(f"🎯 Feature Engineering завершен. Создано {len(df.columns)} признаков")
         return df

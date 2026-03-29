@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import logging
-from sklearn.model_selection import cross_val_score
+from sklearn.model_selection import cross_val_score, TimeSeriesSplit
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.calibration import CalibratedClassifierCV
@@ -133,9 +133,10 @@ class AdvancedStacking:
         
         for name, model in self.meta_models.items():
             try:
+                tscv = TimeSeriesSplit(n_splits=3)
                 scores = cross_val_score(
-                    model, X_stacking, y_true, 
-                    cv=3, scoring='f1_weighted', n_jobs=-1
+                    model, X_stacking, y_true,
+                    cv=tscv, scoring='f1_weighted', n_jobs=-1
                 )
                 mean_score = scores.mean()
                 
@@ -198,8 +199,8 @@ class AdvancedStacking:
             logger.info(f"🔧 Калибровка вероятностей для {self.best_meta_name} (method='isotonic')...")
             calibrated_model = CalibratedClassifierCV(
                 estimator=self.best_meta_model,
-                method='isotonic',  # Изменено с 'sigmoid' на 'isotonic' для лучшей калибровки
-                cv=3,
+                method='isotonic',
+                cv=TimeSeriesSplit(n_splits=3),
             )
             calibrated_model.fit(X_stacking, y_true)
             self.best_meta_model = calibrated_model

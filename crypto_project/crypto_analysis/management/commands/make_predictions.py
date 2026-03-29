@@ -58,23 +58,49 @@ ATTEMPTS_CSV = os.path.join(PREDICTIONS_DIR, "prediction_attempts.csv")
 
 
 def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_bars=36):
-    """Simulate one position through price bars until SL/TP/TIMEOUT."""
+    """Simulate one position through price bars until SL/TRAILING/TIMEOUT.
+
+    Matches backtest logic: hitting TP arms a trailing stop instead of
+    closing the position immediately.  The trailing stop is then updated
+    on each subsequent bar until it is hit or max_bars is reached.
+    """
+    from crypto_analysis.trading.strategy_utils import trailing_sl
+
+    tp_pct = abs(tp_price - entry_price) / entry_price
+    trailing_active = False
+    current_sl = sl_price
+
     for i in range(min(max_bars, len(bars_df))):
         bar = bars_df.iloc[i]
+
         if direction == "LONG":
-            if bar["low_price"] <= sl_price:
-                pnl = (sl_price - entry_price) / entry_price * 100
-                return {"outcome": "SL", "virtual_pnl": pnl, "bars_held": i + 1}
-            if bar["high_price"] >= tp_price:
-                pnl = (tp_price - entry_price) / entry_price * 100
-                return {"outcome": "TP", "virtual_pnl": pnl, "bars_held": i + 1}
+            if trailing_active:
+                current_sl = trailing_sl(
+                    "LONG", entry_price, tp_pct, bar["high_price"], current_sl,
+                )
+            if bar["low_price"] <= current_sl:
+                pnl = (current_sl - entry_price) / entry_price * 100
+                reason = "TRAILING" if trailing_active else "SL"
+                return {"outcome": reason, "virtual_pnl": pnl, "bars_held": i + 1}
+            if not trailing_active and bar["high_price"] >= tp_price:
+                trailing_active = True
+                current_sl = trailing_sl(
+                    "LONG", entry_price, tp_pct, bar["high_price"], current_sl,
+                )
         else:
-            if bar["high_price"] >= sl_price:
-                pnl = (entry_price - sl_price) / entry_price * 100
-                return {"outcome": "SL", "virtual_pnl": pnl, "bars_held": i + 1}
-            if bar["low_price"] <= tp_price:
-                pnl = (entry_price - tp_price) / entry_price * 100
-                return {"outcome": "TP", "virtual_pnl": pnl, "bars_held": i + 1}
+            if trailing_active:
+                current_sl = trailing_sl(
+                    "SHORT", entry_price, tp_pct, bar["low_price"], current_sl,
+                )
+            if bar["high_price"] >= current_sl:
+                pnl = (entry_price - current_sl) / entry_price * 100
+                reason = "TRAILING" if trailing_active else "SL"
+                return {"outcome": reason, "virtual_pnl": pnl, "bars_held": i + 1}
+            if not trailing_active and bar["low_price"] <= tp_price:
+                trailing_active = True
+                current_sl = trailing_sl(
+                    "SHORT", entry_price, tp_pct, bar["low_price"], current_sl,
+                )
 
     last_idx = min(max_bars, len(bars_df)) - 1
     if last_idx < 0:

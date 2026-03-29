@@ -143,6 +143,7 @@ def predict_regime(model, df: pd.DataFrame) -> dict:
     """
     X = _prepare_features(df)
     if len(X) == 0:
+        logging.warning("HMM predict_regime: пустые фичи (мало данных?) → fallback state=1")
         return {"state": 1, "state_proba": np.array([0.33, 0.34, 0.33])}
 
     # predict_proba через score_samples + posteriors

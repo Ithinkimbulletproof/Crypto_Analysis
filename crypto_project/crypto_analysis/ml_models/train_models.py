@@ -369,67 +369,66 @@ def train_all_models(
     feature_engineer = FeatureEngineer()
     df_enhanced = feature_engineer.engineer_features(df_processed_with_target)
     
-    y = df_enhanced["target"]
-    X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
+    y_all = df_enhanced["target"]
+    X_all = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
+    X_all.columns = X_all.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
-    X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
+    # ---------- Holdout split BEFORE feature selection (prevents leakage) ----------
+    holdout_size = max(int(0.15 * len(X_all)), 200)
+    X_train_raw = X_all.iloc[:-holdout_size]
+    X_holdout_raw = X_all.iloc[-holdout_size:]
+    y_train = y_all.iloc[:-holdout_size]
+    y_holdout = y_all.iloc[-holdout_size:]
+    logger.info(f"  Train: {len(X_train_raw)}, Holdout: {len(X_holdout_raw)}")
 
-    # Улучшенный отбор признаков для предотвращения переобучения (менее агрессивный)
-    initial_feature_count = len(X.columns)
+    # ---------- Feature selection on TRAIN only ----------
+    X_sel = X_train_raw.copy()
+    initial_feature_count = len(X_sel.columns)
     logger.info(f"🔍 Начальное количество признаков: {initial_feature_count}")
-    
-    logger.info("🔍 Удаление низковариативных признаков...")
-    X = remove_low_variance_features(X, variance_threshold=1e-6)  # Менее строгий порог
-    
-    logger.info("🔍 Удаление мультиколлинеарных признаков...")
-    X = remove_collinear_features(X, threshold=0.97, method='correlation')  # Менее строгий порог (0.97 вместо 0.95)
-    
-    logger.info("🔍 Удаление нестабильных признаков...")
-    # Пропускаем удаление нестабильных признаков, если признаков уже мало
-    if len(X.columns) > 30:
-        X = remove_unstable_features(X, y, stability_threshold=0.20, window_size=min(100, len(X) // 4))  # Менее строгий порог
-    
-    # Дополнительная фильтрация: удаление признаков с очень низкой корреляцией с целевой переменной
-    # Только если признаков все еще много
-    if len(X.columns) > 80:
-        logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
-        correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
-        low_corr_cols = correlations[correlations < 0.03].index.tolist()  # Более мягкий порог
-        if low_corr_cols and len(X.columns) - len(low_corr_cols) > 20:  # Оставляем минимум 20 признаков
-            logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
-            X = X.drop(columns=low_corr_cols)
-    
-    # Ограничение максимального количества признаков (если их слишком много)
-    max_features = 150  # Разумный лимит для tree-based моделей
-    if len(X.columns) > max_features:
-        logger.warning(f"⚠️ Слишком много признаков ({len(X.columns)}). Ограничиваем до {max_features} наиболее важных.")
-        # Используем простую корреляцию для выбора топ признаков
-        correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
-        top_features = correlations.nlargest(max_features).index.tolist()
-        X = X[top_features]
-    
-    # Проверка: если признаков слишком мало, используем исходные данные
-    if len(X.columns) < 10:
-        logger.warning(f"⚠️ После фильтрации осталось слишком мало признаков ({len(X.columns)}). Используем исходные данные без агрессивной фильтрации.")
-        # Восстанавливаем X из df_enhanced без агрессивной фильтрации
-        X = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
-        X.columns = X.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
-        # Только базовая фильтрация
-        X = remove_low_variance_features(X, variance_threshold=1e-8)
-        X = remove_collinear_features(X, threshold=0.99, method='correlation')
-        # Ограничиваем до топ признаков по корреляции
-        if len(X.columns) > max_features:
-            correlations = X.apply(lambda col: abs(col.corr(y)) if col.dtype in [np.float64, np.float32] else 0)
-            top_features = correlations.nlargest(max_features).index.tolist()
-            X = X[top_features]
 
-    logger.info(f"Размеры X после отбора признаков: {X.shape}, y: {y.shape}")
-    if len(X.columns) == 0:
+    logger.info("🔍 Удаление низковариативных признаков...")
+    X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-6)
+
+    logger.info("🔍 Удаление мультиколлинеарных признаков...")
+    X_sel = remove_collinear_features(X_sel, threshold=0.97, method='correlation')
+
+    logger.info("🔍 Удаление нестабильных признаков...")
+    if len(X_sel.columns) > 30:
+        X_sel = remove_unstable_features(X_sel, y_train, stability_threshold=0.20, window_size=min(100, len(X_sel) // 4))
+
+    if len(X_sel.columns) > 80:
+        logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
+        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+        low_corr_cols = correlations[correlations < 0.03].index.tolist()
+        if low_corr_cols and len(X_sel.columns) - len(low_corr_cols) > 20:
+            logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
+            X_sel = X_sel.drop(columns=low_corr_cols)
+
+    max_features = 150
+    if len(X_sel.columns) > max_features:
+        logger.warning(f"⚠️ Слишком много признаков ({len(X_sel.columns)}). Ограничиваем до {max_features} наиболее важных.")
+        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+        top_features = correlations.nlargest(max_features).index.tolist()
+        X_sel = X_sel[top_features]
+
+    if len(X_sel.columns) < 10:
+        logger.warning(f"⚠️ После фильтрации осталось слишком мало признаков ({len(X_sel.columns)}). Откат к базовой фильтрации.")
+        X_sel = X_train_raw.copy()
+        X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-8)
+        X_sel = remove_collinear_features(X_sel, threshold=0.99, method='correlation')
+        if len(X_sel.columns) > max_features:
+            correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+            top_features = correlations.nlargest(max_features).index.tolist()
+            X_sel = X_sel[top_features]
+
+    selected_cols = X_sel.columns.tolist()
+    logger.info(f"Размеры после отбора признаков: train={X_sel.shape}, holdout будет {len(X_holdout_raw)}×{len(selected_cols)}")
+    if len(selected_cols) == 0:
         raise ValueError("После фильтрации признаков не осталось ни одного признака! Проверьте данные и параметры фильтрации.")
 
-    holdout_size = max(int(0.15 * len(X)), 200)
-    X_train, X_holdout = X.iloc[:-holdout_size], X.iloc[-holdout_size:]
-    y_train, y_holdout = y.iloc[:-holdout_size], y.iloc[-holdout_size:]
+    # Apply same columns to holdout
+    X_train = X_sel
+    X_holdout = X_holdout_raw[selected_cols]
     
     # --- Undersampling HOLD класса для сокращения дисбаланса ---
     # Если HOLD > 50%, случайно уменьшаем его до среднего LONG+SHORT
@@ -541,7 +540,7 @@ def train_all_models(
     base_preds_holdout_aligned = [p[:min_len] for p in base_preds_holdout]
     y_holdout_aligned = y_holdout.iloc[:min_len].values
 
-    labels_all_str, labels_all_imb = _class_balance_triplet(y)
+    labels_all_str, labels_all_imb = _class_balance_triplet(y_all)
     holdout_str, holdout_imb = _class_balance_triplet(y_holdout_aligned)
     
     X_stacking = np.concatenate(base_preds_holdout_aligned, axis=1)

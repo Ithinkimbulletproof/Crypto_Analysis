@@ -3,6 +3,11 @@ Grid backtest simulation — запуск grid-стратегии на исто�
 
 Единая реализация для run_single_backtest и run_portfolio_backtest.
 Не содержит live-логики (ордера, Bybit API и т.д.).
+
+Приведено в соответствие с live (G1):
+  - buy_levels = только уровни НИЖЕ текущей цены
+  - actual_levels ограничен GRID_NUM_LEVELS
+  - stale policy: bought > GRID_STALE_HOURS → force close (убыток)
 """
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ from crypto_analysis.trading.grid_trading import (
     GRID_NUM_LEVELS,
     GRID_ORDER_SIZE_USD,
     GRID_MIN_STEP_ATR_MULT,
+    GRID_STALE_HOURS,
     compute_grid_params,
 )
 from crypto_analysis.trading.strategy_config import GRID_FEE_PER_FILL
@@ -35,6 +41,8 @@ class GridBacktestResult:
     bars_active: int = 0
     size_sum: float = 0.0
     fills_sum: int = 0
+    stale_count: int = 0
+    stale_loss: float = 0.0
 
 
 def simulate_grid_on_history(
@@ -49,17 +57,10 @@ def simulate_grid_on_history(
     """
     Прогнать grid-стратегию по историческим барам.
 
-    Args:
-        history: DataFrame с колонками close_price, high_price, low_price, date.
-        signals_df: DataFrame с колонками signal, signal_strength, hmm_state.
-        adx_series: pd.Series с ADX значениями (того же индекса что и history).
-        currency: код пары, например "BTC_USDT".
-        start_index: с какого бара начинать симуляцию (обычно lookback).
-        signal_pairs: множество пар, для которых учитывается ML-сигнал.
-        collect_trades: собирать ли список отдельных сделок.
-
-    Returns:
-        GridBacktestResult со статистикой.
+    Логика приведена в соответствие с live run_grid_cycle:
+      - Уровни только НИЖЕ текущей цены (buy-side)
+      - Число уровней ограничено GRID_NUM_LEVELS
+      - Stale policy: bought fill старше GRID_STALE_HOURS закрывается по текущей цене
     """
     result = GridBacktestResult()
 
@@ -79,6 +80,7 @@ def simulate_grid_on_history(
 
     grid_active = False
     grid_levels: list[float] = []
+    # fills: {level: {"filled": bool, "buy_price": float, "bought_bar": int}}
     grid_fills: dict[float, dict] = {}
     grid_step = 0.0
 
@@ -130,9 +132,12 @@ def simulate_grid_on_history(
                 )
                 grid_step = max(bb_step, min_step)
                 actual_levels = max(2, int((bbu - bbl) / grid_step) - 1)
-                grid_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
+                actual_levels = min(actual_levels, GRID_NUM_LEVELS)
+                all_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
+                grid_levels = [lvl for lvl in all_levels if lvl < c_close]
                 grid_fills = {
-                    lvl: {"filled": False, "buy_price": 0.0} for lvl in grid_levels
+                    lvl: {"filled": False, "buy_price": 0.0, "bought_bar": 0}
+                    for lvl in grid_levels
                 }
 
             g_order_size = gp["order_size_usd"]
@@ -141,27 +146,57 @@ def simulate_grid_on_history(
             result.fills_sum += g_max_fills
 
             open_count = sum(1 for v in grid_fills.values() if v["filled"])
+
+            # --- Stale policy: force close fills held > GRID_STALE_HOURS bars ---
+            for lvl in grid_levels:
+                if not grid_fills[lvl]["filled"]:
+                    continue
+                bars_held = gi - grid_fills[lvl]["bought_bar"]
+                if bars_held >= GRID_STALE_HOURS:
+                    buy_price = grid_fills[lvl]["buy_price"]
+                    pnl = ((c_close - buy_price) / buy_price) * g_order_size
+                    fee_cost = GRID_FEE_PER_FILL * g_order_size
+                    pnl -= fee_cost
+                    result.total_pnl += pnl
+                    result.fee_total += fee_cost
+                    result.stale_count += 1
+                    result.stale_loss += pnl
+                    if collect_trades:
+                        result.trades.append({
+                            "time": history["date"].iloc[gi],
+                            "level": lvl,
+                            "pnl": pnl,
+                            "reason": "stale",
+                        })
+                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0}
+                    open_count -= 1
+
+            # --- Normal grid logic: buy at level, sell at level + step ---
             for lvl in grid_levels:
                 if not grid_fills[lvl]["filled"] and c_low <= lvl:
                     if open_count < g_max_fills:
-                        grid_fills[lvl] = {"filled": True, "buy_price": lvl}
+                        grid_fills[lvl] = {
+                            "filled": True,
+                            "buy_price": lvl,
+                            "bought_bar": gi,
+                        }
                         open_count += 1
                 elif grid_fills[lvl]["filled"] and c_high >= lvl + grid_step:
                     buy_price = grid_fills[lvl]["buy_price"]
                     pnl = (grid_step / buy_price) * g_order_size
                     fee_cost = GRID_FEE_PER_FILL * g_order_size
                     pnl -= fee_cost
-                    if pnl > 0:
-                        result.total_pnl += pnl
-                        result.trade_count += 1
-                        result.fee_total += fee_cost
-                        if collect_trades:
-                            result.trades.append({
-                                "time": history["date"].iloc[gi],
-                                "level": lvl,
-                                "pnl": pnl,
-                            })
-                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0}
+                    result.total_pnl += pnl
+                    result.trade_count += 1
+                    result.fee_total += fee_cost
+                    if collect_trades:
+                        result.trades.append({
+                            "time": history["date"].iloc[gi],
+                            "level": lvl,
+                            "pnl": pnl,
+                            "reason": "tp",
+                        })
+                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0}
                     open_count -= 1
         else:
             br = gp["block_reason"]

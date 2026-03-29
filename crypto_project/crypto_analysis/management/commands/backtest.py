@@ -68,8 +68,6 @@ BACKTEST_FILTERS = build_backtest_filters(_bt_currencies)
 
 ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
 
-GRID_ENABLED = True
-
 BACKTEST_START_DATE = pd.Timestamp("2024-01-01").date()
 
 
@@ -195,6 +193,18 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     )
     precomp_elapsed = time.time() - precomp_start
     logging.info(f"  Предвычисление завершено за {precomp_elapsed:.1f}с")
+
+    if "hmm_state" in signals_df.columns:
+        _hmm_col = signals_df["hmm_state"].iloc[lookback:]
+        _hmm_vc = _hmm_col.value_counts().sort_index()
+        _state_names = {-1: "N/A", 0: "low-vol", 1: "medium-vol", 2: "high-vol"}
+        _total_bars = len(_hmm_col)
+        _parts = [f"{_state_names.get(int(s), s)}={int(c)}({c/_total_bars*100:.1f}%)" for s, c in _hmm_vc.items()]
+        logging.info(f"  HMM баров: {', '.join(_parts)}")
+        _blocked = int(_hmm_vc.get(0, 0)) + int(_hmm_vc.get(2, 0))
+        logging.info(f"  HMM блокирует сигналы: {_blocked}/{_total_bars} баров ({_blocked/_total_bars*100:.1f}%)")
+        if _hmm_vc.nunique() == 1 or (len(_hmm_vc) == 1):
+            logging.warning("  ⚠ HMM SILENT FAILURE: все бары в одном состоянии!")
 
     total_iterations = len(history) - lookback - max_holding_period
     start_time = time.time()
@@ -481,7 +491,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
 
     if position is not None:
         exit_idx = entry_idx + 1
-        exit_reason = "TIME"
+        exit_reason = "TIMEOUT"
         exit_price = None
         
         while exit_idx < len(history):
@@ -583,23 +593,24 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     grid_size_sum = 0.0
     grid_fills_sum = 0
 
-    if GRID_ENABLED:
-        from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
-        gr = simulate_grid_on_history(
-            history=history,
-            signals_df=signals_df,
-            adx_series=adx_series,
-            currency=currency,
-            start_index=lookback,
-            signal_pairs=set(django_settings.SIGNAL_PAIRS_UNDERSCORE),
-        )
-        grid_trades = gr.trades
-        grid_total_pnl = gr.total_pnl
-        grid_fee_total = gr.fee_total
-        grid_block_counts = gr.block_counts
-        grid_bars_active = gr.bars_active
-        grid_size_sum = gr.size_sum
-        grid_fills_sum = gr.fills_sum
+    from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+    gr = simulate_grid_on_history(
+        history=history,
+        signals_df=signals_df,
+        adx_series=adx_series,
+        currency=currency,
+        start_index=lookback,
+        signal_pairs=set(django_settings.SIGNAL_PAIRS_UNDERSCORE),
+    )
+    grid_trades = gr.trades
+    grid_total_pnl = gr.total_pnl
+    grid_fee_total = gr.fee_total
+    grid_block_counts = gr.block_counts
+    grid_bars_active = gr.bars_active
+    grid_size_sum = gr.size_sum
+    grid_fills_sum = gr.fills_sum
+    grid_stale_count = gr.stale_count
+    grid_stale_loss = gr.stale_loss
 
     # --- Статистика ---
     trades_df = pd.DataFrame(trades)
@@ -793,26 +804,25 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ {currency} ({horizon})")
     logging.info(f"{'='*50}")
     logging.info(f"  Сигнальная стратегия PnL: {signal_pnl:+.2f}%")
-    if GRID_ENABLED:
-        logging.info(f"  Grid Trading v4 (ML-enhanced):")
-        logging.info(f"    PnL:            {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
-        if grid_fee_total > 0:
-            logging.info(f"    Комиссии:       {-grid_fee_total:+.4f} USD (по {GRID_FEE_PER_FILL*100:.2f}% за круг)")
-        total_grid_bars = len(history) - lookback
-        logging.info(f"    Баров активен:  {grid_bars_active} / {total_grid_bars} ({grid_bars_active/max(1,total_grid_bars)*100:.1f}%)")
-        logging.info(f"    Блокировки:")
-        logging.info(f"      HMM != 0:     {grid_block_counts['hmm']}")
-        logging.info(f"      BB узкий:     {grid_block_counts['bb_narrow']}")
-        logging.info(f"      ADX > порог:  {grid_block_counts['adx']}  ← NEW")
-        logging.info(f"      ML сигнал:    {grid_block_counts['ml_signal']}  ← NEW")
-        if grid_bars_active > 0:
-            avg_size = grid_size_sum / grid_bars_active
-            avg_fills = grid_fills_sum / grid_bars_active
-            logging.info(f"    Адаптивные параметры (средние за активные бары):")
-            logging.info(f"      Order size:   ${avg_size:.2f}")
-            logging.info(f"      Max fills:    {avg_fills:.1f}")
-    else:
-        logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
+    logging.info(f"  Grid Trading v4 (ML-enhanced):")
+    logging.info(f"    PnL:            {grid_total_pnl:+.4f} USD ({len(grid_trades)} fill-ов)")
+    if grid_fee_total > 0:
+        logging.info(f"    Комиссии:       {-grid_fee_total:+.4f} USD (по {GRID_FEE_PER_FILL*100:.2f}% за круг)")
+    total_grid_bars = len(history) - lookback
+    logging.info(f"    Баров активен:  {grid_bars_active} / {total_grid_bars} ({grid_bars_active/max(1,total_grid_bars)*100:.1f}%)")
+    logging.info(f"    Блокировки:")
+    logging.info(f"      HMM != 0:     {grid_block_counts['hmm']}")
+    logging.info(f"      BB узкий:     {grid_block_counts['bb_narrow']}")
+    logging.info(f"      ADX > порог:  {grid_block_counts['adx']}  ← NEW")
+    logging.info(f"      ML сигнал:    {grid_block_counts['ml_signal']}  ← NEW")
+    if grid_stale_count > 0:
+        logging.info(f"    Stale closes:   {grid_stale_count} (PnL={grid_stale_loss:+.4f} USD)")
+    if grid_bars_active > 0:
+        avg_size = grid_size_sum / grid_bars_active
+        avg_fills = grid_fills_sum / grid_bars_active
+        logging.info(f"    Адаптивные параметры (средние за активные бары):")
+        logging.info(f"      Order size:   ${avg_size:.2f}")
+        logging.info(f"      Max fills:    {avg_fills:.1f}")
     logging.info(f"  Доп. доход:                {grid_total_pnl:+.4f} USD")
     logging.info(f"{'='*50}")
 
@@ -1060,6 +1070,15 @@ def _prepare_currency_backtest_data(currency: str, horizon: str, lookback: int, 
         lookback=lookback,
         adx_series=adx_series,
     )
+
+    if "hmm_state" in signals_df.columns:
+        _hc = signals_df["hmm_state"].iloc[lookback:]
+        _vc = _hc.value_counts().sort_index()
+        _sn = {-1: "N/A", 0: "low", 1: "med", 2: "high"}
+        _tb = len(_hc)
+        _ps = [f"{_sn.get(int(s), s)}={int(c)}({c/_tb*100:.0f}%)" for s, c in _vc.items()]
+        logging.info(f"    {currency} HMM: {', '.join(_ps)}")
+
     date_to_idx = {d: i for i, d in enumerate(history["date"])}
     regime_series = (
         detect_regimes(history)
@@ -1565,37 +1584,39 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
     port_grid_bars_active = 0
     port_grid_size_sum = 0.0
     port_grid_fills_sum = 0
+    port_grid_stale_count = 0
+    port_grid_stale_loss = 0.0
     _grid_coins = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
-    if GRID_ENABLED:
-        from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
-        _signal_pairs = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+    from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+    _signal_pairs = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
 
-        for cur, cd in currency_data.items():
-            if cur not in _grid_coins:
-                continue
+    for cur, cd in currency_data.items():
+        if cur not in _grid_coins:
+            continue
 
-            gr = simulate_grid_on_history(
-                history=cd["history"],
-                signals_df=cd["signals"],
-                adx_series=cd["adx"],
-                currency=cur,
-                start_index=0,
-                signal_pairs=_signal_pairs,
-                collect_trades=False,
-            )
+        gr = simulate_grid_on_history(
+            history=cd["history"],
+            signals_df=cd["signals"],
+            adx_series=cd["adx"],
+            currency=cur,
+            start_index=0,
+            signal_pairs=_signal_pairs,
+            collect_trades=False,
+        )
 
-            port_grid_total += gr.total_pnl
-            port_grid_count += gr.trade_count
-            port_grid_fee_total += gr.fee_total
-            port_grid_bars_active += gr.bars_active
-            port_grid_size_sum += gr.size_sum
-            port_grid_fills_sum += gr.fills_sum
-            for k, v in gr.block_counts.items():
-                port_grid_block_counts[k] = port_grid_block_counts.get(k, 0) + v
+        port_grid_total += gr.total_pnl
+        port_grid_count += gr.trade_count
+        port_grid_fee_total += gr.fee_total
+        port_grid_bars_active += gr.bars_active
+        port_grid_size_sum += gr.size_sum
+        port_grid_fills_sum += gr.fills_sum
+        port_grid_stale_count += gr.stale_count
+        port_grid_stale_loss += gr.stale_loss
+        for k, v in gr.block_counts.items():
+            port_grid_block_counts[k] = port_grid_block_counts.get(k, 0) + v
 
-            if gr.total_pnl > 0:
-                grid_by_currency[cur] = gr.total_pnl
+        grid_by_currency[cur] = gr.total_pnl
 
     # ===================== Phase 4: Статистика ==========================
     trades_df = pd.DataFrame(trades)
@@ -1783,25 +1804,24 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
     logging.info(f"💰 ПАРАЛЛЕЛЬНЫЕ СТРАТЕГИИ (портфель)")
     logging.info(f"{'='*60}")
     logging.info(f"  Сигнальная стратегия PnL: {total_return:+.2f}%")
-    if GRID_ENABLED:
-        logging.info(f"  Grid Trading v4 (ML-enhanced):")
-        logging.info(f"    PnL:            {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
-        if port_grid_fee_total > 0:
-            logging.info(f"    Комиссии:       {-port_grid_fee_total:+.4f} USD (по {GRID_FEE_PER_FILL*100:.2f}% за круг)")
-        logging.info(f"    Баров активен:  {port_grid_bars_active}")
-        logging.info(f"    Блокировки (все монеты суммарно):")
-        logging.info(f"      HMM != 0:     {port_grid_block_counts['hmm']}")
-        logging.info(f"      BB узкий:     {port_grid_block_counts['bb_narrow']}")
-        logging.info(f"      ADX > порог:  {port_grid_block_counts['adx']}  ← NEW")
-        logging.info(f"      ML сигнал:    {port_grid_block_counts['ml_signal']}  ← NEW")
-        if port_grid_bars_active > 0:
-            avg_size = port_grid_size_sum / port_grid_bars_active
-            avg_fills = port_grid_fills_sum / port_grid_bars_active
-            logging.info(f"    Адаптивные параметры (средние за активные бары):")
-            logging.info(f"      Order size:   ${avg_size:.2f}")
-            logging.info(f"      Max fills:    {avg_fills:.1f}")
-    else:
-        logging.info(f"  Grid Trading:             ОТКЛЮЧЁН")
+    logging.info(f"  Grid Trading v4 (ML-enhanced):")
+    logging.info(f"    PnL:            {port_grid_total:+.4f} USD ({port_grid_count} fill-ов)")
+    if port_grid_fee_total > 0:
+        logging.info(f"    Комиссии:       {-port_grid_fee_total:+.4f} USD (по {GRID_FEE_PER_FILL*100:.2f}% за круг)")
+    logging.info(f"    Баров активен:  {port_grid_bars_active}")
+    logging.info(f"    Блокировки (все монеты суммарно):")
+    logging.info(f"      HMM != 0:     {port_grid_block_counts['hmm']}")
+    logging.info(f"      BB узкий:     {port_grid_block_counts['bb_narrow']}")
+    logging.info(f"      ADX > порог:  {port_grid_block_counts['adx']}  ← NEW")
+    logging.info(f"      ML сигнал:    {port_grid_block_counts['ml_signal']}  ← NEW")
+    if port_grid_stale_count > 0:
+        logging.info(f"    Stale closes:   {port_grid_stale_count} (PnL={port_grid_stale_loss:+.4f} USD)")
+    if port_grid_bars_active > 0:
+        avg_size = port_grid_size_sum / port_grid_bars_active
+        avg_fills = port_grid_fills_sum / port_grid_bars_active
+        logging.info(f"    Адаптивные параметры (средние за активные бары):")
+        logging.info(f"      Order size:   ${avg_size:.2f}")
+        logging.info(f"      Max fills:    {avg_fills:.1f}")
     logging.info(f"  Доп. доход:                {port_grid_total:+.4f} USD")
 
     logging.info(f"\n{'─'*60}")
@@ -1810,8 +1830,6 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
     logging.info(f"  {'─'*26}")
     for cur in sorted(currency_data.keys()):
         g_pnl = grid_by_currency.get(cur, 0.0)
-        if g_pnl == 0:
-            continue
         logging.info(f"  {cur:<14} {g_pnl:>+10.2f}")
     logging.info(f"{'='*60}")
 

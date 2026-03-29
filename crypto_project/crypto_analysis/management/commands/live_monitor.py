@@ -80,6 +80,8 @@ from crypto_analysis.trading.strategy_config import (
     FUNDING_RATE_DEFAULT,
     FUNDING_INTERVAL_HOURS,
     EXCHANGE_KEEP_TP_WITH_TRAILING,
+    SIGNAL_ENABLED_LIVE,
+    GRID_ENABLED_LIVE,
     DATA_DIR,
 )
 from crypto_analysis.trading.strategy_utils import trailing_sl
@@ -93,7 +95,8 @@ DEFAULT_INTERVAL = 15 * 60
 INTERVAL_WITH_POSITION_SEC = 15 * 60
 
 MIN_STRENGTH_FOR_24H = MIN_STRENGTH_FOR_LONG_24H
-MIN_CONFIDENCE_FOR_24H = MIN_CONFIDENCE_LONG_24H
+MIN_CONFIDENCE_FOR_LONG_24H_FLOOR = MIN_CONFIDENCE_LONG_24H
+MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR = MIN_CONFIDENCE_SHORT_24H
 
 SIGNAL_GATE_ENABLED = True
 ADAPTIVE_RUNTIME_ENABLED = True
@@ -135,8 +138,8 @@ class Command(BaseCommand):
         self._signal_gate: SignalQualityGate | None = None
         self._confidence_calibrator: ConfidenceCalibrator | None = None
         self._active_signal_pairs: set[str] = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
-        self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_24H
-        self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_24H
+        self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_LONG_24H_FLOOR
+        self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR
         self._regime_conf_mult: dict[str, dict[str, float]] = dict(REGIME_CONF_MULT)
 
     def add_arguments(self, parser):
@@ -336,8 +339,8 @@ class Command(BaseCommand):
 
         runtime_cfg = self._build_adaptive_runtime_config(base_pairs, previous_cfg)
         self._active_signal_pairs = set(runtime_cfg.get("active_pairs", sorted(base_pairs)))
-        self._min_conf_long_24h = float(runtime_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_FOR_24H))
-        self._min_conf_short_24h = float(runtime_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_FOR_24H))
+        self._min_conf_long_24h = float(runtime_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_FOR_LONG_24H_FLOOR))
+        self._min_conf_short_24h = float(runtime_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR))
         self._regime_conf_mult = runtime_cfg.get("regime_conf_mult", self._regime_conf_mult)
 
         try:
@@ -378,8 +381,8 @@ class Command(BaseCommand):
                 "rows_used": 0,
                 "active_pairs": sorted(base_pairs),
                 "disabled_pairs": [],
-                "min_conf_long_24h": float(MIN_CONFIDENCE_FOR_24H),
-                "min_conf_short_24h": float(MIN_CONFIDENCE_FOR_24H),
+                "min_conf_long_24h": float(MIN_CONFIDENCE_FOR_LONG_24H_FLOOR),
+                "min_conf_short_24h": float(MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR),
                 "regime_conf_mult": self._regime_conf_mult,
                 "pair_states": {},
                 "reason": "adaptive_disabled",
@@ -389,7 +392,7 @@ class Command(BaseCommand):
             base_pairs=base_pairs,
             previous_cfg=previous_cfg,
             attempts_csv=Path("predictions") / "prediction_attempts.csv",
-            base_conf=float(MIN_CONFIDENCE_FOR_24H),
+            base_conf=float(MIN_CONFIDENCE_FOR_LONG_24H_FLOOR),
             max_conf=0.75,
             max_conf_step=ADAPTIVE_MAX_CONF_STEP,
             disable_streak_need=ADAPTIVE_DISABLE_STREAK,
@@ -413,8 +416,8 @@ class Command(BaseCommand):
             "🧠 <b>Adaptive-конфиг обновлён при старте</b>\n\n"
             f"📡 Активных пар: {active_count}\n"
             f"🚫 Отключены: {disabled_text}\n"
-            f"🎯 MIN_CONF LONG: {float(runtime_cfg.get('min_conf_long_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
-            f"🎯 MIN_CONF SHORT: {float(runtime_cfg.get('min_conf_short_24h', MIN_CONFIDENCE_FOR_24H)):.2f}\n"
+            f"🎯 MIN_CONF LONG: {float(runtime_cfg.get('min_conf_long_24h', MIN_CONFIDENCE_FOR_LONG_24H_FLOOR)):.2f}\n"
+            f"🎯 MIN_CONF SHORT: {float(runtime_cfg.get('min_conf_short_24h', MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR)):.2f}\n"
             f"📊 Строк истории: {int(runtime_cfg.get('rows_used', 0))}"
         )
         tg.send_message(msg)
@@ -523,7 +526,11 @@ class Command(BaseCommand):
 
                 self._known_regimes[currency] = current_regime
 
-                if not self._trading_paused and currency not in open_currencies:
+                if (
+                    SIGNAL_ENABLED_LIVE
+                    and not self._trading_paused
+                    and currency not in open_currencies
+                ):
                     window = df.tail(DEFAULT_LOOKBACK).copy()
                     candidate, attempt_row = self._evaluate_signal(
                         currency=currency,
@@ -593,74 +600,75 @@ class Command(BaseCommand):
                 if opened_count:
                     logger.info(f"  📈 Открыто {opened_count} новых позиций")
 
-        try:
-            _fresh_open = get_open_trades()
-            dir_currencies = {t.currency for t in _fresh_open}
-            bg_currencies = [c for c in currencies if c not in dir_currencies]
+        if GRID_ENABLED_LIVE:
+            try:
+                _fresh_open = get_open_trades()
+                dir_currencies = {t.currency for t in _fresh_open}
+                bg_currencies = [c for c in currencies if c not in dir_currencies]
 
-            if not bg_currencies:
-                logger.info(
-                    f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — "
-                    f"фон пропущен"
-                )
-            else:
-                bal_info = check_balance()
-                wallet = (
-                    bal_info.get("usdt_wallet", bal_info.get("total", 0))
-                    if bal_info else 0
-                )
-                avail = (
-                    bal_info.get("usdt_available", bal_info.get("available", 0))
-                    if bal_info else 0
-                )
-                signal_reserve_usd = max(MIN_ORDER_USD, float(wallet) * SIGNAL_CAPITAL_RESERVE_PCT)
-                grid_cap_usd = float(wallet) * GRID_NEW_ORDERS_CAP_PCT
-                grid_new_budget_remaining = max(0.0, min(float(avail) - signal_reserve_usd, grid_cap_usd))
+                if not bg_currencies:
+                    logger.info(
+                        f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — "
+                        f"фон пропущен"
+                    )
+                else:
+                    bal_info = check_balance()
+                    wallet = (
+                        bal_info.get("usdt_wallet", bal_info.get("total", 0))
+                        if bal_info else 0
+                    )
+                    avail = (
+                        bal_info.get("usdt_available", bal_info.get("available", 0))
+                        if bal_info else 0
+                    )
+                    signal_reserve_usd = max(MIN_ORDER_USD, float(wallet) * SIGNAL_CAPITAL_RESERVE_PCT)
+                    grid_cap_usd = float(wallet) * GRID_NEW_ORDERS_CAP_PCT
+                    grid_new_budget_remaining = max(0.0, min(float(avail) - signal_reserve_usd, grid_cap_usd))
 
-                logger.info(
-                    "  [GRID] Бюджет новых сеток: $%.2f (avail=$%.2f, reserve_signals=$%.2f)",
-                    grid_new_budget_remaining,
-                    float(avail),
-                    float(signal_reserve_usd),
-                )
-                logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
-                for currency in bg_currencies:
-                    try:
-                        df = pd.read_csv(
-                            os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
-                        )
-                        if np.issubdtype(df["date"].dtype, np.number):
-                            df["date"] = pd.to_datetime(df["date"], unit="s")
-                        else:
-                            df["date"] = pd.to_datetime(df["date"])
-
-                        gr_result = run_grid_cycle(
-                            currency,
-                            df,
-                            dir_currencies,
-                            max_new_grid_usdt=grid_new_budget_remaining,
-                        )
-                        if gr_result["action"] in ("opened", "managed"):
-                            logger.info(
-                                f"  [GRID] {currency}: {gr_result['action']} "
-                                f"— {gr_result['details']}"
+                    logger.info(
+                        "  [GRID] Бюджет новых сеток: $%.2f (avail=$%.2f, reserve_signals=$%.2f)",
+                        grid_new_budget_remaining,
+                        float(avail),
+                        float(signal_reserve_usd),
+                    )
+                    logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
+                    for currency in bg_currencies:
+                        try:
+                            df = pd.read_csv(
+                                os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
                             )
+                            if np.issubdtype(df["date"].dtype, np.number):
+                                df["date"] = pd.to_datetime(df["date"], unit="s")
+                            else:
+                                df["date"] = pd.to_datetime(df["date"])
+
+                            gr_result = run_grid_cycle(
+                                currency,
+                                df,
+                                dir_currencies,
+                                max_new_grid_usdt=grid_new_budget_remaining,
+                            )
+                            if gr_result["action"] in ("opened", "managed"):
+                                logger.info(
+                                    f"  [GRID] {currency}: {gr_result['action']} "
+                                    f"— {gr_result['details']}"
+                                )
+                                if gr_result["action"] == "opened":
+                                    reserved = float(gr_result.get("reserved_usd", 0) or 0)
+                                    grid_new_budget_remaining = max(0.0, grid_new_budget_remaining - reserved)
+                            elif gr_result["action"] == "skipped":
+                                logger.info(
+                                    f"  [GRID] {currency}: пропуск — {gr_result['details']}"
+                                )
                             if gr_result["action"] == "opened":
-                                reserved = float(gr_result.get("reserved_usd", 0) or 0)
-                                grid_new_budget_remaining = max(0.0, grid_new_budget_remaining - reserved)
-                        elif gr_result["action"] == "skipped":
-                            logger.info(
-                                f"  [GRID] {currency}: пропуск — {gr_result['details']}"
-                            )
-                        if gr_result["action"] == "opened":
-                            tg.notify_background_strategy(
-                                "Grid открыт",
-                                f"Пара: {currency}\n{gr_result['details']}",
-                            )
-                    except Exception as e:
-                        logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"  [BG] Ошибка фоновой стратегии: {e}", exc_info=True)
+                                tg.notify_background_strategy(
+                                    "Grid открыт",
+                                    f"Пара: {currency}\n{gr_result['details']}",
+                                )
+                        except Exception as e:
+                            logger.error(f"  [GRID] {currency}: {e}", exc_info=True)
+            except Exception as e:
+                logger.error(f"  [BG] Ошибка фоновой стратегии: {e}", exc_info=True)
 
         if os.path.exists(STOP_FILE):
             try:
@@ -709,6 +717,9 @@ class Command(BaseCommand):
         Возвращает dict с данными лучшего кандидата или None, если сигнала нет.
         Проверка открытых позиций выполняется в _run_cycle (один раз перед циклом).
         """
+        if not SIGNAL_ENABLED_LIVE:
+            return None, None
+
         best_candidate = None
         attempt_row = None
 
@@ -846,7 +857,12 @@ class Command(BaseCommand):
                         regime_mult = float(
                             self._regime_conf_mult.get(signal_type, {}).get(str(regime), 1.0)
                         )
-                        conf_floor = min(0.80, max(MIN_CONFIDENCE_FOR_24H, conf_floor * regime_mult))
+                        _min_conf_floor = (
+                            MIN_CONFIDENCE_FOR_LONG_24H_FLOOR
+                            if signal_type == "LONG"
+                            else MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR
+                        )
+                        conf_floor = min(0.80, max(_min_conf_floor, conf_floor * regime_mult))
                         if confidence < conf_floor:
                             skip_reason = f"confidence < {conf_floor:.2f}"
                         elif self._signal_gate is not None:

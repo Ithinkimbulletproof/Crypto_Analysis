@@ -429,7 +429,7 @@ def save_csv_files_by_currency(as_of_date=None):
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     for col in numeric_cols:
         df[col] = df[col].replace([np.inf, -np.inf], np.nan)
-        df[col] = df[col].fillna(df[col].median())
+        df[col] = df[col].ffill().bfill()
 
     save_path = os.path.join(os.getcwd(), "data_exports")
     os.makedirs(save_path, exist_ok=True)

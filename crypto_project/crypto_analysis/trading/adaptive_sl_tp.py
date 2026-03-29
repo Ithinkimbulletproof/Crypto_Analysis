@@ -108,21 +108,12 @@ def compute_adaptive_sl_tp(
     """
     config = get_or_create_config(currency, horizon, signal_strength)
 
-    # SL/TP на основе ATR
+    # SL/TP на основе ATR (идентично логике бэктеста)
     sl_from_atr = (current_atr * config.sl_multiplier) / current_price
     tp_from_atr = (current_atr * config.tp_multiplier) / current_price
 
-    # Применяем границы безопасности
-    sl_pct = max(config.sl_min, min(config.sl_max, sl_from_atr))
-    tp_pct = max(config.tp_min, min(config.tp_max, tp_from_atr))
-
-    # Blend: 70% ATR-based, 30% из конфигурации (для плавности)
-    sl_final = 0.7 * sl_pct + 0.3 * config.sl_percent
-    tp_final = 0.7 * tp_pct + 0.3 * config.tp_percent
-
-    # Финальное клиппирование
-    sl_final = max(config.sl_min, min(config.sl_max, sl_final))
-    tp_final = max(config.tp_min, min(config.tp_max, tp_final))
+    sl_final = max(config.sl_min, min(config.sl_max, sl_from_atr))
+    tp_final = max(config.tp_min, min(config.tp_max, tp_from_atr))
 
     return {
         "sl_percent": sl_final,
@@ -251,7 +242,6 @@ def optimize_sl_tp(
 
     for sl_m in sl_range:
         for tp_m in tp_range:
-            # TP множитель не должен быть больше SL множителя (иначе risk/reward плохой)
             if tp_m > sl_m * 1.5:
                 continue
 

@@ -26,6 +26,24 @@ GRID_FEE_PER_FILL = SPOT_MAKER_FEE * 2  # buy + sell round trip
 
 DEFAULT_SLIPPAGE = 0.0002  # 0.02% расчётное проскальзывание
 
+# =====================================================================
+# Включение / отключение стратегий (live)
+# Бэктест всегда прогоняет обе стратегии.
+# Переменные окружения: SIGNAL_ENABLED_LIVE, GRID_ENABLED_LIVE
+#   — "1"/"true"/"yes"/"on" или "0"/"false"/"no"/"off"
+# =====================================================================
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+SIGNAL_ENABLED_LIVE = _env_bool("SIGNAL_ENABLED_LIVE", False)   # сигнальная стратегия (ML-driven futures)
+GRID_ENABLED_LIVE = _env_bool("GRID_ENABLED_LIVE", True)        # grid trading (spot)
+
 # --- Funding (Perpetual) ---
 FUNDING_RATE_DEFAULT = 0.0001
 FUNDING_INTERVAL_HOURS = 8
@@ -94,6 +112,10 @@ LEVERAGE_BY_STRENGTH: dict[str, int] = {
 #
 # Используются в бэктесте напрямую и как DEFAULT для adaptive_sl_tp.py.
 # Логика: SL = ATR × sl_mult, TP = ATR × tp_mult, затем clamp в границы.
+#
+# Стратегия «широкий SL, узкий TP»: модель имеет слабый directional edge
+# (~59% WR), поэтому широкий SL даёт сделке «дышать» (не выбивает на шуме),
+# а узкий TP быстро фиксирует прибыль. R/R < 1, но компенсируется WR.
 # =====================================================================
 ADAPTIVE_SL_MULTIPLIERS: dict[str, float] = {
     "weak": 1.5,

@@ -50,14 +50,14 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 # Константы грида — единый источник истины для live и backtest
 # =====================================================================
-GRID_ORDER_SIZE_USD = 2.0       # размер ордера на уровень ($)
+GRID_ORDER_SIZE_USD = 5.0       # размер ордера на уровень ($)
 GRID_NUM_LEVELS = 10            # макс. кол-во уровней
 GRID_MAX_OPEN_FILLS = 3         # макс. незакрытых buy-fills (контроль риска)
 GRID_BB_WINDOW = 20             # окно Bollinger Bands
 GRID_MIN_RANGE_PCT = 0.03       # мин. ширина BB для активации (3%)
 GRID_ATR_WINDOW = 14            # окно ATR для мин. grid spacing
 GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = ATR × множитель
-GRID_STALE_HOURS = 48           # TTL bought-уровня: после этого — market sell и сброс
+GRID_STALE_HOURS = 24           # TTL bought-уровня: после этого — market sell и сброс
 GRID_RECENTER_BB_MULT = 2.0     # если цена ушла > 2× BB width — перестроить сетку
 _GRID_DIR = Path(__file__).resolve().parent.parent.parent / DATA_DIR
 GRID_POSITIONS_FILE = str(_GRID_DIR / "grid_positions.json")

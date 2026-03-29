@@ -251,8 +251,8 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                 hmm_block_trade = hmm_state in HMM_BLOCK_TRADE_STATES
                 hmm_min_votes = HMM_MIN_VOTES_MAP.get(hmm_state, 1)
                 hmm_prob_boost = HMM_PROB_BOOST_MAP.get(hmm_state, 0.0)
-            except Exception:
-                pass
+            except Exception as e:
+                logging.warning("HMM predict_regime failed (single): %s → hmm_state=-1, no block", e)
         
         adj_min_signal_prob = min_signal_prob + hmm_prob_boost
         
@@ -512,7 +512,18 @@ def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: d
             else:
                 hmm_states = hmm_decoded[:n]
         except Exception as e:
-            logging.debug(f"HMM bulk regime не вычислен: {e}")
+            logging.warning("HMM bulk regime FAILED: %s → all bars default to state 1 (medium-vol)", e)
+
+    _hmm_unique, _hmm_counts = np.unique(hmm_states, return_counts=True)
+    _hmm_dist = {int(s): int(c) for s, c in zip(_hmm_unique, _hmm_counts)}
+    _hmm_pcts = {s: f"{c / n * 100:.1f}%" for s, c in _hmm_dist.items()}
+    logging.info("HMM regime distribution (all bars): %s", _hmm_pcts)
+    if len(_hmm_unique) == 1:
+        logging.warning(
+            "HMM SILENT FAILURE: все %d баров = state %d. "
+            "Модель не различает режимы — проверьте обучение HMM.",
+            n, int(_hmm_unique[0]),
+        )
 
     # --- 5. ADX ---
     if adx_series is None:
