@@ -21,41 +21,42 @@ from crypto_analysis.trading.coin_filters import (
 )
 from crypto_analysis.trading.regime_detector import detect_regimes
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
+from crypto_analysis.trading.strategy_config import (
+    MAKER_FEE,
+    TAKER_FEE,
+    GRID_FEE_PER_FILL,
+    DEFAULT_SLIPPAGE,
+    DEFAULT_LOOKBACK,
+    POSITION_SIZE_PCT,
+    MIN_ORDER_USD,
+    MODEL_DIR,
+    MAX_NEW_ENTRIES_PER_CYCLE,
+    MAX_SIDE_EXPOSURE_SHARE,
+    MAX_HOLDING_PERIODS,
+    MIN_STRENGTH_FOR_LONG_24H,
+    MIN_STRENGTH_FOR_SHORT_24H,
+    MIN_CONFIDENCE_LONG_24H,
+    MIN_CONFIDENCE_SHORT_24H,
+    REGIME_CONF_MULT,
+    ADAPTIVE_SL_MULTIPLIERS,
+    ADAPTIVE_TP_MULTIPLIERS,
+    LEVERAGE_BY_STRENGTH,
+    ADAPTIVE_SL_MIN,
+    ADAPTIVE_SL_MAX,
+    ADAPTIVE_TP_MIN,
+    ADAPTIVE_TP_MAX,
+    STRENGTH_RANK,
+    DATA_DIR,
+)
+from crypto_analysis.trading.strategy_utils import trailing_sl
 
-MAKER_FEE = 0.0002        # 0.02% для лимитных ордеров (futures maker)
-TAKER_FEE = 0.00055       # 0.055% для рыночных ордеров (futures taker)
-SPOT_MAKER_FEE = 0.0010   # 0.10% для лимитных спот-ордеров (grid)
-USE_MAKER_ORDERS = False  # False = Market ордера (taker), как в live_monitor
-DEFAULT_SLIPPAGE = 0.0002  # 0.02% проскальзывание (минимальное для лимитных ордеров)
-
-DEFAULT_LOOKBACK = 48
-POSITION_SIZE_PCT = 0.05          # 5% баланса на сделку (умеренно агрессивный риск-профиль)
-MIN_ORDER_USD = 5.0               # минимум Bybit
-INITIAL_BALANCE_USD = 100.0       # стартовый депо для бэктеста
-MODEL_DIR = "models"
-MAX_NEW_ENTRIES_PER_STEP = 2
-try:
-    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
-except Exception:
-    MAX_SIDE_EXPOSURE_SHARE = 0.75
-MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
-
-# Дополнительные фильтры
-COOLDOWN_AFTER_LOSS = 0  # 0 = без паузы. Кулдаун 2 ухудшал результат (пропуск прибыльных входов после убытка).
+# =====================================================================
+# Backtest-specific constants
+# =====================================================================
+USE_MAKER_ORDERS = False
+INITIAL_BALANCE_USD = 100.0
+COOLDOWN_AFTER_LOSS = 0
 CONSECUTIVE_SIGNALS_REQUIRED = 1
-
-MAX_HOLDING_PERIODS = {
-    "24h": 36,
-}
-
-MIN_STRENGTH_FOR_LONG_24H = ("strong", "very_strong")
-MIN_STRENGTH_FOR_SHORT_24H = ("strong", "very_strong")
-MIN_CONFIDENCE_LONG_24H = 0.35
-MIN_CONFIDENCE_SHORT_24H = 0.35
-REGIME_CONF_MULT = {
-    "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
-    "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
-}
 
 from django.conf import settings as django_settings
 _bt_currencies = sorted(
@@ -67,43 +68,7 @@ BACKTEST_FILTERS = build_backtest_filters(_bt_currencies)
 
 ALLOWED_SIGNAL_COINS_24H = django_settings.SIGNAL_PAIRS_UNDERSCORE
 
-ADAPTIVE_SL_MULTIPLIERS = {
-    "weak": 1.0,
-    "strong": 1.5,
-    "very_strong": 2.0,
-}
-ADAPTIVE_TP_MULTIPLIERS = {
-    "weak": 1.5,
-    "strong": 2.5,
-    "very_strong": 3.0,
-}
-LEVERAGE_BY_STRENGTH = {
-    "weak": 1,
-    "strong": 2,
-    "very_strong": 2,
-}
-ADAPTIVE_SL_MIN = 0.005   # 0.5%
-ADAPTIVE_SL_MAX = 0.05    # 5%
-ADAPTIVE_TP_MIN = 0.003   # 0.3%
-ADAPTIVE_TP_MAX = 0.08    # 8%
-
-TRAILING_ACTIVATION = 1.0
-TRAILING_LOCK_RATIO = 0.50
-TRAILING_LOCK_150 = 0.60
-TRAILING_LOCK_200 = 0.70
-
 GRID_ENABLED = True
-from crypto_analysis.trading.grid_trading import (
-    GRID_NUM_LEVELS,
-    GRID_ORDER_SIZE_USD,
-    GRID_FEE_PER_FILL,
-    GRID_BB_WINDOW,
-    GRID_MIN_RANGE_PCT,
-    GRID_ATR_WINDOW,
-    GRID_MIN_STEP_ATR_MULT,
-    GRID_MAX_OPEN_FILLS,
-    compute_grid_params,
-)
 
 BACKTEST_START_DATE = pd.Timestamp("2024-01-01").date()
 
@@ -131,50 +96,6 @@ def _normalize_unified_dataframe_dates(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _trailing_sl(pos_type, entry_price, tp_pct, extreme_price, current_sl):
-    """Вычислить новый trailing SL на основе максимума/минимума цены."""
-    if tp_pct <= 0:
-        return current_sl
-    if pos_type == "LONG":
-        progress = (extreme_price - entry_price) / entry_price / tp_pct
-    else:
-        progress = (entry_price - extreme_price) / entry_price / tp_pct
-
-    if progress < TRAILING_ACTIVATION:
-        return current_sl
-
-    if progress >= 2.0:
-        lock = TRAILING_LOCK_200
-    elif progress >= 1.5:
-        lock = TRAILING_LOCK_150
-    else:
-        lock = TRAILING_LOCK_RATIO
-
-    if pos_type == "LONG":
-        new_sl = entry_price + lock * (extreme_price - entry_price)
-        return max(current_sl, new_sl)
-    else:
-        new_sl = entry_price - lock * (entry_price - extreme_price)
-        return min(current_sl, new_sl)
-
-
-def _compute_bb(close_prices, window=GRID_BB_WINDOW):
-    """Вычислить Bollinger Bands для grid trading."""
-    mid = close_prices.rolling(window).mean()
-    std = close_prices.rolling(window).std()
-    return mid - 2 * std, mid + 2 * std
-
-
-def _compute_atr(high, low, close, window=GRID_ATR_WINDOW):
-    """ATR для grid spacing."""
-    tr = pd.DataFrame({
-        "hl": high - low,
-        "hc": (high - close.shift()).abs(),
-        "lc": (low - close.shift()).abs(),
-    }).max(axis=1)
-    return tr.rolling(window, min_periods=1).mean()
-
-
 def run_single_backtest(currency, horizon, lookback, verbose=False):
     """
     Бэктест под стратегию ручного управления фьючерсами:
@@ -184,7 +105,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     - Закрываем и фиксируем результат
     """
     # --- Загрузка данных ---
-    history_file = os.path.join("data_exports", f"unified_data_{currency}.csv")
+    history_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
     if not os.path.exists(history_file):
         logging.error(f"Файл с данными не найден: {history_file}")
         return
@@ -473,7 +394,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
 
             if trailing_active:
                 extreme = candle_high if position == "LONG" else candle_low
-                stop_loss_price = _trailing_sl(
+                stop_loss_price = trailing_sl(
                     position, entry_price, take_profit_pct, extreme, stop_loss_price,
                 )
 
@@ -484,7 +405,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
                 elif not trailing_active and candle_high >= take_profit_price:
                     trailing_active = True
-                    stop_loss_price = _trailing_sl(
+                    stop_loss_price = trailing_sl(
                         position, entry_price, take_profit_pct, candle_high, stop_loss_price,
                     )
             else:
@@ -494,7 +415,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
                 elif not trailing_active and candle_low <= take_profit_price:
                     trailing_active = True
-                    stop_loss_price = _trailing_sl(
+                    stop_loss_price = trailing_sl(
                         position, entry_price, take_profit_pct, candle_low, stop_loss_price,
                     )
 
@@ -570,7 +491,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
 
             if trailing_active:
                 extreme = check_high if position == "LONG" else check_low
-                stop_loss_price = _trailing_sl(
+                stop_loss_price = trailing_sl(
                     position, entry_price, take_profit_pct, extreme, stop_loss_price,
                 )
 
@@ -581,7 +502,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     break
                 elif not trailing_active and check_high >= take_profit_price:
                     trailing_active = True
-                    stop_loss_price = _trailing_sl(
+                    stop_loss_price = trailing_sl(
                         position, entry_price, take_profit_pct, check_high, stop_loss_price,
                     )
             else:  # SHORT
@@ -591,7 +512,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     break
                 elif not trailing_active and check_low <= take_profit_price:
                     trailing_active = True
-                    stop_loss_price = _trailing_sl(
+                    stop_loss_price = trailing_sl(
                         position, entry_price, take_profit_pct, check_low, stop_loss_price,
                     )
 
@@ -640,23 +561,20 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             "adx": entry_adx_value,
             "bars_held": exit_idx - entry_idx,
             "exit_reason": exit_reason,
-            "sl_pct": stop_loss_pct * 100 if 'stop_loss_pct' in dir() else 0,
-            "tp_pct": take_profit_pct * 100 if 'take_profit_pct' in dir() else 0,
-            "proba_long": entry_proba_long if 'entry_proba_long' in dir() else 0,
-            "proba_hold": entry_proba_hold if 'entry_proba_hold' in dir() else 0,
-            "proba_short": entry_proba_short if 'entry_proba_short' in dir() else 0,
-            "xgb_pred": entry_xgb_pred if 'entry_xgb_pred' in dir() else "HOLD",
-            "lgb_pred": entry_lgb_pred if 'entry_lgb_pred' in dir() else "HOLD",
-            "catboost_pred": entry_catboost_pred if 'entry_catboost_pred' in dir() else "HOLD",
-            "hmm_state": entry_hmm_state if 'entry_hmm_state' in dir() else -1,
+            "sl_pct": stop_loss_pct * 100,
+            "tp_pct": take_profit_pct * 100,
+            "proba_long": entry_proba_long,
+            "proba_hold": entry_proba_hold,
+            "proba_short": entry_proba_short,
+            "xgb_pred": entry_xgb_pred,
+            "lgb_pred": entry_lgb_pred,
+            "catboost_pred": entry_catboost_pred,
+            "hmm_state": entry_hmm_state,
         })
 
     # =====================================================================
     # Параллельные стратегии: Grid Trading
     # =====================================================================
-    close_prices = history["close_price"]
-
-    # --- Grid Trading v4: ML-enhanced filters + adaptive sizing ---
     grid_trades = []
     grid_total_pnl = 0.0
     grid_fee_total = 0.0
@@ -666,94 +584,22 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     grid_fills_sum = 0
 
     if GRID_ENABLED:
-        bb_lower, bb_upper = _compute_bb(close_prices, GRID_BB_WINDOW)
-        grid_atr = _compute_atr(
-            history["high_price"], history["low_price"], close_prices, GRID_ATR_WINDOW
+        from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+        gr = simulate_grid_on_history(
+            history=history,
+            signals_df=signals_df,
+            adx_series=adx_series,
+            currency=currency,
+            start_index=lookback,
+            signal_pairs=set(django_settings.SIGNAL_PAIRS_UNDERSCORE),
         )
-        hmm_states_grid = signals_df["hmm_state"] if "hmm_state" in signals_df.columns else pd.Series([-1] * len(signals_df))
-        grid_active = False
-        grid_levels = []
-        grid_fills = {}
-        grid_step = 0.0
-        g_order_size = GRID_ORDER_SIZE_USD
-
-        for gi in range(lookback, len(history)):
-            hmm_st = int(hmm_states_grid.iloc[gi]) if gi < len(hmm_states_grid) else -1
-            bbl = bb_lower.iloc[gi] if gi < len(bb_lower) else np.nan
-            bbu = bb_upper.iloc[gi] if gi < len(bb_upper) else np.nan
-            c_high = history["high_price"].iloc[gi]
-            c_low = history["low_price"].iloc[gi]
-            c_close = close_prices.iloc[gi]
-            c_atr = grid_atr.iloc[gi] if gi < len(grid_atr) else np.nan
-
-            bb_valid = not pd.isna(bbl) and not pd.isna(bbu) and bbu > bbl
-            bb_width_pct = (bbu - bbl) / c_close if bb_valid and c_close > 0 else 0
-            atr_pct = c_atr / c_close if not pd.isna(c_atr) and c_close > 0 else 0
-
-            gi_adx = float(adx_series.iloc[gi]) if gi < len(adx_series) and not pd.isna(adx_series.iloc[gi]) else None
-
-            # Для ML-фильтра: реальные сигналы только по монетам из SIGNAL_PAIRS_UNDERSCORE,
-            # для остальных считаем, что сигнала нет (HOLD), чтобы не блокировать грид.
-            if currency in django_settings.SIGNAL_PAIRS_UNDERSCORE and gi < len(signals_df):
-                gi_signal = signals_df.iloc[gi]["signal"]
-                gi_strength = signals_df.iloc[gi]["signal_strength"]
-            else:
-                gi_signal = "HOLD"
-                gi_strength = "weak"
-
-            gp = compute_grid_params(
-                bb_width_pct=bb_width_pct,
-                atr_pct=atr_pct,
-                adx_value=gi_adx,
-                hmm_state=hmm_st,
-                ml_signal=gi_signal,
-                ml_signal_strength=gi_strength,
-                currency=currency,
-            )
-
-            if gp["active"]:
-                grid_bars_active += 1
-                if not grid_active:
-                    grid_active = True
-                    bb_step = (bbu - bbl) / (GRID_NUM_LEVELS + 1)
-                    min_step = c_atr * GRID_MIN_STEP_ATR_MULT * gp["step_mult"] if not pd.isna(c_atr) else bb_step
-                    grid_step = max(bb_step, min_step)
-                    actual_levels = max(2, int((bbu - bbl) / grid_step) - 1)
-                    grid_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
-                    grid_fills = {lvl: {"filled": False, "buy_price": 0.0} for lvl in grid_levels}
-
-                g_order_size = gp["order_size_usd"]
-                g_max_fills = gp["max_fills"]
-                grid_size_sum += g_order_size
-                grid_fills_sum += g_max_fills
-
-                open_count = sum(1 for v in grid_fills.values() if v["filled"])
-                for lvl in grid_levels:
-                    if not grid_fills[lvl]["filled"] and c_low <= lvl:
-                        if open_count < g_max_fills:
-                            grid_fills[lvl] = {"filled": True, "buy_price": lvl}
-                            open_count += 1
-                    elif grid_fills[lvl]["filled"] and c_high >= lvl + grid_step:
-                        buy_price = grid_fills[lvl]["buy_price"]
-                        pnl = (grid_step / buy_price) * g_order_size
-                        fee_cost = GRID_FEE_PER_FILL * g_order_size
-                        pnl -= fee_cost
-                        if pnl > 0:
-                            grid_trades.append({
-                                "time": history["date"].iloc[gi],
-                                "level": lvl,
-                                "pnl": pnl,
-                            })
-                            grid_total_pnl += pnl
-                            grid_fee_total += fee_cost
-                        grid_fills[lvl] = {"filled": False, "buy_price": 0.0}
-                        open_count -= 1
-            else:
-                br = gp["block_reason"]
-                if br in grid_block_counts:
-                    grid_block_counts[br] += 1
-                if grid_active:
-                    grid_active = False
+        grid_trades = gr.trades
+        grid_total_pnl = gr.total_pnl
+        grid_fee_total = gr.fee_total
+        grid_block_counts = gr.block_counts
+        grid_bars_active = gr.bars_active
+        grid_size_sum = gr.size_sum
+        grid_fills_sum = gr.fills_sum
 
     # --- Статистика ---
     trades_df = pd.DataFrame(trades)
@@ -1165,33 +1011,10 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     logging.info(f"{'='*50}")
 
 
-# =====================================================================
-# Ранг силы сигнала для приоритизации (синхрон с live_monitor)
-# =====================================================================
-STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
-
-
-def _select_best_signal(candidates: list[dict]) -> dict | None:
-    """
-    Выбрать лучший сигнал из кандидатов от разных монет.
-    Ранжирование: signal_strength → confidence → ADX → ликвидность (BTC).
-    Полная синхронизация с live_monitor._select_best_signal.
-    """
-    if not candidates:
-        return None
-
-    def sort_key(c):
-        sr = STRENGTH_RANK.get(c["signal_strength"], 0)
-        conf = c["confidence"]
-        adx = c["adx_value"] if c["adx_value"] is not None and not pd.isna(c["adx_value"]) else 0
-        is_btc = 1 if c["currency"] == "BTC_USDT" else 0
-        return (sr, conf, adx, is_btc)
-
-    return max(candidates, key=sort_key)
 
 
 def _prepare_currency_backtest_data(currency: str, horizon: str, lookback: int, max_holding_period: int):
-    history_file = os.path.join("data_exports", f"unified_data_{currency}.csv")
+    history_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
     if not os.path.exists(history_file):
         logging.warning(f"  Файл не найден: {history_file}, пропускаем {currency}")
         return None
@@ -1446,7 +1269,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
             # --- Trailing Stop: обновляем SL если trailing активен ---
             if pos.get("trailing_active", False):
                 extreme = candle_high if pos["type"] == "LONG" else candle_low
-                pos["sl_price"] = _trailing_sl(
+                pos["sl_price"] = trailing_sl(
                     pos["type"], pos["entry_price"], pos["tp_pct"], extreme, pos["sl_price"],
                 )
 
@@ -1457,7 +1280,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
                     exit_price = pos["sl_price"] * (1 - DEFAULT_SLIPPAGE)
                 elif not pos.get("trailing_active") and candle_high >= pos["tp_price"]:
                     pos["trailing_active"] = True
-                    pos["sl_price"] = _trailing_sl(
+                    pos["sl_price"] = trailing_sl(
                         pos["type"], pos["entry_price"], pos["tp_pct"], candle_high, pos["sl_price"],
                     )
             else:
@@ -1467,7 +1290,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
                     exit_price = pos["sl_price"] * (1 + DEFAULT_SLIPPAGE)
                 elif not pos.get("trailing_active") and candle_low <= pos["tp_price"]:
                     pos["trailing_active"] = True
-                    pos["sl_price"] = _trailing_sl(
+                    pos["sl_price"] = trailing_sl(
                         pos["type"], pos["entry_price"], pos["tp_pct"], candle_low, pos["sl_price"],
                     )
 
@@ -1662,7 +1485,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
         }
         side_new = {"LONG": 0, "SHORT": 0}
         for c in candidates:
-            if len(selected_candidates) >= MAX_NEW_ENTRIES_PER_STEP:
+            if len(selected_candidates) >= MAX_NEW_ENTRIES_PER_CYCLE:
                 side = str(c.get("signal", "")).upper()
                 if side in ("LONG", "SHORT"):
                     side_diag[f"drop_topn_{side.lower()}"] += 1
@@ -1744,104 +1567,35 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
     port_grid_fills_sum = 0
     _grid_coins = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
-    for cur, cd in currency_data.items():
-        if cur not in _grid_coins:
-            continue
-        cp = cd["history"]["close_price"]
+    if GRID_ENABLED:
+        from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+        _signal_pairs = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
 
-        # --- Grid v4: ML-enhanced filters + adaptive sizing ---
-        grid_pnl_cur = 0.0
-        if GRID_ENABLED:
-            bbl, bbu = _compute_bb(cp, GRID_BB_WINDOW)
-            g_atr = _compute_atr(
-                cd["history"]["high_price"], cd["history"]["low_price"], cp, GRID_ATR_WINDOW
+        for cur, cd in currency_data.items():
+            if cur not in _grid_coins:
+                continue
+
+            gr = simulate_grid_on_history(
+                history=cd["history"],
+                signals_df=cd["signals"],
+                adx_series=cd["adx"],
+                currency=cur,
+                start_index=0,
+                signal_pairs=_signal_pairs,
+                collect_trades=False,
             )
-            sigs = cd["signals"]
-            hmm_col = sigs["hmm_state"] if "hmm_state" in sigs.columns else pd.Series([-1] * len(sigs))
-            adx_col = cd["adx"]
 
-            g_active = False
-            g_levels = []
-            g_fills = {}
-            g_step = 0.0
-            g_order_size = GRID_ORDER_SIZE_USD
-            for gi in range(len(cp)):
-                hst = int(hmm_col.iloc[gi]) if gi < len(hmm_col) else -1
-                bl = bbl.iloc[gi] if gi < len(bbl) else np.nan
-                bu = bbu.iloc[gi] if gi < len(bbu) else np.nan
-                ch = cd["history"]["high_price"].iloc[gi]
-                cl = cd["history"]["low_price"].iloc[gi]
-                cc = cp.iloc[gi]
-                ca = g_atr.iloc[gi] if gi < len(g_atr) else np.nan
+            port_grid_total += gr.total_pnl
+            port_grid_count += gr.trade_count
+            port_grid_fee_total += gr.fee_total
+            port_grid_bars_active += gr.bars_active
+            port_grid_size_sum += gr.size_sum
+            port_grid_fills_sum += gr.fills_sum
+            for k, v in gr.block_counts.items():
+                port_grid_block_counts[k] = port_grid_block_counts.get(k, 0) + v
 
-                bb_valid = not pd.isna(bl) and not pd.isna(bu) and bu > bl
-                bb_w = (bu - bl) / cc if bb_valid and cc > 0 else 0
-                atr_pct = ca / cc if not pd.isna(ca) and cc > 0 else 0
-
-                gi_adx = float(adx_col.iloc[gi]) if gi < len(adx_col) and not pd.isna(adx_col.iloc[gi]) else None
-
-                # Реальные ML-сигналы только для монет из SIGNAL_PAIRS_UNDERSCORE;
-                # для остальных грид не блокируется по ML (HOLD/weak).
-                if cur in django_settings.SIGNAL_PAIRS_UNDERSCORE and gi < len(sigs):
-                    gi_signal = sigs.iloc[gi]["signal"]
-                    gi_strength = sigs.iloc[gi]["signal_strength"]
-                else:
-                    gi_signal = "HOLD"
-                    gi_strength = "weak"
-
-                gp = compute_grid_params(
-                    bb_width_pct=bb_w,
-                    atr_pct=atr_pct,
-                    adx_value=gi_adx,
-                    hmm_state=hst,
-                    ml_signal=gi_signal,
-                    ml_signal_strength=gi_strength,
-                    currency=cur,
-                )
-
-                if gp["active"]:
-                    port_grid_bars_active += 1
-                    if not g_active:
-                        g_active = True
-                        bb_step = (bu - bl) / (GRID_NUM_LEVELS + 1)
-                        min_step = ca * GRID_MIN_STEP_ATR_MULT * gp["step_mult"] if not pd.isna(ca) else bb_step
-                        g_step = max(bb_step, min_step)
-                        actual_lvls = max(2, int((bu - bl) / g_step) - 1)
-                        g_levels = [bl + g_step * (k + 1) for k in range(actual_lvls)]
-                        g_fills = {lvl: {"filled": False, "bp": 0.0} for lvl in g_levels}
-
-                    g_order_size = gp["order_size_usd"]
-                    g_max_fills = gp["max_fills"]
-                    port_grid_size_sum += g_order_size
-                    port_grid_fills_sum += g_max_fills
-
-                    g_open = sum(1 for v in g_fills.values() if v["filled"])
-                    for lvl in g_levels:
-                        if not g_fills[lvl]["filled"] and cl <= lvl:
-                            if g_open < g_max_fills:
-                                g_fills[lvl] = {"filled": True, "bp": lvl}
-                                g_open += 1
-                        elif g_fills[lvl]["filled"] and ch >= lvl + g_step:
-                            bp = g_fills[lvl]["bp"]
-                            pnl = (g_step / bp) * g_order_size
-                            fee_cost = GRID_FEE_PER_FILL * g_order_size
-                            pnl -= fee_cost
-                            if pnl > 0:
-                                grid_pnl_cur += pnl
-                                port_grid_total += pnl
-                                port_grid_count += 1
-                                port_grid_fee_total += fee_cost
-                            g_fills[lvl] = {"filled": False, "bp": 0.0}
-                            g_open -= 1
-                else:
-                    br = gp["block_reason"]
-                    if br in port_grid_block_counts:
-                        port_grid_block_counts[br] += 1
-                    if g_active:
-                        g_active = False
-
-        if grid_pnl_cur > 0:
-            grid_by_currency[cur] = grid_pnl_cur
+            if gr.total_pnl > 0:
+                grid_by_currency[cur] = gr.total_pnl
 
     # ===================== Phase 4: Статистика ==========================
     trades_df = pd.DataFrame(trades)

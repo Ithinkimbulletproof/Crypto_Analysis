@@ -8,21 +8,25 @@ import pandas as pd
 from django.conf import settings as django_settings
 from django.core.management.base import BaseCommand
 
-from crypto_analysis.management.commands.backtest import (
+from crypto_analysis.trading.strategy_config import (
     ADAPTIVE_SL_MAX,
     ADAPTIVE_SL_MIN,
     ADAPTIVE_SL_MULTIPLIERS,
     ADAPTIVE_TP_MAX,
     ADAPTIVE_TP_MIN,
     ADAPTIVE_TP_MULTIPLIERS,
-    BACKTEST_FILTERS,
     DEFAULT_LOOKBACK,
     LEVERAGE_BY_STRENGTH,
     MAX_HOLDING_PERIODS,
     MIN_STRENGTH_FOR_LONG_24H,
     MIN_STRENGTH_FOR_SHORT_24H,
+    MIN_CONFIDENCE_LONG_24H,
+    MIN_CONFIDENCE_SHORT_24H,
+    REGIME_CONF_MULT,
+    DATA_DIR,
+    PREDICTIONS_DIR,
 )
-from crypto_analysis.management.commands.make_predictions import REGIME_CONF_MULT
+from crypto_analysis.trading.coin_filters import build_backtest_filters
 from crypto_analysis.ml_models.predictions import (
     load_model_and_transformer,
     make_predictions,
@@ -32,12 +36,10 @@ from crypto_analysis.trading.coin_filters import check_coin_signal_filter
 from crypto_analysis.trading.regime_detector import detect_regimes
 
 
-DATA_DIR = Path("data_exports")
-PREDICTIONS_DIR = Path("predictions")
-DEFAULT_OUTPUT_CSV = PREDICTIONS_DIR / "prediction_attempts.csv"
+_DATA_DIR = Path(DATA_DIR)
+_PREDICTIONS_DIR = Path(PREDICTIONS_DIR)
+DEFAULT_OUTPUT_CSV = _PREDICTIONS_DIR / "prediction_attempts.csv"
 HORIZON = "24h"
-MIN_CONFIDENCE_LONG_24H = 0.35
-MIN_CONFIDENCE_SHORT_24H = 0.35
 
 
 def _simulate_position(
@@ -129,7 +131,7 @@ class Command(BaseCommand):
         include_weak = bool(options["include_weak"])
         no_backup = bool(options["no_backup"])
 
-        PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
+        _PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
         csv_path.parent.mkdir(parents=True, exist_ok=True)
 
         now = pd.Timestamp.now(tz="UTC")
@@ -142,7 +144,7 @@ class Command(BaseCommand):
         }
 
         unified_files = [
-            f for f in os.listdir(DATA_DIR)
+            f for f in os.listdir(_DATA_DIR)
             if f.startswith("unified_data_") and f.endswith(".csv")
         ]
         available = sorted(
@@ -158,6 +160,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR("Не найдено валют для обработки."))
             return
 
+        coin_filters = build_backtest_filters(currencies)
         self.stdout.write(f"Валют к обработке: {len(currencies)}")
         self.stdout.write(f"Период: последние {days} дней (cutoff={cutoff.isoformat()})")
 
@@ -166,7 +169,7 @@ class Command(BaseCommand):
 
         for idx_cur, currency in enumerate(currencies, start=1):
             self.stdout.write(f"[{idx_cur}/{len(currencies)}] {currency}")
-            history_file = DATA_DIR / f"unified_data_{currency}.csv"
+            history_file = _DATA_DIR / f"unified_data_{currency}.csv"
             if not history_file.exists():
                 self.stdout.write(f"  - пропуск: нет файла {history_file}")
                 continue
@@ -287,7 +290,7 @@ class Command(BaseCommand):
 
                 adx_value = row.get("adx_value")
                 hmm_state = int(row.get("hmm_state", -1))
-                currency_filters = BACKTEST_FILTERS.get(currency, {}).get(HORIZON, {})
+                currency_filters = coin_filters.get(currency, {}).get(HORIZON, {})
                 adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
                 passed_filter, _reason = check_coin_signal_filter(
                     signal=signal,

@@ -175,8 +175,8 @@ BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "ye
 
 # Live Monitor настройки
 LIVE_MONITOR_INTERVAL = 15 * 60  # Интервал мониторинга в секундах (15 минут)
-POSITION_SIZE_PCT = 0.10         # 10% баланса на ордер
-MIN_ORDER_USD = 5.0              # Минимум Bybit (notional)
+# Торговые константы (POSITION_SIZE_PCT, MIN_ORDER_USD и др.)
+# определены в crypto_analysis.trading.strategy_config
 
 # --- Пары для торговли (из .env) ---
 _raw_crypto = os.getenv("CRYPTOPAIRS")

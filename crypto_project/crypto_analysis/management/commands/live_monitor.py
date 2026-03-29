@@ -53,37 +53,48 @@ from crypto_analysis.trading.grid_trading import (
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
+from crypto_analysis.trading.coin_filters import (
+    build_backtest_filters,
+    check_coin_signal_filter,
+)
+from crypto_analysis.trading.strategy_config import (
+    MAKER_FEE,
+    TAKER_FEE,
+    DEFAULT_SLIPPAGE,
+    DEFAULT_LOOKBACK,
+    POSITION_SIZE_PCT,
+    MIN_ORDER_USD,
+    MAX_NEW_ENTRIES_PER_CYCLE,
+    MAX_SIDE_EXPOSURE_SHARE,
+    MAX_HOLDING_PERIODS,
+    MIN_STRENGTH_FOR_LONG_24H,
+    MIN_CONFIDENCE_LONG_24H,
+    MIN_CONFIDENCE_SHORT_24H,
+    REGIME_CONF_MULT,
+    LEVERAGE_BY_STRENGTH,
+    STRENGTH_RANK,
+    TRAILING_ACTIVATION,
+    TRAILING_LOCK_RATIO,
+    TRAILING_LOCK_150,
+    TRAILING_LOCK_200,
+    FUNDING_RATE_DEFAULT,
+    FUNDING_INTERVAL_HOURS,
+    EXCHANGE_KEEP_TP_WITH_TRAILING,
+    DATA_DIR,
+)
+from crypto_analysis.trading.strategy_utils import trailing_sl
+
 logger = logging.getLogger(__name__)
 
-DATA_DIR = "data_exports"
 _REGISTRY_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Crypto_Analysis")
 REGISTRY_CWD_FILE = os.path.join(_REGISTRY_DIR, "monitor_cwd.txt")
 STOP_FILE = os.path.join(_REGISTRY_DIR, "live_monitor.stop")
-DEFAULT_LOOKBACK = 48
 DEFAULT_INTERVAL = 15 * 60
 INTERVAL_WITH_POSITION_SEC = 15 * 60
 
-MAKER_FEE = 0.0001
-TAKER_FEE = 0.0006
-DEFAULT_SLIPPAGE = 0.0002
-FUNDING_RATE = 0.0001
-FUNDING_INTERVAL_HOURS = 8
+MIN_STRENGTH_FOR_24H = MIN_STRENGTH_FOR_LONG_24H
+MIN_CONFIDENCE_FOR_24H = MIN_CONFIDENCE_LONG_24H
 
-MAX_HOLDING_PERIODS = {
-    "24h": 36,
-}
-
-MIN_STRENGTH_FOR_24H = ("strong", "very_strong")
-MIN_CONFIDENCE_FOR_24H = 0.35
-
-from crypto_analysis.management.commands.backtest import BACKTEST_FILTERS
-from crypto_analysis.trading.coin_filters import check_coin_signal_filter
-
-STRENGTH_RANK = {"weak": 1, "strong": 2, "very_strong": 3}
-
-POSITION_SIZE_PCT = 0.05   # 5% баланса (умеренно агрессивный риск-профиль)
-MIN_ORDER_USD = 5.0        # минимум Bybit
-MAX_NEW_ENTRIES_PER_CYCLE = 2
 SIGNAL_GATE_ENABLED = True
 ADAPTIVE_RUNTIME_ENABLED = True
 ADAPTIVE_CONFIG_FILE = Path(DATA_DIR) / "live_adaptive_config.json"
@@ -98,39 +109,13 @@ except Exception:
 
 SIGNAL_CAPITAL_RESERVE_PCT = min(0.95, max(0.0, SIGNAL_CAPITAL_RESERVE_PCT))
 GRID_NEW_ORDERS_CAP_PCT = min(0.95, max(0.0, GRID_NEW_ORDERS_CAP_PCT))
-try:
-    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
-except Exception:
-    MAX_SIDE_EXPOSURE_SHARE = 0.75
-MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
-# Гибридный режим по умолчанию:
-# - базовый TP стоит на бирже
-# - trailing подтягивает SL, не снимая TP
-# Для обратной совместимости допускаем старый флаг EXCHANGE_HARD_TP_ENABLED.
-EXCHANGE_KEEP_TP_WITH_TRAILING = os.getenv(
-    "EXCHANGE_KEEP_TP_WITH_TRAILING",
-    os.getenv("EXCHANGE_HARD_TP_ENABLED", "1"),
-).lower() in ("1", "true", "yes")
 
 ADAPTIVE_MAX_CONF_STEP = 0.03
 ADAPTIVE_DISABLE_STREAK = 2
 ADAPTIVE_ENABLE_STREAK = 2
 ADAPTIVE_COOLDOWN_STARTS = 2
 
-LEVERAGE_BY_STRENGTH = {
-    "weak": 1,
-    "strong": 2,
-    "very_strong": 2,
-}
-
-TRAILING_ACTIVATION = 1.0    # активация после 100% TP
-TRAILING_LOCK_RATIO = 0.50   # lock 50% профита при 100-149% TP
-TRAILING_LOCK_150 = 0.60     # lock 60% при 150-199% TP
-TRAILING_LOCK_200 = 0.70     # lock 70% при 200%+ TP
-
-# Heartbeat: если за 24ч нет ни одного нового ордера
 HEARTBEAT_INTERVAL_HOURS = 24
-# Периодический статус-отчёт в Telegram (каждые 6ч; при старте не дублируем — только «LIVE MONITOR запущен»)
 STATUS_REPORT_INTERVAL_HOURS = 6
 
 
@@ -152,10 +137,7 @@ class Command(BaseCommand):
         self._active_signal_pairs: set[str] = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
         self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_24H
         self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_24H
-        self._regime_conf_mult: dict[str, dict[str, float]] = {
-            "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
-            "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
-        }
+        self._regime_conf_mult: dict[str, dict[str, float]] = dict(REGIME_CONF_MULT)
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -487,6 +469,7 @@ class Command(BaseCommand):
             django_settings.SIGNAL_PAIRS_UNDERSCORE
         )
         currencies = [c for c in currencies if c in allowed_all]
+        self._coin_filters = build_backtest_filters(currencies)
         logger.info(f"[2/6] Валюты: {', '.join(currencies)}")
 
         logger.info("[3/6] Проверка открытых позиций...")
@@ -837,7 +820,7 @@ class Command(BaseCommand):
                 elif horizon == "24h" and currency not in self._active_signal_pairs:
                     skip_reason = "монета вне adaptive SIGNAL_PAIRS"
                 else:
-                    cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                    cf = self._coin_filters.get(currency, {}).get(horizon, {})
                     adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
                     passed_filter, filter_reason = check_coin_signal_filter(
                         signal=signal_type,
@@ -1251,7 +1234,7 @@ class Command(BaseCommand):
 
             funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
             real_rate = get_funding_rate(currency)
-            rate = real_rate if real_rate is not None else FUNDING_RATE
+            rate = real_rate if real_rate is not None else FUNDING_RATE_DEFAULT
             funding_cost = funding_periods * rate
             if trade.direction == "SHORT":
                 funding_cost = -funding_cost
@@ -1328,19 +1311,19 @@ class Command(BaseCommand):
                 progress = (trade.entry_price - extreme_price) / trade.entry_price / trade.tp_percent
 
             if progress >= TRAILING_ACTIVATION:
-                if progress >= 2.0:
-                    lock = TRAILING_LOCK_200
-                elif progress >= 1.5:
-                    lock = TRAILING_LOCK_150
-                else:
-                    lock = TRAILING_LOCK_RATIO
-
-                if trade.direction == "LONG":
-                    new_sl = trade.entry_price + lock * (extreme_price - trade.entry_price)
-                    should_update = new_sl > trade.sl_price
-                else:
-                    new_sl = trade.entry_price - lock * (trade.entry_price - extreme_price)
-                    should_update = new_sl < trade.sl_price
+                new_sl = trailing_sl(
+                    pos_type=trade.direction,
+                    entry_price=trade.entry_price,
+                    tp_pct=trade.tp_percent,
+                    extreme_price=extreme_price,
+                    current_sl=trade.sl_price,
+                )
+                should_update = new_sl != trade.sl_price
+                lock = (
+                    TRAILING_LOCK_200 if progress >= 2.0
+                    else TRAILING_LOCK_150 if progress >= 1.5
+                    else TRAILING_LOCK_RATIO
+                )
 
                 if should_update:
                     exchange_tp = (
@@ -1378,7 +1361,7 @@ class Command(BaseCommand):
 
             funding_periods = int(hours_held / FUNDING_INTERVAL_HOURS)
             real_rate = get_funding_rate(currency)
-            rate = real_rate if real_rate is not None else FUNDING_RATE
+            rate = real_rate if real_rate is not None else FUNDING_RATE_DEFAULT
             funding_cost = funding_periods * rate
             if trade.direction == "SHORT":
                 funding_cost = -funding_cost

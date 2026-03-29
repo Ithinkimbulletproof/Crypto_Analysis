@@ -14,46 +14,39 @@ from crypto_analysis.ml_models.predictions import make_predictions
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
-from crypto_analysis.trading.coin_filters import check_coin_signal_filter
-from crypto_analysis.management.commands.backtest import (
+from crypto_analysis.trading.coin_filters import (
+    build_backtest_filters,
+    check_coin_signal_filter,
+)
+from crypto_analysis.trading.strategy_config import (
     DEFAULT_LOOKBACK,
-    ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
-    ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
-    ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
+    POSITION_SIZE_PCT,
+    MIN_ORDER_USD,
+    MAX_NEW_ENTRIES_PER_CYCLE,
+    MAX_SIDE_EXPOSURE_SHARE,
     MAX_HOLDING_PERIODS,
     MIN_STRENGTH_FOR_LONG_24H,
     MIN_STRENGTH_FOR_SHORT_24H,
-    BACKTEST_FILTERS,
+    MIN_CONFIDENCE_LONG_24H,
+    MIN_CONFIDENCE_SHORT_24H,
+    REGIME_CONF_MULT,
+    ADAPTIVE_SL_MULTIPLIERS,
+    ADAPTIVE_TP_MULTIPLIERS,
+    ADAPTIVE_SL_MIN,
+    ADAPTIVE_SL_MAX,
+    ADAPTIVE_TP_MIN,
+    ADAPTIVE_TP_MAX,
     LEVERAGE_BY_STRENGTH,
+    STRENGTH_RANK,
+    TAKER_FEE,
+    EXCHANGE_KEEP_TP_WITH_TRAILING,
+    DATA_DIR,
+    PREDICTIONS_DIR,
 )
 
 logger = logging.getLogger(__name__)
 
-POSITION_SIZE_PCT = 0.05   # 5% баланса (умеренно агрессивный риск-профиль)
-MIN_ORDER_USD = 5.0        # минимум Bybit
 MIN_PROBA_FOR_STRONG_24H = 0.28
-MIN_CONFIDENCE_LONG_24H = 0.35
-MIN_CONFIDENCE_SHORT_24H = 0.35
-MAX_NEW_ENTRIES_PER_CYCLE = 2
-try:
-    MAX_SIDE_EXPOSURE_SHARE = float(os.getenv("MAX_SIDE_EXPOSURE_SHARE", "0.75"))
-except Exception:
-    MAX_SIDE_EXPOSURE_SHARE = 0.75
-MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
-EXCHANGE_KEEP_TP_WITH_TRAILING = os.getenv(
-    "EXCHANGE_KEEP_TP_WITH_TRAILING",
-    os.getenv("EXCHANGE_HARD_TP_ENABLED", "1"),
-).lower() in ("1", "true", "yes")
-
-REGIME_CONF_MULT = {
-    "LONG": {"trending_up": 0.95, "trending_down": 1.08, "transition": 1.03},
-    "SHORT": {"trending_up": 1.08, "trending_down": 0.95, "transition": 1.03},
-}
-
-DATA_DIR = "data_exports"
-PREDICTIONS_DIR = "predictions"
-
-TAKER_FEE = 0.0006
 
 HEARTBEAT_INTERVAL_HOURS = 6
 
@@ -827,6 +820,8 @@ class Command(BaseCommand):
             else:
                 currencies = all_currencies
 
+            coin_filters = build_backtest_filters(currencies)
+
             target_horizon = options.get('horizon')
             if target_horizon and target_horizon not in ['24h']:
                 logger.error(f"Неверный горизонт: {target_horizon}. Используйте: 24h")
@@ -978,7 +973,7 @@ class Command(BaseCommand):
                                 skip_reason = "монета отключена adaptive controller"
                             else:
                                 hmm_state = res.get("hmm_state", -1)
-                                cf = BACKTEST_FILTERS.get(currency, {}).get(horizon, {})
+                                cf = coin_filters.get(currency, {}).get(horizon, {})
                                 adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
                                 passed_filter, filter_reason = check_coin_signal_filter(
                                     signal=signal_val,
@@ -1089,14 +1084,14 @@ class Command(BaseCommand):
         dropped_map: dict[str, str] = {}
         signals_to_execute.sort(
             key=lambda s: (
-                {"weak": 1, "strong": 2, "very_strong": 3}.get(s.get("signal_strength", "weak"), 0),
+                STRENGTH_RANK.get(s.get("signal_strength", "weak"), 0),
                 float(s.get("confidence", 0)),
                 float(s.get("adx_value") or 0),
             ),
             reverse=True,
         )
         side_open = {"LONG": 0, "SHORT": 0}
-        for t in open_trades:
+        for t in (all_open or []):
             d = str(getattr(t, "direction", "")).upper()
             if d in side_open:
                 side_open[d] += 1

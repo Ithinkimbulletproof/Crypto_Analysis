@@ -18,21 +18,31 @@ from django.utils import timezone
 
 from crypto_analysis.models import AdaptiveSLTPConfig, TradeRecord
 from crypto_analysis.trading.trade_journal import get_trades_for_sltp_optimization
+from crypto_analysis.trading.strategy_config import (
+    ADAPTIVE_SL_MULTIPLIERS,
+    ADAPTIVE_TP_MULTIPLIERS,
+    ADAPTIVE_SL_MIN as SL_MIN,
+    ADAPTIVE_SL_MAX as SL_MAX,
+    ADAPTIVE_TP_MIN as TP_MIN,
+    ADAPTIVE_TP_MAX as TP_MAX,
+    TAKER_FEE,
+    HORIZONS,
+)
 
 logger = logging.getLogger(__name__)
 
-# --- Начальные множители по умолчанию ---
-DEFAULT_MULTIPLIERS = {
-    "weak": {"sl_mult": 1.5, "tp_mult": 1.0, "sl_pct": 0.02, "tp_pct": 0.005},
-    "strong": {"sl_mult": 2.5, "tp_mult": 1.5, "sl_pct": 0.05, "tp_pct": 0.015},
-    "very_strong": {"sl_mult": 3.0, "tp_mult": 2.0, "sl_pct": 0.075, "tp_pct": 0.025},
-}
+_DEFAULT_SL_PCT = {"weak": 0.02, "strong": 0.05, "very_strong": 0.075}
+_DEFAULT_TP_PCT = {"weak": 0.005, "strong": 0.015, "very_strong": 0.025}
 
-# Границы безопасности
-SL_MIN = 0.005   # 0.5%
-SL_MAX = 0.05    # 5%
-TP_MIN = 0.003   # 0.3%
-TP_MAX = 0.08    # 8%
+DEFAULT_MULTIPLIERS = {
+    strength: {
+        "sl_mult": ADAPTIVE_SL_MULTIPLIERS[strength],
+        "tp_mult": ADAPTIVE_TP_MULTIPLIERS[strength],
+        "sl_pct": _DEFAULT_SL_PCT[strength],
+        "tp_pct": _DEFAULT_TP_PCT[strength],
+    }
+    for strength in ("weak", "strong", "very_strong")
+}
 
 # Границы множителей ATR
 MULT_MIN = 0.5
@@ -172,8 +182,7 @@ def _simulate_sltp_on_trades(
             # Прибыльная сделка — TP ограничивает прибыль
             simulated_pnl = min(tp_pct, price_change_pct)
 
-        # Учитываем комиссии (примерно)
-        simulated_pnl -= 0.0007  # ~0.07% за вход+выход
+        simulated_pnl -= TAKER_FEE * 2  # вход + выход
 
         simulated_pnls.append(simulated_pnl * 100)  # В процентах
 
@@ -326,8 +335,8 @@ def optimize_sl_tp(
 def optimize_all(currency: str) -> list[dict]:
     """Запустить оптимизацию SL/TP для всех комбинаций горизонт × сила сигнала."""
     results = []
-    for horizon in ["1h", "24h"]:
-        for strength in ["weak", "strong", "very_strong"]:
+    for horizon in HORIZONS:
+        for strength in ("weak", "strong", "very_strong"):
             result = optimize_sl_tp(currency, horizon, strength)
             if result:
                 results.append(result)

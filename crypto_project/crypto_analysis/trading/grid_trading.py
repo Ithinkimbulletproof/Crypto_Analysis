@@ -38,6 +38,13 @@ from crypto_analysis.trading.bybit_executor import (
     get_coin_available_balance,
 )
 
+from crypto_analysis.trading.strategy_config import (
+    SPOT_MAKER_FEE,
+    SPOT_TAKER_FEE,
+    GRID_FEE_PER_FILL,
+    DATA_DIR,
+)
+
 logger = logging.getLogger(__name__)
 
 # =====================================================================
@@ -52,12 +59,8 @@ GRID_ATR_WINDOW = 14            # окно ATR для мин. grid spacing
 GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = ATR × множитель
 GRID_STALE_HOURS = 48           # TTL bought-уровня: после этого — market sell и сброс
 GRID_RECENTER_BB_MULT = 2.0     # если цена ушла > 2× BB width — перестроить сетку
-_GRID_DIR = Path(__file__).resolve().parent.parent.parent / "data_exports"
+_GRID_DIR = Path(__file__).resolve().parent.parent.parent / DATA_DIR
 GRID_POSITIONS_FILE = str(_GRID_DIR / "grid_positions.json")
-
-# Комиссии Bybit Spot (maker лимитный ордер), VIP 0:
-SPOT_MAKER_FEE = 0.0010         # 0.10%
-GRID_FEE_PER_FILL = SPOT_MAKER_FEE * 2  # buy + sell = 0.20% за круг
 
 # =====================================================================
 # Grid: ADX-фильтр + адаптивный sizing
@@ -128,6 +131,14 @@ def compute_grid_params(
 
     if adx_value is not None and adx_value > max_adx:
         result["block_reason"] = "adx"
+        return result
+
+    if (
+        GRID_BLOCK_STRONG_SIGNAL
+        and ml_signal in ("LONG", "SHORT")
+        and ml_signal_strength in ("strong", "very_strong")
+    ):
+        result["block_reason"] = "ml_signal"
         return result
 
     # --- Все фильтры пройдены: адаптивный sizing ---
