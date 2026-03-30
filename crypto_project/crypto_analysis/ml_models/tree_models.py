@@ -85,7 +85,7 @@ class DataTransformer:
             df["date_numeric"] = df["date"].apply(lambda x: x.timestamp())
             df.drop(columns=["date"], inplace=True)
 
-        df.rename(columns=lambda x: x.replace(" ", "_"), inplace=True)
+        df.rename(columns=lambda x: str(x).replace(" ", "_").replace(".", "_"), inplace=True)
 
         if "close_price" not in df.columns:
             raise KeyError(

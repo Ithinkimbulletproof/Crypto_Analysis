@@ -61,6 +61,25 @@ def get_indicators_df(as_of_date=None):
     return df
 
 
+def get_derivatives_df(as_of_date=None):
+    """Загрузить деривативные данные (funding, OI, L/S ratio) из БД."""
+    from crypto_analysis.models import DerivativesData
+
+    qs = DerivativesData.objects.all().values(
+        "cryptocurrency", "date",
+        "funding_rate", "open_interest", "long_ratio", "short_ratio",
+    )
+    if as_of_date:
+        qs = qs.filter(date__lte=pd.to_datetime(as_of_date, unit="s"))
+    df = pd.DataFrame.from_records(qs)
+    if df.empty:
+        return df
+    df["date"] = pd.to_datetime(df["date"], utc=True)
+    df = df.rename(columns={"cryptocurrency": "series"})
+    df = df.sort_values(["series", "date"]).drop_duplicates(subset=["series", "date"], keep="last")
+    return df
+
+
 def build_unified_dataframe(as_of_date=None):
     df_market = get_market_data_df(as_of_date)
     df_indicators = get_indicators_df(as_of_date)
@@ -101,6 +120,39 @@ def build_unified_dataframe(as_of_date=None):
         )
 
     df_merged.rename(columns={"cryptocurrency": "series"}, inplace=True)
+
+    df_deriv = get_derivatives_df(as_of_date)
+    if not df_deriv.empty:
+        deriv_cols = ["funding_rate", "open_interest", "long_ratio", "short_ratio"]
+        for col in deriv_cols:
+            if col not in df_merged.columns:
+                df_merged[col] = np.nan
+                
+        df_deriv_sorted = df_deriv.sort_values("date")
+        for series_name in df_merged["series"].unique():
+            mask = df_merged["series"] == series_name
+            df_part = df_merged.loc[mask].copy().sort_values("date")
+            safe_name = str(series_name).replace("/", "_")
+            df_d = df_deriv_sorted[df_deriv_sorted["series"] == safe_name].copy()
+            if df_d.empty:
+                continue
+            if df_part["date"].dt.tz is None:
+                df_part["date"] = df_part["date"].dt.tz_localize("UTC")
+            if df_d["date"].dt.tz is None:
+                df_d["date"] = df_d["date"].dt.tz_localize("UTC")
+            merged_part = pd.merge_asof(
+                df_part.sort_values("date"),
+                df_d[["date"] + deriv_cols].sort_values("date"),
+                on="date",
+                direction="backward",
+                suffixes=("", "_deriv"),
+            )
+            for col in deriv_cols:
+                df_merged.loc[mask, col] = merged_part[col].values
+
+        for col in deriv_cols:
+            if col not in df_merged.columns:
+                df_merged[col] = np.nan
 
     for col in ["close_price"]:
         if col in df_merged.columns:

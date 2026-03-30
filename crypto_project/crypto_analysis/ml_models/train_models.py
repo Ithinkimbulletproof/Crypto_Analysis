@@ -268,88 +268,186 @@ def train_all_models(
     model_dir = "models"
     os.makedirs(model_dir, exist_ok=True)
 
-    horizon_shift = -1 if horizon == "1h" else -24
-
     df_unified_with_target = df_unified.copy()
-    future_price = df_unified_with_target["close_price"].shift(horizon_shift)
-    price_change = (future_price - df_unified_with_target["close_price"]) / df_unified_with_target["close_price"]
-    
-    # --- Улучшенный динамический порог с адаптивным k и учетом тренда ---
-    returns = df_unified_with_target["close_price"].pct_change()
+
+    # ================================================================
+    # PATH-AWARE TARGET: симуляция SL/TP/trailing по будущим барам
+    #
+    # Вместо «где будет цена через 24h» определяем:
+    #   - LONG (2):  TP вверх сработал раньше SL вниз
+    #   - SHORT (0): TP вниз сработал раньше SL вверх
+    #   - NO_TRADE (1): ни TP, ни SL не достигнуты за окно
+    #
+    # Параметры SL/TP идентичны бэктесту (strategy_config).
+    # ================================================================
+    from crypto_analysis.trading.strategy_config import (
+        ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
+        ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
+        ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
+        MAX_HOLDING_PERIODS,
+        TRAILING_ACTIVATION, TRAILING_LOCK_RATIO,
+        TRAILING_LOCK_150, TRAILING_LOCK_200,
+        DEFAULT_SLIPPAGE, TAKER_FEE, MAKER_FEE,
+    )
+
     horizon_hours = 1 if horizon == "1h" else 24
-    
-    # Улучшенная волатильность: используем EWMA для более стабильной оценки
-    volatility_window = 24
-    alpha = 0.1  # Коэффициент сглаживания для EWMA
-    ewma_volatility = returns.ewm(alpha=alpha, adjust=False).std()
-    rolling_volatility = returns.rolling(window=volatility_window).std()
-    # Комбинируем EWMA и rolling для баланса стабильности и отзывчивости
-    combined_volatility = 0.6 * ewma_volatility + 0.4 * rolling_volatility
-    
-    # Определение рыночного режима через ADX-подобный индикатор
-    # Используем разницу между быстрой и медленной EMA для определения тренда
+    max_holding = MAX_HOLDING_PERIODS.get(horizon, 36)
+    target_strength = "very_strong"
+    sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(target_strength, 3.0)
+    tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(target_strength, 2.0)
+
+    close = df_unified_with_target["close_price"].values
+    high = df_unified_with_target["high_price"].values
+    low = df_unified_with_target["low_price"].values
+    n = len(close)
+
+    # ATR-14 (идентична бэктесту: strategy_utils.compute_atr_series)
+    high_low = np.abs(high - low)
+    high_close = np.empty(n)
+    low_close = np.empty(n)
+    high_close[0] = high_low[0]
+    low_close[0] = high_low[0]
+    high_close[1:] = np.abs(high[1:] - close[:-1])
+    low_close[1:] = np.abs(low[1:] - close[:-1])
+    tr = np.maximum(high_low, np.maximum(high_close, low_close))
+    atr = pd.Series(tr).rolling(14, min_periods=1).mean().values
+
+    fee_round_trip = TAKER_FEE * 2 + DEFAULT_SLIPPAGE * 2
+
+    logger.info(f"  Path-aware target: sl_mult={sl_mult}, tp_mult={tp_mult}, "
+                f"max_holding={max_holding}, fee≈{fee_round_trip*100:.2f}%")
+
+    targets = np.full(n, 1, dtype=np.int32)  # default = NO_TRADE
+
+    def _simulate_direction(entry_idx: int, direction: str) -> float:
+        """
+        Симулирует сделку direction (LONG/SHORT) начиная с бара entry_idx.
+        Возвращает PnL в долях (после комиссий), или NaN если таймаут с нулём.
+        """
+        entry_price = close[entry_idx]
+        cur_atr = atr[entry_idx]
+        if cur_atr <= 0 or np.isnan(cur_atr):
+            return 0.0
+
+        sl_pct = np.clip(cur_atr * sl_mult / entry_price, ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX)
+        tp_pct = np.clip(cur_atr * tp_mult / entry_price, ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX)
+
+        if direction == "LONG":
+            sl_price = entry_price * (1 - sl_pct)
+            tp_price = entry_price * (1 + tp_pct)
+        else:
+            sl_price = entry_price * (1 + sl_pct)
+            tp_price = entry_price * (1 - tp_pct)
+
+        trailing_active = False
+        end_idx = min(entry_idx + max_holding, n - 1)
+
+        for k in range(entry_idx + 1, end_idx + 1):
+            c_high = high[k]
+            c_low = low[k]
+
+            # Trailing: обновить SL если активен
+            if trailing_active:
+                extreme = c_high if direction == "LONG" else c_low
+                if tp_pct > 0:
+                    if direction == "LONG":
+                        progress = (extreme - entry_price) / entry_price / tp_pct
+                    else:
+                        progress = (entry_price - extreme) / entry_price / tp_pct
+                    if progress >= TRAILING_ACTIVATION:
+                        if progress >= 2.0:
+                            lock = TRAILING_LOCK_200
+                        elif progress >= 1.5:
+                            lock = TRAILING_LOCK_150
+                        else:
+                            lock = TRAILING_LOCK_RATIO
+                        if direction == "LONG":
+                            new_sl = entry_price + lock * (extreme - entry_price)
+                            sl_price = max(sl_price, new_sl)
+                        else:
+                            new_sl = entry_price - lock * (entry_price - extreme)
+                            sl_price = min(sl_price, new_sl)
+
+            if direction == "LONG":
+                if c_low <= sl_price:
+                    pnl = (sl_price - entry_price) / entry_price
+                    return pnl - fee_round_trip
+                if not trailing_active and c_high >= tp_price:
+                    trailing_active = True
+                    progress = (c_high - entry_price) / entry_price / tp_pct if tp_pct > 0 else 0
+                    if progress >= TRAILING_ACTIVATION:
+                        lock = TRAILING_LOCK_RATIO
+                        if progress >= 2.0:
+                            lock = TRAILING_LOCK_200
+                        elif progress >= 1.5:
+                            lock = TRAILING_LOCK_150
+                        new_sl = entry_price + lock * (c_high - entry_price)
+                        sl_price = max(sl_price, new_sl)
+            else:
+                if c_high >= sl_price:
+                    pnl = (entry_price - sl_price) / entry_price
+                    return pnl - fee_round_trip
+                if not trailing_active and c_low <= tp_price:
+                    trailing_active = True
+                    progress = (entry_price - c_low) / entry_price / tp_pct if tp_pct > 0 else 0
+                    if progress >= TRAILING_ACTIVATION:
+                        lock = TRAILING_LOCK_RATIO
+                        if progress >= 2.0:
+                            lock = TRAILING_LOCK_200
+                        elif progress >= 1.5:
+                            lock = TRAILING_LOCK_150
+                        new_sl = entry_price - lock * (entry_price - c_low)
+                        sl_price = min(sl_price, new_sl)
+
+        # Timeout: закрытие по close последнего бара
+        if end_idx < n:
+            exit_price = close[min(end_idx, n - 1)]
+            if direction == "LONG":
+                pnl = (exit_price - entry_price) / entry_price
+            else:
+                pnl = (entry_price - exit_price) / entry_price
+            return pnl - fee_round_trip
+        return 0.0
+
+    total_bars = n - max_holding
+    log_step = max(total_bars // 10, 1)
+    logger.info(f"  Симуляция path-aware target для {total_bars} баров...")
+    for i in range(total_bars):
+        if np.isnan(close[i]) or close[i] <= 0:
+            continue
+
+        pnl_long = _simulate_direction(i, "LONG")
+        pnl_short = _simulate_direction(i, "SHORT")
+
+        if pnl_long > 0 and pnl_long >= pnl_short:
+            targets[i] = 2   # LONG
+        elif pnl_short > 0 and pnl_short > pnl_long:
+            targets[i] = 0   # SHORT
+
+        if (i + 1) % log_step == 0:
+            pct = (i + 1) / total_bars * 100
+            longs_so_far = np.sum(targets[:i+1] == 2)
+            shorts_so_far = np.sum(targets[:i+1] == 0)
+            logger.info(f"    {pct:.0f}% ({i+1}/{total_bars}) L={longs_so_far} S={shorts_so_far}")
+
+    df_unified_with_target["target"] = targets
+
+    target_counts = df_unified_with_target["target"].value_counts().sort_index()
+    total = len(df_unified_with_target["target"].dropna())
+    logger.info(f"  Path-aware target distribution:")
+    for cls_val, cnt in target_counts.items():
+        cls_name = {0: "SHORT", 1: "NO_TRADE", 2: "LONG"}.get(cls_val, f"class_{cls_val}")
+        logger.info(f"    {cls_name}: {cnt} ({cnt/total*100:.1f}%)")
+
+    # Режим рынка и сила тренда (для sample weights)
     ema_fast = df_unified_with_target["close_price"].ewm(span=12, adjust=False).mean()
     ema_slow = df_unified_with_target["close_price"].ewm(span=26, adjust=False).mean()
     trend_strength = abs(ema_fast - ema_slow) / df_unified_with_target["close_price"]
-    
-    # Нормализуем силу тренда (0 = флэт, 1 = сильный тренд)
     trend_strength_normalized = (trend_strength - trend_strength.rolling(100).min()) / (
         trend_strength.rolling(100).max() - trend_strength.rolling(100).min() + 1e-8
     )
     trend_strength_normalized = trend_strength_normalized.fillna(0.5)
-    
-    # Адаптивный коэффициент k: выше в тренде, ниже во флэте
-    # Уменьшен диапазон (было 0.3-0.8) для сокращения HOLD-зоны с ~70% до ~50%
-    k_base = 0.35
-    k_trend_adjustment = trend_strength_normalized * 0.15  # Добавляем до 0.15 в тренде
-    k_adaptive = k_base + k_trend_adjustment
-    k_adaptive = k_adaptive.clip(lower=0.2, upper=0.5)
-    
-    # Асимметричные пороги: разные для роста и падения
-    # В тренде вверх более строгий порог для SHORT, в тренде вниз - для LONG
-    price_trend = (ema_fast - ema_slow) / df_unified_with_target["close_price"]
-    price_trend_normalized = np.tanh(price_trend * 100)  # Нормализуем к [-1, 1]
-    
-    # Базовые пороги
-    threshold_base = combined_volatility * np.sqrt(horizon_hours) * k_adaptive
-    
-    # Асимметричные корректировки (сниженный коэффициент 0.1 для более
-    # сбалансированного распределения LONG/SHORT меток)
-    threshold_long = threshold_base * (1 + 0.1 * np.maximum(0, -price_trend_normalized))
-    threshold_short = threshold_base * (1 + 0.1 * np.maximum(0, price_trend_normalized))
-    
-    # Значения по умолчанию и ограничители (снижены для уменьшения HOLD-зоны)
-    default_threshold = 0.003 if horizon == "1h" else 0.010
-    min_threshold = 0.001 if horizon == "1h" else 0.003
-    max_threshold = 0.015 if horizon == "1h" else 0.06
-    
-    threshold_long = threshold_long.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
-    threshold_short = threshold_short.fillna(default_threshold).clip(lower=min_threshold, upper=max_threshold)
-    
-    logger.info(f"Применен улучшенный динамический порог:")
-    logger.info(f"  Средний порог LONG: {threshold_long.mean():.4f}")
-    logger.info(f"  Средний порог SHORT: {threshold_short.mean():.4f}")
-    logger.info(f"  Средний адаптивный k: {k_adaptive.mean():.4f}")
-    logger.info(f"  Средняя сила тренда: {trend_strength_normalized.mean():.4f}")
-    logger.info(f"  Default threshold: {default_threshold}, min: {min_threshold}, max: {max_threshold}")
 
-    # Применяем асимметричные пороги
-    conditions = [
-        price_change > threshold_long,  # LONG: превышение порога роста
-        price_change < -threshold_short  # SHORT: превышение порога падения
-    ]
-    choices = [2, 0]
-    df_unified_with_target["target"] = np.select(conditions, choices, default=1)
-
-    # Логируем распределение классов
-    target_counts = df_unified_with_target["target"].value_counts().sort_index()
-    total = len(df_unified_with_target["target"].dropna())
-    logger.info(f"  Распределение целевой переменной:")
-    for cls_val, cnt in target_counts.items():
-        cls_name = {0: "SHORT", 1: "HOLD", 2: "LONG"}.get(cls_val, f"class_{cls_val}")
-        logger.info(f"    {cls_name}: {cnt} ({cnt/total*100:.1f}%)")
-
-    # Сохраняем информацию о режиме рынка для использования в весах
     df_unified_with_target["trend_strength"] = trend_strength_normalized
     df_unified_with_target["market_regime"] = np.where(
         trend_strength_normalized > 0.6, "trend",
@@ -398,7 +496,7 @@ def train_all_models(
 
     if len(X_sel.columns) > 80:
         logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
-        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
         low_corr_cols = correlations[correlations < 0.03].index.tolist()
         if low_corr_cols and len(X_sel.columns) - len(low_corr_cols) > 20:
             logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
@@ -407,7 +505,7 @@ def train_all_models(
     max_features = 150
     if len(X_sel.columns) > max_features:
         logger.warning(f"⚠️ Слишком много признаков ({len(X_sel.columns)}). Ограничиваем до {max_features} наиболее важных.")
-        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+        correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
         top_features = correlations.nlargest(max_features).index.tolist()
         X_sel = X_sel[top_features]
 
@@ -417,7 +515,7 @@ def train_all_models(
         X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-8)
         X_sel = remove_collinear_features(X_sel, threshold=0.99, method='correlation')
         if len(X_sel.columns) > max_features:
-            correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0)
+            correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
             top_features = correlations.nlargest(max_features).index.tolist()
             X_sel = X_sel[top_features]
 
@@ -651,9 +749,15 @@ def train_all_models(
     if stacking_model:
         stacking_preds = stacking_model.predict(X_stacking)
         stacking_proba = stacking_model.predict_proba(X_stacking)
-        f1_stacking = f1_score(y_holdout_aligned, stacking_preds, average="weighted")
-        precision_stacking = precision_score(y_holdout_aligned, stacking_preds, average="weighted")
-        recall_stacking = recall_score(y_holdout_aligned, stacking_preds, average="weighted")
+        f1_stacking = f1_score(
+            y_holdout_aligned, stacking_preds, average="weighted", zero_division=0
+        )
+        precision_stacking = precision_score(
+            y_holdout_aligned, stacking_preds, average="weighted", zero_division=0
+        )
+        recall_stacking = recall_score(
+            y_holdout_aligned, stacking_preds, average="weighted", zero_division=0
+        )
         roc_auc_stacking = roc_auc_score(y_holdout_aligned, stacking_proba, multi_class='ovr', average='weighted', labels=classes)
         model_name = f"AdvancedStacking:{stacking_model.best_meta_name}"
         eval_rows.append(
@@ -677,9 +781,15 @@ def train_all_models(
     if multi_level_stacking:
         ml_stacking_preds = multi_level_stacking.predict(base_preds_holdout_aligned)
         ml_stacking_proba = multi_level_stacking.predict_proba(base_preds_holdout_aligned)
-        f1_ml_stacking = f1_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
-        precision_ml_stacking = precision_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
-        recall_ml_stacking = recall_score(y_holdout_aligned, ml_stacking_preds, average="weighted")
+        f1_ml_stacking = f1_score(
+            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
+        )
+        precision_ml_stacking = precision_score(
+            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
+        )
+        recall_ml_stacking = recall_score(
+            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
+        )
         roc_auc_ml_stacking = roc_auc_score(y_holdout_aligned, ml_stacking_proba, multi_class='ovr', average='weighted', labels=classes)
         model_name = f"MultiLevelStacking:{multi_level_stacking.level2_name}"
         eval_rows.append(

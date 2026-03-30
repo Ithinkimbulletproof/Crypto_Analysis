@@ -235,6 +235,25 @@ class ModelHealth(models.Model):
         return f"{self.currency}/{self.horizon} | deg={self.degradation_score:.2f} | {self.alert_level}"
 
 
+class DerivativesData(models.Model):
+    """Деривативные данные: фандинг, OI, long/short ratio (Bybit)."""
+    cryptocurrency = models.CharField(max_length=50)
+    date = models.DateTimeField()
+    funding_rate = models.FloatField(null=True, blank=True)
+    open_interest = models.FloatField(null=True, blank=True)
+    long_ratio = models.FloatField(null=True, blank=True)
+    short_ratio = models.FloatField(null=True, blank=True)
+
+    class Meta:
+        unique_together = ("cryptocurrency", "date")
+        indexes = [
+            models.Index(fields=["cryptocurrency", "date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.cryptocurrency} | {self.date} | FR={self.funding_rate}"
+
+
 class AdaptiveSLTPConfig(models.Model):
     """Адаптивные SL/TP множители — обновляются на основе истории сделок."""
 

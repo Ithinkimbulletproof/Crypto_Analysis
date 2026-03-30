@@ -144,7 +144,24 @@ class FeatureEngineer:
             
             df['vol_sma_20'] = df['volume'].rolling(20).mean()
             df['vol_vs_sma20'] = df['volume'] / df['vol_sma_20'].replace(0, np.nan)
-            
+
+            if all(c in df.columns for c in ['open_price', 'high_price', 'low_price', 'close_price']):
+                hl_range = (df['high_price'] - df['low_price']).replace(0, np.nan)
+                buy_frac = (df['close_price'] - df['low_price']) / hl_range
+                sell_frac = (df['high_price'] - df['close_price']) / hl_range
+                buy_frac = buy_frac.fillna(0.5)
+                sell_frac = sell_frac.fillna(0.5)
+
+                buy_vol = df['volume'] * buy_frac
+                sell_vol = df['volume'] * sell_frac
+                delta = buy_vol - sell_vol
+
+                df['cvd'] = delta.cumsum()
+                for w in [6, 12, 24]:
+                    df[f'cvd_sum_{w}'] = delta.rolling(w).sum()
+                df['cvd_slope_12'] = df['cvd'].pct_change(12)
+                df['cvd_vs_price'] = df['cvd'].pct_change(24) - df['close_price'].pct_change(24)
+
         return df
     
     def create_technical_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -302,6 +319,53 @@ class FeatureEngineer:
         
         return df
     
+    def create_derivatives_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Фичи из деривативных данных: funding rate, OI, long/short ratio."""
+        df = df.copy()
+
+        if 'funding_rate' in df.columns:
+            df['funding_rate'] = df['funding_rate'].ffill()
+            df['funding_rate_abs'] = df['funding_rate'].abs()
+            df['funding_rate_ma8'] = df['funding_rate'].rolling(8, min_periods=1).mean()
+            df['funding_rate_std8'] = df['funding_rate'].rolling(8, min_periods=1).std()
+            df['funding_rate_zscore'] = (
+                (df['funding_rate'] - df['funding_rate_ma8'])
+                / (df['funding_rate_std8'] + 1e-10)
+            )
+            df['funding_extreme_pos'] = (df['funding_rate'] > 0.001).astype(int)
+            df['funding_extreme_neg'] = (df['funding_rate'] < -0.001).astype(int)
+
+        if 'open_interest' in df.columns:
+            df['open_interest'] = df['open_interest'].ffill()
+            oi = df['open_interest']
+            df['oi_change_1h'] = oi.pct_change(1)
+            df['oi_change_4h'] = oi.pct_change(4)
+            df['oi_change_24h'] = oi.pct_change(24)
+            df['oi_sma_24'] = oi.rolling(24, min_periods=1).mean()
+            df['oi_vs_sma24'] = oi / df['oi_sma_24'].replace(0, np.nan)
+            if 'close_price' in df.columns:
+                price_chg = df['close_price'].pct_change(24)
+                oi_chg = oi.pct_change(24)
+                df['oi_price_divergence'] = oi_chg - price_chg
+
+        if 'long_ratio' in df.columns and 'short_ratio' in df.columns:
+            df['long_ratio'] = df['long_ratio'].ffill()
+            df['short_ratio'] = df['short_ratio'].ffill()
+            df['ls_ratio'] = df['long_ratio'] / df['short_ratio'].replace(0, np.nan)
+            df['ls_ratio_ma8'] = df['ls_ratio'].rolling(8, min_periods=1).mean()
+            df['ls_imbalance'] = df['long_ratio'] - df['short_ratio']
+            df['ls_crowd_long'] = (df['ls_ratio'] > 1.5).astype(int)
+            df['ls_crowd_short'] = (df['ls_ratio'] < 0.67).astype(int)
+            df['ls_ratio_change_4h'] = df['ls_ratio'].pct_change(4)
+
+        if 'funding_rate' in df.columns and 'open_interest' in df.columns:
+            df['funding_oi_interaction'] = df['funding_rate'] * df.get('oi_change_24h', pd.Series(0, index=df.index))
+
+        if 'funding_rate' in df.columns and 'long_ratio' in df.columns:
+            df['funding_crowd_signal'] = df['funding_rate'] * df.get('ls_imbalance', pd.Series(0, index=df.index))
+
+        return df
+
     def create_advanced_interactions(self, df: pd.DataFrame) -> pd.DataFrame:
         """Создает более сложные взаимодействия между признаками (только наиболее информативные)"""
         df = df.copy()
@@ -375,8 +439,11 @@ class FeatureEngineer:
         logger.info("✅ Созданы признаки волатильности")
         
         df = self.create_volume_features(df)
-        logger.info("✅ Созданы признаки объема (OBV и др.)")
-        
+        logger.info("✅ Созданы признаки объема (OBV, CVD и др.)")
+
+        df = self.create_derivatives_features(df)
+        logger.info("✅ Созданы деривативные признаки (funding, OI, L/S)")
+
         df = self.create_technical_indicators(df)
         logger.info("✅ Созданы технические индикаторы")
         

@@ -182,19 +182,19 @@ def select_features_per_target(
 
 def remove_low_variance_features(X, variance_threshold=1e-6):
     """
-    Удаляет признаки с очень низкой дисперсией (почти константные).
-    
-    Parameters:
-    -----------
-    X : pd.DataFrame
-        DataFrame с признаками
-    variance_threshold : float
-        Минимальная дисперсия для сохранения признака
+    Удаляет признаки с очень низкой дисперсией (почти константные) и полностью пустые.
     """
     X_num = X.select_dtypes(include=[np.number])
     if X_num.empty:
         return X
     
+    # Удаляем полностью пустые колонки
+    nan_cols = X_num.columns[X_num.isna().all()].tolist()
+    if nan_cols:
+        logger.info(f"⚠️ Обнаружено {len(nan_cols)} полностью пустых признаков. Удаляем.")
+        X = X.drop(columns=nan_cols)
+        X_num = X_num.drop(columns=nan_cols)
+        
     variances = X_num.var()
     low_variance_cols = variances[variances < variance_threshold].index.tolist()
     

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from crypto_analysis.ml_models.tree_models import DataTransformer
+from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.hmm_regime import load_hmm, predict_regime, predict_regime_features, predict_regime_features_bulk, _prepare_features as hmm_prepare_features
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
@@ -86,8 +87,10 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
 
         transformer_tree = transformers["tree"]
         
-        # Трансформируем данные ОДИН раз (вместо 3 раз в цикле)
-        X_tree_base = transformer_tree.transform(window.copy())
+        fe = FeatureEngineer()
+        window_enhanced = fe.engineer_features(window.copy())
+
+        X_tree_base = transformer_tree.transform(window_enhanced)
         if not isinstance(X_tree_base, pd.DataFrame):
             X_tree_base = pd.DataFrame(X_tree_base)
         X_tree_base = X_tree_base.fillna(0)

@@ -406,6 +406,275 @@ def fetch_fear_greed_index():
         logger.error(f"Ошибка при загрузке индекса страха и жадности: {str(e)}")
 
 
+# =====================================================================
+# Деривативные данные Bybit: funding, OI, long/short ratio
+# =====================================================================
+
+def _get_bybit_http_session():
+    """Публичная сессия pybit (без ключей) для market-эндпоинтов."""
+    from pybit.unified_trading import HTTP
+    return HTTP(testnet=False)
+
+
+def _bybit_symbol(pair: str) -> str:
+    """BTC/USDT → BTCUSDT, BTC_USDT → BTCUSDT."""
+    return pair.replace("/", "").replace("_", "")
+
+
+def _get_signal_pairs():
+    from django.conf import settings as django_settings
+    pairs = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
+    return sorted(pairs)
+
+
+def fetch_derivatives_data():
+    """Загрузить funding rate, OI, long/short ratio для всех пар."""
+    pairs = _get_signal_pairs()
+    logger.info(f"Загрузка деривативных данных для {len(pairs)} пар...")
+
+    for pair in pairs:
+        symbol = _bybit_symbol(pair)
+        safe_pair = pair.replace("/", "_")
+        try:
+            _fetch_funding_history(symbol, safe_pair)
+        except Exception as e:
+            logger.warning(f"Funding {safe_pair}: {e}")
+        try:
+            _fetch_oi_history(symbol, safe_pair)
+        except Exception as e:
+            logger.warning(f"OI {safe_pair}: {e}")
+        try:
+            _fetch_ls_ratio_history(symbol, safe_pair)
+        except Exception as e:
+            logger.warning(f"L/S {safe_pair}: {e}")
+
+    logger.info("Загрузка деривативных данных завершена")
+
+
+def _fetch_funding_history(symbol: str, safe_pair: str):
+    from crypto_analysis.models import DerivativesData
+
+    session = _get_bybit_http_session()
+
+    last_record = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
+        .order_by("-date")
+        .first()
+    )
+    if last_record:
+        start_ms = int(last_record.date.timestamp() * 1000) + 1
+    else:
+        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
+
+    saved = 0
+    cursor_time = start_ms
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    while cursor_time < now_ms:
+        try:
+            resp = session.get_funding_rate_history(
+                category="linear", symbol=symbol,
+                startTime=cursor_time, endTime=now_ms, limit=200,
+            )
+        except Exception as e:
+            logger.warning(f"Funding API {symbol}: {e}")
+            break
+
+        items = resp.get("result", {}).get("list", [])
+        if not items:
+            break
+
+        records_to_create = []
+        for item in items:
+            ts_ms = int(item["fundingRateTimestamp"])
+            rate = float(item["fundingRate"])
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+            records_to_create.append((dt, rate))
+
+        existing_dates = set(
+            DerivativesData.objects
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records_to_create])
+            .values_list("date", flat=True)
+        )
+
+        new_records = []
+        for dt, rate in records_to_create:
+            if dt not in existing_dates:
+                new_records.append(
+                    DerivativesData(cryptocurrency=safe_pair, date=dt, funding_rate=rate)
+                )
+
+        if new_records:
+            DerivativesData.objects.bulk_create(new_records, ignore_conflicts=True)
+            saved += len(new_records)
+
+        timestamps = [int(item["fundingRateTimestamp"]) for item in items]
+        cursor_time = max(timestamps) + 1
+
+        if len(items) < 200:
+            break
+
+    if saved:
+        logger.info(f"  Funding {safe_pair}: +{saved} записей")
+
+
+def _fetch_oi_history(symbol: str, safe_pair: str):
+    from crypto_analysis.models import DerivativesData
+
+    session = _get_bybit_http_session()
+
+    last_record = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, open_interest__isnull=False)
+        .order_by("-date")
+        .first()
+    )
+    if last_record:
+        start_ms = int(last_record.date.timestamp() * 1000) + 1
+    else:
+        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
+
+    saved = 0
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    cursor_time = start_ms
+
+    while cursor_time < now_ms:
+        try:
+            resp = session.get_open_interest(
+                category="linear", symbol=symbol, intervalTime="1h",
+                startTime=cursor_time, endTime=now_ms, limit=200,
+            )
+        except Exception as e:
+            logger.warning(f"OI API {symbol}: {e}")
+            break
+
+        items = resp.get("result", {}).get("list", [])
+        if not items:
+            break
+
+        batch = []
+        for item in items:
+            ts_ms = int(item["timestamp"])
+            oi_val = float(item["openInterest"])
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+            batch.append((dt, oi_val))
+
+        existing_dates = set(
+            DerivativesData.objects
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in batch])
+            .values_list("date", flat=True)
+        )
+
+        to_create = []
+        to_update_dates = []
+        for dt, oi_val in batch:
+            if dt in existing_dates:
+                to_update_dates.append((dt, oi_val))
+            else:
+                to_create.append(
+                    DerivativesData(cryptocurrency=safe_pair, date=dt, open_interest=oi_val)
+                )
+
+        if to_create:
+            DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
+            saved += len(to_create)
+
+        for dt, oi_val in to_update_dates:
+            DerivativesData.objects.filter(
+                cryptocurrency=safe_pair, date=dt
+            ).update(open_interest=oi_val)
+
+        timestamps = [int(item["timestamp"]) for item in items]
+        cursor_time = max(timestamps) + 1
+
+        if len(items) < 200:
+            break
+
+    if saved:
+        logger.info(f"  OI {safe_pair}: +{saved} записей")
+
+
+def _fetch_ls_ratio_history(symbol: str, safe_pair: str):
+    from crypto_analysis.models import DerivativesData
+
+    session = _get_bybit_http_session()
+
+    last_record = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
+        .order_by("-date")
+        .first()
+    )
+    if last_record:
+        start_ms = int(last_record.date.timestamp() * 1000) + 1
+    else:
+        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
+
+    saved = 0
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    cursor_time = start_ms
+
+    while cursor_time < now_ms:
+        try:
+            resp = session.get_long_short_ratio(
+                category="linear", symbol=symbol, period="1h",
+                startTime=cursor_time, endTime=now_ms, limit=500,
+            )
+        except Exception as e:
+            logger.warning(f"L/S API {symbol}: {e}")
+            break
+
+        items = resp.get("result", {}).get("list", [])
+        if not items:
+            break
+
+        batch = []
+        for item in items:
+            ts_ms = int(item["timestamp"])
+            buy_r = float(item["buyRatio"])
+            sell_r = float(item["sellRatio"])
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+            batch.append((dt, buy_r, sell_r))
+
+        existing_dates = set(
+            DerivativesData.objects
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in batch])
+            .values_list("date", flat=True)
+        )
+
+        to_create = []
+        to_update = []
+        for dt, buy_r, sell_r in batch:
+            if dt in existing_dates:
+                to_update.append((dt, buy_r, sell_r))
+            else:
+                to_create.append(
+                    DerivativesData(
+                        cryptocurrency=safe_pair, date=dt,
+                        long_ratio=buy_r, short_ratio=sell_r,
+                    )
+                )
+
+        if to_create:
+            DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
+            saved += len(to_create)
+
+        for dt, buy_r, sell_r in to_update:
+            DerivativesData.objects.filter(
+                cryptocurrency=safe_pair, date=dt
+            ).update(long_ratio=buy_r, short_ratio=sell_r)
+
+        timestamps = [int(item["timestamp"]) for item in items]
+        cursor_time = max(timestamps) + 1
+
+        if len(items) < 500:
+            break
+
+    if saved:
+        logger.info(f"  L/S {safe_pair}: +{saved} записей")
+
+
 async def run_complete_data_fetch():
     logger.info("Начинаем полную загрузку данных...")
 
@@ -415,6 +684,8 @@ async def run_complete_data_fetch():
         await asyncio.to_thread(fetch_traditional_assets)
 
         await asyncio.to_thread(fetch_fear_greed_index)
+
+        await asyncio.to_thread(fetch_derivatives_data)
 
         logger.info("Полная загрузка данных завершена успешно!")
 
