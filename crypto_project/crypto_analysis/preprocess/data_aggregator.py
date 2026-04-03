@@ -205,6 +205,107 @@ def build_unified_dataframe(as_of_date=None):
                 how="left",
             )
 
+    # --- BTC leading indicator features (added to every coin) ---
+    df_btc = df_merged[df_merged["series"] == main_symbol][
+        ["date", "close_price", "volume"]
+    ].copy().sort_values("date").drop_duplicates(subset=["date"], keep="last")
+    df_btc = df_btc.set_index("date")
+
+    for h in [1, 4, 8, 24]:
+        df_btc[f"btc_return_{h}h"] = df_btc["close_price"].pct_change(h, fill_method=None)
+    df_btc["btc_volume_change_24h"] = df_btc["volume"].pct_change(24, fill_method=None)
+    df_btc["btc_volatility_24h"] = (
+        df_btc["close_price"].pct_change(1, fill_method=None)
+        .rolling(24, min_periods=6).std()
+    )
+
+    btc_feat_cols = [c for c in df_btc.columns if c.startswith("btc_")]
+    if btc_feat_cols:
+        df_btc_feats = df_btc[btc_feat_cols].reset_index()
+        df_merged = pd.merge(df_merged, df_btc_feats, on="date", how="left")
+        logging.info(f"Добавлено {len(btc_feat_cols)} BTC-лидирующих признаков")
+
+    # --- ETF features (if loaded via TRADITIONAL_ASSETS) ---
+    etf_tickers = [a for a in external_assets if a in df_merged["series"].unique()]
+    if etf_tickers:
+        etf_frames = []
+        for etf in etf_tickers:
+            ef = df_merged[df_merged["series"] == etf][
+                ["date", "close_price", "volume"]
+            ].copy().sort_values("date").drop_duplicates(subset=["date"], keep="last")
+            ef = ef.set_index("date")
+            safe = etf.lower().replace("/", "_").replace(" ", "_")
+            ef = ef.rename(columns={
+                "close_price": f"etf_{safe}_close",
+                "volume": f"etf_{safe}_volume",
+            })
+            ef[f"etf_{safe}_return_1d"] = ef[f"etf_{safe}_close"].pct_change(24, fill_method=None)
+            ef[f"etf_{safe}_vol_change"] = ef[f"etf_{safe}_volume"].pct_change(24, fill_method=None)
+            etf_frames.append(ef)
+
+        df_etf = pd.concat(etf_frames, axis=1)
+        etf_vol_cols = [c for c in df_etf.columns if c.endswith("_volume")]
+        if etf_vol_cols:
+            df_etf["etf_total_volume"] = df_etf[etf_vol_cols].sum(axis=1)
+        etf_ret_cols = [c for c in df_etf.columns if c.endswith("_return_1d")]
+        if etf_ret_cols:
+            df_etf["etf_avg_return_1d"] = df_etf[etf_ret_cols].mean(axis=1)
+
+        drop_raw = [c for c in df_etf.columns if c.endswith("_close")]
+        df_etf = df_etf.drop(columns=drop_raw, errors="ignore")
+        df_etf = df_etf.reset_index()
+        df_merged = pd.merge(df_merged, df_etf, on="date", how="left")
+        logging.info(f"Добавлены ETF-признаки: {list(df_etf.columns)}")
+
+    # --- Market-wide derivatives aggregates ---
+    deriv_cols_check = ["funding_rate", "open_interest", "long_ratio", "short_ratio"]
+    has_derivs = all(c in df_merged.columns for c in deriv_cols_check)
+    if has_derivs and df_merged["funding_rate"].notna().sum() > 0:
+        traditional_assets_env = get_traditional_assets_env()
+        trad_names = set(traditional_assets_env.values())
+        exclude_from_agg = external_assets | trad_names | {"FEAR_GREED"}
+
+        df_crypto_only = df_merged[~df_merged["series"].isin(exclude_from_agg)].copy()
+
+        mkt_agg = df_crypto_only.groupby("date").agg(
+            mkt_avg_funding=("funding_rate", "mean"),
+            mkt_avg_ls_ratio=("long_ratio", lambda x: x.mean() if x.notna().any() else np.nan),
+            mkt_total_oi=("open_interest", "sum"),
+        ).reset_index()
+
+        mkt_agg = mkt_agg.sort_values("date")
+        mkt_agg["mkt_oi_change_24h"] = mkt_agg["mkt_total_oi"].pct_change(24, fill_method=None)
+        mkt_agg["mkt_avg_funding_ma8"] = mkt_agg["mkt_avg_funding"].rolling(8, min_periods=1).mean()
+
+        df_merged = pd.merge(df_merged, mkt_agg, on="date", how="left")
+        logging.info("Добавлены агрегированные рыночные деривативные признаки")
+
+    # --- Cross-pair ratios (relative strength vs BTC) ---
+    all_crypto = [s for s in df_merged["series"].unique()
+                  if s not in (external_assets | {"FEAR_GREED"})
+                  and s != main_symbol]
+    if main_symbol:
+        df_btc_close = df_merged[df_merged["series"] == main_symbol][
+            ["date", "close_price"]
+        ].drop_duplicates(subset=["date"], keep="last").rename(
+            columns={"close_price": "_btc_close"}
+        )
+        for alt in all_crypto:
+            mask = df_merged["series"] == alt
+            if mask.sum() == 0:
+                continue
+            alt_part = df_merged.loc[mask, ["date", "close_price"]].copy()
+            merged_ratio = pd.merge(alt_part, df_btc_close, on="date", how="left")
+            ratio = merged_ratio["close_price"] / merged_ratio["_btc_close"].replace(0, np.nan)
+            df_merged.loc[mask, "pair_btc_ratio"] = ratio.values
+            ratio_chg = ratio.pct_change(24, fill_method=None)
+            df_merged.loc[mask, "pair_btc_ratio_change_24h"] = ratio_chg.values
+
+        btc_mask = df_merged["series"] == main_symbol
+        df_merged.loc[btc_mask, "pair_btc_ratio"] = 1.0
+        df_merged.loc[btc_mask, "pair_btc_ratio_change_24h"] = 0.0
+        logging.info(f"Добавлены кросс-парные BTC ratios для {len(all_crypto)} монет")
+
     return df_merged
 
 

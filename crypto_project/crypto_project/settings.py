@@ -186,6 +186,9 @@ SIGNAL_PAIRS = [s.strip() for s in _raw_signal.split(",") if s.strip()]
 CRYPTOPAIRS_UNDERSCORE = [s.replace("/", "_") for s in CRYPTOPAIRS]
 SIGNAL_PAIRS_UNDERSCORE = set(s.replace("/", "_") for s in SIGNAL_PAIRS)
 
+_raw_external = os.getenv("EXTERNAL_ASSETS", "")
+EXTERNAL_ASSETS = [s.strip() for s in _raw_external.split(",") if s.strip()]
+
 # Пороги деградации моделей
 DEGRADATION_THRESHOLD_WARNING = 0.3
 DEGRADATION_THRESHOLD_CRITICAL = 0.5

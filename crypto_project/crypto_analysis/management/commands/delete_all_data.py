@@ -3,17 +3,22 @@ from crypto_analysis.models import (
     IndicatorData,
     MarketData,
     CryptoPrediction,
+    DerivativesData,
 )
 
 
 class Command(BaseCommand):
-    # --- Описание команды для Django ---
     help = "Удаляет все данные из указанных моделей"
 
     def handle(self, *args, **kwargs):
-        # --- Удаление данных из моделей ---
-        # Удаление всех записей из таблиц IndicatorData, MarketData и CryptoPrediction.
-        IndicatorData.objects.all().delete()
-        MarketData.objects.all().delete()
-        CryptoPrediction.objects.all().delete()
+        tables = [
+            ("IndicatorData", IndicatorData),
+            ("MarketData", MarketData),
+            ("CryptoPrediction", CryptoPrediction),
+            ("DerivativesData", DerivativesData),
+        ]
+        for name, model in tables:
+            count, _ = model.objects.all().delete()
+            self.stdout.write(f"  {name}: удалено {count}")
+
         self.stdout.write(self.style.SUCCESS("Все данные успешно удалены"))

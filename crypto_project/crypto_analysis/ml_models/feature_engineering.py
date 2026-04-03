@@ -214,15 +214,17 @@ class FeatureEngineer:
         df['is_trending'] = (df['trend_strength_norm'] > 0.6).astype(int)
         df['is_flat'] = (df['trend_strength_norm'] < 0.4).astype(int)
         
-        # Волатильность режима
+        # Волатильность режима (returns уже безразмерны, нормализуем z-score)
         returns = df['close_price'].pct_change()
         df['volatility_regime'] = returns.rolling(24).std()
-        df['volatility_regime_norm'] = df['volatility_regime'] / df['close_price']
+        vol_rolling_mean = df['volatility_regime'].rolling(100, min_periods=10).mean()
+        vol_rolling_std = df['volatility_regime'].rolling(100, min_periods=10).std()
+        df['volatility_regime_norm'] = (df['volatility_regime'] - vol_rolling_mean) / (vol_rolling_std + 1e-10)
         
         # Высокая/низкая волатильность
-        vol_median = df['volatility_regime_norm'].rolling(100).median()
-        df['is_high_vol'] = (df['volatility_regime_norm'] > vol_median * 1.5).astype(int)
-        df['is_low_vol'] = (df['volatility_regime_norm'] < vol_median * 0.5).astype(int)
+        vol_median = df['volatility_regime'].rolling(100).median()
+        df['is_high_vol'] = (df['volatility_regime'] > vol_median * 1.5).astype(int)
+        df['is_low_vol'] = (df['volatility_regime'] < vol_median * 0.5).astype(int)
         
         return df
     
@@ -338,14 +340,14 @@ class FeatureEngineer:
         if 'open_interest' in df.columns:
             df['open_interest'] = df['open_interest'].ffill()
             oi = df['open_interest']
-            df['oi_change_1h'] = oi.pct_change(1)
-            df['oi_change_4h'] = oi.pct_change(4)
-            df['oi_change_24h'] = oi.pct_change(24)
+            df['oi_change_1h'] = oi.pct_change(1, fill_method=None)
+            df['oi_change_4h'] = oi.pct_change(4, fill_method=None)
+            df['oi_change_24h'] = oi.pct_change(24, fill_method=None)
             df['oi_sma_24'] = oi.rolling(24, min_periods=1).mean()
             df['oi_vs_sma24'] = oi / df['oi_sma_24'].replace(0, np.nan)
             if 'close_price' in df.columns:
-                price_chg = df['close_price'].pct_change(24)
-                oi_chg = oi.pct_change(24)
+                price_chg = df['close_price'].pct_change(24, fill_method=None)
+                oi_chg = oi.pct_change(24, fill_method=None)
                 df['oi_price_divergence'] = oi_chg - price_chg
 
         if 'long_ratio' in df.columns and 'short_ratio' in df.columns:
@@ -356,13 +358,129 @@ class FeatureEngineer:
             df['ls_imbalance'] = df['long_ratio'] - df['short_ratio']
             df['ls_crowd_long'] = (df['ls_ratio'] > 1.5).astype(int)
             df['ls_crowd_short'] = (df['ls_ratio'] < 0.67).astype(int)
-            df['ls_ratio_change_4h'] = df['ls_ratio'].pct_change(4)
+            df['ls_ratio_change_4h'] = df['ls_ratio'].pct_change(4, fill_method=None)
 
         if 'funding_rate' in df.columns and 'open_interest' in df.columns:
             df['funding_oi_interaction'] = df['funding_rate'] * df.get('oi_change_24h', pd.Series(0, index=df.index))
 
         if 'funding_rate' in df.columns and 'long_ratio' in df.columns:
             df['funding_crowd_signal'] = df['funding_rate'] * df.get('ls_imbalance', pd.Series(0, index=df.index))
+
+        return df
+
+    def create_multitimeframe_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Higher-TF indicators (4h, 1d) resampled back to 1h without look-ahead."""
+        df = df.copy()
+        if 'close_price' not in df.columns or len(df) < 48:
+            return df
+
+        close = df['close_price']
+
+        for period, label in [(4, '4h'), (24, '1d')]:
+            close_resampled = close.iloc[::period]
+            rsi_htf = self.ti.rsi(close_resampled, 14)
+            rsi_htf = rsi_htf.reindex(close.index).ffill()
+            df[f'rsi_{label}'] = rsi_htf
+
+            sma_htf = close.rolling(20 * period, min_periods=period).mean()
+            std_htf = close.rolling(20 * period, min_periods=period).std()
+            bb_upper = sma_htf + 2 * std_htf
+            bb_lower = sma_htf - 2 * std_htf
+            bb_range = (bb_upper - bb_lower).replace(0, np.nan)
+            df[f'bb_position_{label}'] = (close - sma_htf) / bb_range
+            df[f'bb_width_{label}'] = bb_range / sma_htf
+
+            ema_fast = close.ewm(span=12 * period, min_periods=period).mean()
+            ema_slow = close.ewm(span=26 * period, min_periods=period).mean()
+            df[f'ema_cross_{label}'] = (ema_fast - ema_slow) / close
+
+            vol_htf = close.pct_change(1).rolling(period * 20, min_periods=period).std()
+            df[f'volatility_{label}'] = vol_htf
+
+        return df
+
+    def create_vwap_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Volume Weighted Average Price and deviations."""
+        df = df.copy()
+        if not all(c in df.columns for c in ['high_price', 'low_price', 'close_price', 'volume']):
+            return df
+
+        typical_price = (df['high_price'] + df['low_price'] + df['close_price']) / 3
+        vol = df['volume'].replace(0, np.nan)
+
+        for win in [24, 72, 168]:
+            cum_tp_vol = (typical_price * vol).rolling(win, min_periods=1).sum()
+            cum_vol = vol.rolling(win, min_periods=1).sum()
+            vwap = cum_tp_vol / cum_vol.replace(0, np.nan)
+            df[f'vwap_{win}h'] = vwap
+            df[f'price_vs_vwap_{win}h'] = (df['close_price'] - vwap) / vwap.replace(0, np.nan)
+
+            sq_dev = ((typical_price - vwap) ** 2 * vol).rolling(win, min_periods=1).sum()
+            vwap_std = np.sqrt(sq_dev / cum_vol.replace(0, np.nan))
+            df[f'vwap_zscore_{win}h'] = (df['close_price'] - vwap) / vwap_std.replace(0, np.nan)
+
+        return df
+
+    def create_mfi_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Money Flow Index — volume-weighted RSI."""
+        df = df.copy()
+        if not all(c in df.columns for c in ['high_price', 'low_price', 'close_price', 'volume']):
+            return df
+
+        typical_price = (df['high_price'] + df['low_price'] + df['close_price']) / 3
+        raw_money_flow = typical_price * df['volume']
+        tp_diff = typical_price.diff()
+
+        for win in [14, 28]:
+            pos_flow = raw_money_flow.where(tp_diff > 0, 0).rolling(win, min_periods=1).sum()
+            neg_flow = raw_money_flow.where(tp_diff < 0, 0).rolling(win, min_periods=1).sum()
+            mfi_ratio = pos_flow / neg_flow.replace(0, np.nan)
+            df[f'mfi_{win}'] = 100 - (100 / (1 + mfi_ratio))
+
+        df['mfi_overbought'] = (df['mfi_14'] > 80).astype(int) if 'mfi_14' in df.columns else 0
+        df['mfi_oversold'] = (df['mfi_14'] < 20).astype(int) if 'mfi_14' in df.columns else 0
+
+        return df
+
+    def create_candlestick_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Quantified candlestick patterns from OHLCV."""
+        df = df.copy()
+        needed = ['open_price', 'high_price', 'low_price', 'close_price']
+        if not all(c in df.columns for c in needed):
+            return df
+
+        o, h, l, c = df['open_price'], df['high_price'], df['low_price'], df['close_price']
+        body = (c - o).abs()
+        full_range = (h - l).replace(0, np.nan)
+        upper_shadow = h - pd.concat([o, c], axis=1).max(axis=1)
+        lower_shadow = pd.concat([o, c], axis=1).min(axis=1) - l
+
+        df['body_ratio'] = body / full_range
+        df['upper_shadow_ratio'] = upper_shadow / full_range
+        df['lower_shadow_ratio'] = lower_shadow / full_range
+
+        small_body = body < full_range * 0.1
+        df['doji'] = (small_body).astype(int)
+
+        bull_body = (c > o).astype("boolean")
+        bear_body = (c < o).astype("boolean")
+        prev_bull = bull_body.shift(1).fillna(False).astype(bool)
+        prev_bear = bear_body.shift(1).fillna(False).astype(bool)
+        curr_wraps_prev = (body > body.shift(1))
+
+        df['bullish_engulfing'] = (bull_body & prev_bear & curr_wraps_prev).astype(int)
+        df['bearish_engulfing'] = (bear_body & prev_bull & curr_wraps_prev).astype(int)
+
+        long_lower = lower_shadow > body * 2
+        short_upper = upper_shadow < body * 0.5
+        df['hammer'] = (long_lower & short_upper & (body > 0)).astype(int)
+
+        long_upper = upper_shadow > body * 2
+        short_lower = lower_shadow < body * 0.5
+        df['shooting_star'] = (long_upper & short_lower & (body > 0)).astype(int)
+
+        avg_body = body.rolling(20, min_periods=5).mean()
+        df['big_candle'] = (body > avg_body * 2).astype(int)
 
         return df
 
@@ -446,6 +564,18 @@ class FeatureEngineer:
 
         df = self.create_technical_indicators(df)
         logger.info("✅ Созданы технические индикаторы")
+
+        df = self.create_multitimeframe_features(df)
+        logger.info("✅ Созданы мульти-таймфрейм признаки (4h, 1d)")
+
+        df = self.create_vwap_features(df)
+        logger.info("✅ Созданы VWAP признаки")
+
+        df = self.create_mfi_features(df)
+        logger.info("✅ Созданы MFI признаки")
+
+        df = self.create_candlestick_features(df)
+        logger.info("✅ Созданы свечные паттерны")
         
         df = self.create_regime_features(df)
         logger.info("✅ Созданы режимные признаки")

@@ -178,9 +178,9 @@ def calculate_indicators(data):
     indicators["EMA 100"] = ta.trend.EMAIndicator(close, window=100).ema_indicator()
 
     indicators["Close Diff 1"] = close.diff(1)
-    indicators["Close Pct Change 1"] = close.pct_change(1)
+    indicators["Close Pct Change 1"] = close.pct_change(1, fill_method=None)
     indicators["Volume Diff 1"] = volume.diff(1)
-    indicators["Volume Pct Change 1"] = volume.pct_change(1)
+    indicators["Volume Pct Change 1"] = volume.pct_change(1, fill_method=None)
 
     indicators_long = indicators.melt(
         id_vars=["date"], var_name="indicator", value_name="value"

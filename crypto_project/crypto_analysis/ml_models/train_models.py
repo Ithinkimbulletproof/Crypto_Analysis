@@ -232,30 +232,79 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, sample_weigh
     if sample_weight is not None:
         sw_tr = sample_weight[:-val_size]
 
-    model = CatBoostClassifier(**best_params)
+    cat_params = best_params.copy()
+    model = CatBoostClassifier(**cat_params)
     logger.info(f"🚀 Запуск обучения CatBoost для {currency}, горизонт {horizon}...")
-    model.fit(
-        X_tr,
-        y_tr,
-        sample_weight=sw_tr,
-        eval_set=(X_val, y_val),
-        use_best_model=True,
-        verbose=False,
-        early_stopping_rounds=100,
-    )
-    importances = model.feature_importances_
-    top_idx = np.argsort(importances)[-20:]
-    top_features = X.columns[top_idx]
-    if use_top_features:
+    try:
         model.fit(
-            X_tr[top_features],
+            X_tr,
             y_tr,
             sample_weight=sw_tr,
-            eval_set=(X_val[top_features], y_val),
+            eval_set=(X_val, y_val),
             use_best_model=True,
             verbose=False,
             early_stopping_rounds=100,
         )
+    except Exception as e:
+        err = str(e).lower()
+        cuda_related = ("cuda" in err) or ("gpu" in err)
+        if not cuda_related:
+            raise
+        logger.warning(
+            "CatBoost GPU failed for %s (%s), retry on CPU: %s",
+            currency,
+            horizon,
+            e,
+        )
+        cat_params["task_type"] = "CPU"
+        cat_params.pop("devices", None)
+        model = CatBoostClassifier(**cat_params)
+        model.fit(
+            X_tr,
+            y_tr,
+            sample_weight=sw_tr,
+            eval_set=(X_val, y_val),
+            use_best_model=True,
+            verbose=False,
+            early_stopping_rounds=100,
+        )
+    importances = model.feature_importances_
+    top_idx = np.argsort(importances)[-20:]
+    top_features = X.columns[top_idx]
+    if use_top_features:
+        try:
+            model.fit(
+                X_tr[top_features],
+                y_tr,
+                sample_weight=sw_tr,
+                eval_set=(X_val[top_features], y_val),
+                use_best_model=True,
+                verbose=False,
+                early_stopping_rounds=100,
+            )
+        except Exception as e:
+            err = str(e).lower()
+            cuda_related = ("cuda" in err) or ("gpu" in err)
+            if not cuda_related:
+                raise
+            logger.warning(
+                "CatBoost GPU top-features failed for %s (%s), retry on CPU: %s",
+                currency,
+                horizon,
+                e,
+            )
+            cat_params["task_type"] = "CPU"
+            cat_params.pop("devices", None)
+            model = CatBoostClassifier(**cat_params)
+            model.fit(
+                X_tr[top_features],
+                y_tr,
+                sample_weight=sw_tr,
+                eval_set=(X_val[top_features], y_val),
+                use_best_model=True,
+                verbose=False,
+                early_stopping_rounds=100,
+            )
     logger.info(f"✅ CatBoost для {currency} ({horizon}) успешно обучен!")
     return model
 
@@ -488,21 +537,21 @@ def train_all_models(
     X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-6)
 
     logger.info("🔍 Удаление мультиколлинеарных признаков...")
-    X_sel = remove_collinear_features(X_sel, threshold=0.97, method='correlation')
+    X_sel = remove_collinear_features(X_sel, threshold=0.995, method='correlation')
 
     logger.info("🔍 Удаление нестабильных признаков...")
-    if len(X_sel.columns) > 30:
-        X_sel = remove_unstable_features(X_sel, y_train, stability_threshold=0.20, window_size=min(100, len(X_sel) // 4))
+    if len(X_sel.columns) > 50:
+        X_sel = remove_unstable_features(X_sel, y_train, stability_threshold=0.40, window_size=min(200, len(X_sel) // 4))
 
-    if len(X_sel.columns) > 80:
+    if len(X_sel.columns) > 120:
         logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
         correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
-        low_corr_cols = correlations[correlations < 0.03].index.tolist()
-        if low_corr_cols and len(X_sel.columns) - len(low_corr_cols) > 20:
+        low_corr_cols = correlations[correlations < 0.01].index.tolist()
+        if low_corr_cols and len(X_sel.columns) - len(low_corr_cols) > 30:
             logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
             X_sel = X_sel.drop(columns=low_corr_cols)
 
-    max_features = 150
+    max_features = 200
     if len(X_sel.columns) > max_features:
         logger.warning(f"⚠️ Слишком много признаков ({len(X_sel.columns)}). Ограничиваем до {max_features} наиболее важных.")
         correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
@@ -513,7 +562,7 @@ def train_all_models(
         logger.warning(f"⚠️ После фильтрации осталось слишком мало признаков ({len(X_sel.columns)}). Откат к базовой фильтрации.")
         X_sel = X_train_raw.copy()
         X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-8)
-        X_sel = remove_collinear_features(X_sel, threshold=0.99, method='correlation')
+        X_sel = remove_collinear_features(X_sel, threshold=0.999, method='correlation')
         if len(X_sel.columns) > max_features:
             correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
             top_features = correlations.nlargest(max_features).index.tolist()

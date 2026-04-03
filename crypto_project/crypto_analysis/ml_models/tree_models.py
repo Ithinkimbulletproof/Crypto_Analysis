@@ -137,7 +137,22 @@ def train_model_on_fold(X_train, y_train, model_type, params):
         if 'n_estimators' in cat_params:
             cat_params['iterations'] = cat_params.pop('n_estimators')
         model = CatBoostClassifier(**cat_params, verbose=0)
-        model.fit(X_train, y_train)
+        try:
+            model.fit(X_train, y_train)
+        except Exception as e:
+            err = str(e).lower()
+            cuda_related = ("cuda" in err) or ("gpu" in err)
+            if not cuda_related:
+                raise
+            logging.warning(
+                "CatBoost fold training failed on GPU, switching to CPU: %s",
+                e,
+            )
+            cpu_params = cat_params.copy()
+            cpu_params["task_type"] = "CPU"
+            cpu_params.pop("devices", None)
+            model = CatBoostClassifier(**cpu_params, verbose=0)
+            model.fit(X_train, y_train)
     else:
         raise ValueError(f"Неподдерживаемый тип модели: {model_type}")
 

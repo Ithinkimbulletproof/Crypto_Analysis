@@ -1,4 +1,5 @@
 import os
+import time
 import asyncio
 import platform
 import logging
@@ -29,9 +30,15 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+HISTORY_DAYS = 365 * 6
+DERIV_REQUEST_PAUSE_SEC = 0.5
+DERIV_MAX_RETRIES = 5
+DERIV_RETRY_BACKOFF_BASE = 3.0
+DERIV_SESSION_TIMEOUT = 30
+
 
 def get_default_start_date():
-    start_date = datetime.now() - timedelta(days=2655)  # 7 years + 100 days
+    start_date = datetime.now() - timedelta(days=HISTORY_DAYS)
     return int(start_date.timestamp() * 1000)
 
 
@@ -245,27 +252,38 @@ def get_scalar(val, colname, ticker, i, logger):
         return None
 
 
+def _yf_download_safe(ticker, interval, period="max", retries=3):
+    """Download with retry and MultiIndex flattening."""
+    for attempt in range(retries):
+        try:
+            df = yf.download(
+                ticker, interval=interval, period=period,
+                auto_adjust=True, repair=True, threads=False, progress=False,
+            )
+            if df is None or not hasattr(df, "empty"):
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.droplevel(1)
+            if df.empty or len(df) == 0:
+                continue
+            return df
+        except Exception as e:
+            logger.warning(f"yfinance {ticker} ({interval}) attempt {attempt+1}/{retries}: {e}")
+            time.sleep(1)
+    return None
+
+
 def fetch_and_save_ticker_data(args):
     ticker, name = args
     try:
         logger.info(f"Загрузка данных для {ticker} ({name})...")
-        df = yf.download(
-            ticker, interval="1h", period="max", auto_adjust=True, repair=True
-        )
-        if df is None or getattr(df, "empty", True):
+        df = _yf_download_safe(ticker, interval="1h")
+        if df is None:
             logger.warning(f"Нет часовых данных для {ticker}, пробую дневные...")
-            df = yf.download(
-                ticker, interval="1d", period="max", auto_adjust=True, repair=True
-            )
-            if df is None or getattr(df, "empty", True):
+            df = _yf_download_safe(ticker, interval="1d")
+            if df is None:
                 logger.warning(f"Нет данных для {ticker} даже на дневном интервале.")
                 return f"{ticker}: нет данных"
-        if isinstance(df.columns, pd.MultiIndex):
-            try:
-                df.columns = df.columns.droplevel(1)
-            except Exception as e:
-                logger.error(f"{ticker}: не удалось сплющить MultiIndex: {e}")
-                return f"{ticker}: ошибка MultiIndex - {e}"
         logger.info(f"Загружено {len(df)} записей для {ticker}")
         df = df.reset_index()
         date_col = None
@@ -353,13 +371,9 @@ def fetch_traditional_assets():
         )
         return
     logger.info(f"Загрузка традиционных активов: {list(traditional_assets.keys())}")
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [
-            executor.submit(fetch_and_save_ticker_data, (ticker, name))
-            for ticker, name in traditional_assets.items()
-        ]
-        for future in as_completed(futures):
-            logger.info(future.result())
+    for ticker, name in traditional_assets.items():
+        result = fetch_and_save_ticker_data((ticker, name))
+        logger.info(result)
     logger.info("Загрузка традиционных активов завершена")
 
 
@@ -413,7 +427,7 @@ def fetch_fear_greed_index():
 def _get_bybit_http_session():
     """Публичная сессия pybit (без ключей) для market-эндпоинтов."""
     from pybit.unified_trading import HTTP
-    return HTTP(testnet=False)
+    return HTTP(testnet=False, timeout=DERIV_SESSION_TIMEOUT)
 
 
 def _bybit_symbol(pair: str) -> str:
@@ -451,228 +465,334 @@ def fetch_derivatives_data():
     logger.info("Загрузка деривативных данных завершена")
 
 
-def _fetch_funding_history(symbol: str, safe_pair: str):
-    from crypto_analysis.models import DerivativesData
+def _backfill_pages(fetch_fn, symbol, safe_pair, end_ms, stop_ms,
+                    parse_fn, save_fn, page_limit, ts_field, label):
+    """
+    Универсальная обратная пагинация для Bybit V5 market-эндпоинтов.
 
-    session = _get_bybit_http_session()
+    Bybit возвращает данные от новых к старым. Мы двигаемся назад:
+    endTime → min(timestamps) - 1 → ... → stop_ms.
 
-    last_record = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
-        .order_by("-date")
-        .first()
-    )
-    if last_record:
-        start_ms = int(last_record.date.timestamp() * 1000) + 1
-    else:
-        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
-
+    Грузит всё до конца (без лимита страниц), с ретраями и паузами.
+    """
     saved = 0
-    cursor_time = start_ms
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    end_cursor = end_ms
+    pages = 0
+    consecutive_errors = 0
 
-    while cursor_time < now_ms:
-        try:
-            resp = session.get_funding_rate_history(
-                category="linear", symbol=symbol,
-                startTime=cursor_time, endTime=now_ms, limit=200,
-            )
-        except Exception as e:
-            logger.warning(f"Funding API {symbol}: {e}")
-            break
+    while end_cursor > stop_ms:
+        resp = None
+        for attempt in range(1, DERIV_MAX_RETRIES + 1):
+            try:
+                resp = fetch_fn(endTime=end_cursor, limit=page_limit)
+                consecutive_errors = 0
+                break
+            except Exception as e:
+                if attempt >= DERIV_MAX_RETRIES:
+                    logger.warning(
+                        f"{label} API {symbol}: {e} "
+                        f"(все {DERIV_MAX_RETRIES} попыток исчерпаны)"
+                    )
+                    consecutive_errors += 1
+                    resp = None
+                else:
+                    backoff = DERIV_RETRY_BACKOFF_BASE * attempt
+                    logger.info(
+                        f"  {label} {symbol}: таймаут, повтор "
+                        f"{attempt}/{DERIV_MAX_RETRIES} через {backoff:.0f}с..."
+                    )
+                    time.sleep(backoff)
+
+        if resp is None:
+            if consecutive_errors >= 2:
+                logger.warning(
+                    f"  {label} {safe_pair}: 2 подряд неудачных страницы, "
+                    f"прерываем (продолжим на след. запуске)"
+                )
+                break
+            time.sleep(DERIV_RETRY_BACKOFF_BASE * 2)
+            continue
 
         items = resp.get("result", {}).get("list", [])
         if not items:
             break
 
-        records_to_create = []
-        for item in items:
-            ts_ms = int(item["fundingRateTimestamp"])
-            rate = float(item["fundingRate"])
-            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            records_to_create.append((dt, rate))
+        new_count = save_fn(items)
+        saved += new_count
+        pages += 1
 
-        existing_dates = set(
-            DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records_to_create])
-            .values_list("date", flat=True)
-        )
+        timestamps = [int(item[ts_field]) for item in items]
+        end_cursor = min(timestamps) - 1
 
-        new_records = []
-        for dt, rate in records_to_create:
-            if dt not in existing_dates:
-                new_records.append(
-                    DerivativesData(cryptocurrency=safe_pair, date=dt, funding_rate=rate)
-                )
+        if pages % 50 == 0:
+            logger.info(
+                f"  {label} {safe_pair}: страниц={pages}, записей=+{saved}..."
+            )
 
-        if new_records:
-            DerivativesData.objects.bulk_create(new_records, ignore_conflicts=True)
-            saved += len(new_records)
-
-        timestamps = [int(item["fundingRateTimestamp"]) for item in items]
-        cursor_time = max(timestamps) + 1
-
-        if len(items) < 200:
+        if len(items) < page_limit:
             break
 
-    if saved:
-        logger.info(f"  Funding {safe_pair}: +{saved} записей")
+        time.sleep(DERIV_REQUEST_PAUSE_SEC)
+
+    return saved, pages
+
+
+def _fetch_funding_history(symbol: str, safe_pair: str):
+    from crypto_analysis.models import DerivativesData
+
+    session = _get_bybit_http_session()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    floor_ms = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
+
+    earliest = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
+        .order_by("date").first()
+    )
+    latest = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
+        .order_by("-date").first()
+    )
+
+    def _fetch_page(**kwargs):
+        return session.get_funding_rate_history(
+            category="linear", symbol=symbol, **kwargs)
+
+    def _save_batch(items):
+        records = []
+        for item in items:
+            ts_ms = int(item["fundingRateTimestamp"])
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+            records.append((dt, float(item["fundingRate"])))
+
+        existing = set(
+            DerivativesData.objects
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
+            .values_list("date", flat=True)
+        )
+        new = [
+            DerivativesData(cryptocurrency=safe_pair, date=dt, funding_rate=rate)
+            for dt, rate in records if dt not in existing
+        ]
+        if new:
+            DerivativesData.objects.bulk_create(new, ignore_conflicts=True)
+        return len(new)
+
+    total = 0
+
+    if latest:
+        n, _ = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=int(latest.date.timestamp() * 1000),
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
+        )
+        total += n
+
+    if earliest:
+        earliest_ms = int(earliest.date.timestamp() * 1000)
+        if earliest_ms > floor_ms:
+            n, p = _backfill_pages(
+                _fetch_page, symbol, safe_pair,
+                end_ms=earliest_ms - 1,
+                stop_ms=floor_ms,
+                parse_fn=None, save_fn=_save_batch,
+                page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
+            )
+            total += n
+    elif not latest:
+        n, p = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=floor_ms,
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
+        )
+        total += n
+
+    if total:
+        logger.info(f"  Funding {safe_pair}: +{total} записей")
 
 
 def _fetch_oi_history(symbol: str, safe_pair: str):
     from crypto_analysis.models import DerivativesData
 
     session = _get_bybit_http_session()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    floor_ms = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
 
-    last_record = (
+    earliest = (
         DerivativesData.objects
         .filter(cryptocurrency=safe_pair, open_interest__isnull=False)
-        .order_by("-date")
-        .first()
+        .order_by("date").first()
     )
-    if last_record:
-        start_ms = int(last_record.date.timestamp() * 1000) + 1
-    else:
-        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
+    latest = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, open_interest__isnull=False)
+        .order_by("-date").first()
+    )
 
-    saved = 0
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    cursor_time = start_ms
+    def _fetch_page(**kwargs):
+        return session.get_open_interest(
+            category="linear", symbol=symbol, intervalTime="1h", **kwargs)
 
-    while cursor_time < now_ms:
-        try:
-            resp = session.get_open_interest(
-                category="linear", symbol=symbol, intervalTime="1h",
-                startTime=cursor_time, endTime=now_ms, limit=200,
-            )
-        except Exception as e:
-            logger.warning(f"OI API {symbol}: {e}")
-            break
-
-        items = resp.get("result", {}).get("list", [])
-        if not items:
-            break
-
-        batch = []
+    def _save_batch(items):
+        records = []
         for item in items:
             ts_ms = int(item["timestamp"])
-            oi_val = float(item["openInterest"])
             dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            batch.append((dt, oi_val))
+            records.append((dt, float(item["openInterest"])))
 
-        existing_dates = set(
+        existing = set(
             DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in batch])
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
             .values_list("date", flat=True)
         )
 
-        to_create = []
-        to_update_dates = []
-        for dt, oi_val in batch:
-            if dt in existing_dates:
-                to_update_dates.append((dt, oi_val))
-            else:
-                to_create.append(
-                    DerivativesData(cryptocurrency=safe_pair, date=dt, open_interest=oi_val)
-                )
+        to_create = [
+            DerivativesData(cryptocurrency=safe_pair, date=dt, open_interest=oi)
+            for dt, oi in records if dt not in existing
+        ]
+        to_update = [(dt, oi) for dt, oi in records if dt in existing]
 
         if to_create:
             DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
-            saved += len(to_create)
-
-        for dt, oi_val in to_update_dates:
+        for dt, oi in to_update:
             DerivativesData.objects.filter(
                 cryptocurrency=safe_pair, date=dt
-            ).update(open_interest=oi_val)
+            ).update(open_interest=oi)
 
-        timestamps = [int(item["timestamp"]) for item in items]
-        cursor_time = max(timestamps) + 1
+        return len(to_create)
 
-        if len(items) < 200:
-            break
+    total = 0
 
-    if saved:
-        logger.info(f"  OI {safe_pair}: +{saved} записей")
+    if latest:
+        n, _ = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=int(latest.date.timestamp() * 1000),
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=200, ts_field="timestamp", label="OI",
+        )
+        total += n
+
+    if earliest:
+        earliest_ms = int(earliest.date.timestamp() * 1000)
+        if earliest_ms > floor_ms:
+            n, p = _backfill_pages(
+                _fetch_page, symbol, safe_pair,
+                end_ms=earliest_ms - 1,
+                stop_ms=floor_ms,
+                parse_fn=None, save_fn=_save_batch,
+                page_limit=200, ts_field="timestamp", label="OI",
+            )
+            total += n
+    elif not latest:
+        n, p = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=floor_ms,
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=200, ts_field="timestamp", label="OI",
+        )
+        total += n
+
+    if total:
+        logger.info(f"  OI {safe_pair}: +{total} записей")
 
 
 def _fetch_ls_ratio_history(symbol: str, safe_pair: str):
     from crypto_analysis.models import DerivativesData
 
     session = _get_bybit_http_session()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    ls_floor = int(datetime(2020, 7, 20, tzinfo=timezone.utc).timestamp() * 1000)
+    history_floor = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
+    floor_ms = max(ls_floor, history_floor)
 
-    last_record = (
+    earliest = (
         DerivativesData.objects
         .filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
-        .order_by("-date")
-        .first()
+        .order_by("date").first()
     )
-    if last_record:
-        start_ms = int(last_record.date.timestamp() * 1000) + 1
-    else:
-        start_ms = int((datetime.now(timezone.utc) - timedelta(days=730)).timestamp() * 1000)
+    latest = (
+        DerivativesData.objects
+        .filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
+        .order_by("-date").first()
+    )
 
-    saved = 0
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    cursor_time = start_ms
+    def _fetch_page(**kwargs):
+        return session.get_long_short_ratio(
+            category="linear", symbol=symbol, period="1h", **kwargs)
 
-    while cursor_time < now_ms:
-        try:
-            resp = session.get_long_short_ratio(
-                category="linear", symbol=symbol, period="1h",
-                startTime=cursor_time, endTime=now_ms, limit=500,
-            )
-        except Exception as e:
-            logger.warning(f"L/S API {symbol}: {e}")
-            break
-
-        items = resp.get("result", {}).get("list", [])
-        if not items:
-            break
-
-        batch = []
+    def _save_batch(items):
+        records = []
         for item in items:
             ts_ms = int(item["timestamp"])
-            buy_r = float(item["buyRatio"])
-            sell_r = float(item["sellRatio"])
             dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            batch.append((dt, buy_r, sell_r))
+            records.append((dt, float(item["buyRatio"]), float(item["sellRatio"])))
 
-        existing_dates = set(
+        existing = set(
             DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in batch])
+            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
             .values_list("date", flat=True)
         )
 
-        to_create = []
-        to_update = []
-        for dt, buy_r, sell_r in batch:
-            if dt in existing_dates:
-                to_update.append((dt, buy_r, sell_r))
-            else:
-                to_create.append(
-                    DerivativesData(
-                        cryptocurrency=safe_pair, date=dt,
-                        long_ratio=buy_r, short_ratio=sell_r,
-                    )
-                )
+        to_create = [
+            DerivativesData(
+                cryptocurrency=safe_pair, date=dt,
+                long_ratio=buy_r, short_ratio=sell_r,
+            )
+            for dt, buy_r, sell_r in records if dt not in existing
+        ]
+        to_update = [(dt, buy_r, sell_r) for dt, buy_r, sell_r in records if dt in existing]
 
         if to_create:
             DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
-            saved += len(to_create)
-
         for dt, buy_r, sell_r in to_update:
             DerivativesData.objects.filter(
                 cryptocurrency=safe_pair, date=dt
             ).update(long_ratio=buy_r, short_ratio=sell_r)
 
-        timestamps = [int(item["timestamp"]) for item in items]
-        cursor_time = max(timestamps) + 1
+        return len(to_create)
 
-        if len(items) < 500:
-            break
+    total = 0
 
-    if saved:
-        logger.info(f"  L/S {safe_pair}: +{saved} записей")
+    if latest:
+        n, _ = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=int(latest.date.timestamp() * 1000),
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=500, ts_field="timestamp", label="L/S",
+        )
+        total += n
+
+    if earliest:
+        earliest_ms = int(earliest.date.timestamp() * 1000)
+        if earliest_ms > floor_ms:
+            n, p = _backfill_pages(
+                _fetch_page, symbol, safe_pair,
+                end_ms=earliest_ms - 1,
+                stop_ms=floor_ms,
+                parse_fn=None, save_fn=_save_batch,
+                page_limit=500, ts_field="timestamp", label="L/S",
+            )
+            total += n
+    elif not latest:
+        n, p = _backfill_pages(
+            _fetch_page, symbol, safe_pair,
+            end_ms=now_ms,
+            stop_ms=floor_ms,
+            parse_fn=None, save_fn=_save_batch,
+            page_limit=500, ts_field="timestamp", label="L/S",
+        )
+        total += n
+
+    if total:
+        logger.info(f"  L/S {safe_pair}: +{total} записей")
 
 
 async def run_complete_data_fetch():

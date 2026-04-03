@@ -152,34 +152,6 @@ def load_and_preprocess_data_by_currency():
     return data_by_currency
 
 
-def select_features_per_target(
-    X_all,
-    y,
-    target_column,
-    var_threshold=1e-4,
-    corr_threshold=0.05,
-):
-    cache_key = hash((id(X_all), id(y), target_column, var_threshold, corr_threshold))
-    if cache_key in feature_cache:
-        return feature_cache[cache_key]
-
-    X = X_all.select_dtypes(include=[np.number])
-
-    variances = X.var()
-    valid_variances = variances.dropna()
-    features_high_var = valid_variances.index[valid_variances > var_threshold].tolist()
-
-    X_filtered = X[features_high_var]
-
-    corr = X_filtered.corrwith(y[target_column]).abs()
-    valid_corr = corr.dropna()
-    selected_features = valid_corr.index[valid_corr > corr_threshold].tolist()
-
-    feature_cache[cache_key] = selected_features
-    logger.info(f"✅ Отобраны признаки для {target_column}: {selected_features}")
-    return selected_features
-
-
 def remove_low_variance_features(X, variance_threshold=1e-6):
     """
     Удаляет признаки с очень низкой дисперсией (почти константные) и полностью пустые.
@@ -187,8 +159,7 @@ def remove_low_variance_features(X, variance_threshold=1e-6):
     X_num = X.select_dtypes(include=[np.number])
     if X_num.empty:
         return X
-    
-    # Удаляем полностью пустые колонки
+
     nan_cols = X_num.columns[X_num.isna().all()].tolist()
     if nan_cols:
         logger.info(f"⚠️ Обнаружено {len(nan_cols)} полностью пустых признаков. Удаляем.")
@@ -385,36 +356,36 @@ def save_model_with_metadata(
 
 param_grids = {
     "xgb": {
-        "n_estimators": (200, 800),
-        "max_depth": (4, 8),
-        "learning_rate": (0.01, 0.15),
-        "subsample": (0.7, 1.0),
-        "colsample_bytree": (0.7, 1.0),
-        "reg_alpha": (0, 3),
-        "reg_lambda": (0, 3),
-        "min_child_weight": (1, 5),
-        "gamma": (0, 2),
+        "n_estimators": (300, 1500),
+        "max_depth": (3, 10),
+        "learning_rate": (0.005, 0.15),
+        "subsample": (0.6, 1.0),
+        "colsample_bytree": (0.4, 0.9),
+        "reg_alpha": (0, 5),
+        "reg_lambda": (0, 5),
+        "min_child_weight": (1, 10),
+        "gamma": (0, 3),
     },
     "lgb": {
-        "n_estimators": (200, 800),
-        "learning_rate": (0.01, 0.15),
-        "num_leaves": (31, 100),
-        "max_depth": (4, 8),
-        "subsample": (0.7, 1.0),
-        "colsample_bytree": (0.7, 1.0),
-        "reg_alpha": (0, 3),
-        "reg_lambda": (0, 3),
-        "min_child_samples": (10, 30),
-        "min_child_weight": (0.001, 5),
+        "n_estimators": (300, 1500),
+        "learning_rate": (0.005, 0.15),
+        "num_leaves": (20, 200),
+        "max_depth": (3, 10),
+        "subsample": (0.6, 1.0),
+        "colsample_bytree": (0.4, 0.9),
+        "reg_alpha": (0, 5),
+        "reg_lambda": (0, 5),
+        "min_child_samples": (20, 100),
+        "min_child_weight": (0.001, 10),
     },
     "catboost": {
-        "iterations": (200, 800),
-        "depth": (4, 8),
-        "learning_rate": (0.01, 0.15),
-        "l2_leaf_reg": (1, 10),
-        "border_count": (32, 128),
-        "bagging_temperature": (0, 3),
-        "random_strength": (0, 3),
+        "iterations": (300, 1500),
+        "depth": (4, 10),
+        "learning_rate": (0.005, 0.15),
+        "l2_leaf_reg": (1, 15),
+        "border_count": (32, 255),
+        "bagging_temperature": (0, 5),
+        "random_strength": (0, 5),
     },
 }
 
