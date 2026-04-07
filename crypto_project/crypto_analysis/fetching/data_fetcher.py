@@ -31,7 +31,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 HISTORY_DAYS = 365 * 6
-DERIV_REQUEST_PAUSE_SEC = 0.5
+DERIV_REQUEST_PAUSE_SEC = 0.2
 DERIV_MAX_RETRIES = 5
 DERIV_RETRY_BACKOFF_BASE = 3.0
 DERIV_SESSION_TIMEOUT = 30
@@ -192,7 +192,7 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe, las
 
 
 async def fetch_crypto_data():
-    exchanges = [ccxt_async.binance(), ccxt_async.bybit()]
+    exchanges = [ccxt_async.bybit()]
     from django.conf import settings as django_settings
     # Объединяем CRYPTOPAIRS и SIGNAL_PAIRS без дублей, т.к. обучение/данные
     # должны покрывать как фоновые, так и сигнальные пары.
@@ -371,8 +371,9 @@ def fetch_traditional_assets():
         )
         return
     logger.info(f"Загрузка традиционных активов: {list(traditional_assets.keys())}")
-    for ticker, name in traditional_assets.items():
-        result = fetch_and_save_ticker_data((ticker, name))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(fetch_and_save_ticker_data, traditional_assets.items()))
+    for result in results:
         logger.info(result)
     logger.info("Загрузка традиционных активов завершена")
 
@@ -441,26 +442,32 @@ def _get_signal_pairs():
     return sorted(pairs)
 
 
+DERIV_MAX_WORKERS = 5
+
+
 def fetch_derivatives_data():
-    """Загрузить funding rate, OI, long/short ratio для всех пар."""
+    """Загрузить funding rate, OI, long/short ratio для всех пар (параллельно)."""
     pairs = _get_signal_pairs()
     logger.info(f"Загрузка деривативных данных для {len(pairs)} пар...")
 
+    tasks = []
     for pair in pairs:
         symbol = _bybit_symbol(pair)
         safe_pair = pair.replace("/", "_")
+        tasks.append(("funding", _fetch_funding_history, symbol, safe_pair))
+        tasks.append(("oi", _fetch_oi_history, symbol, safe_pair))
+        tasks.append(("ls", _fetch_ls_ratio_history, symbol, safe_pair))
+
+    def _run_deriv_task(task):
+        label, fn, sym, sp = task
         try:
-            _fetch_funding_history(symbol, safe_pair)
+            close_old_connections()
+            fn(sym, sp)
         except Exception as e:
-            logger.warning(f"Funding {safe_pair}: {e}")
-        try:
-            _fetch_oi_history(symbol, safe_pair)
-        except Exception as e:
-            logger.warning(f"OI {safe_pair}: {e}")
-        try:
-            _fetch_ls_ratio_history(symbol, safe_pair)
-        except Exception as e:
-            logger.warning(f"L/S {safe_pair}: {e}")
+            logger.warning(f"{label.upper()} {sp}: {e}")
+
+    with ThreadPoolExecutor(max_workers=DERIV_MAX_WORKERS) as pool:
+        list(pool.map(_run_deriv_task, tasks))
 
     logger.info("Загрузка деривативных данных завершена")
 

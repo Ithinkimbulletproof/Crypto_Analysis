@@ -20,11 +20,15 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
+TELEGRAM_ENABLED = False
+
 TELEGRAM_BOT_TOKEN = settings.TELEGRAM_BOT_TOKEN
 TELEGRAM_CHAT_ID = settings.TELEGRAM_CHAT_ID
 
 
 def _is_configured() -> bool:
+    if not TELEGRAM_ENABLED:
+        return False
     return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
 
 

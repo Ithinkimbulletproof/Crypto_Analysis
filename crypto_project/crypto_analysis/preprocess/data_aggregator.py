@@ -122,37 +122,29 @@ def build_unified_dataframe(as_of_date=None):
     df_merged.rename(columns={"cryptocurrency": "series"}, inplace=True)
 
     df_deriv = get_derivatives_df(as_of_date)
+    deriv_cols = ["funding_rate", "open_interest", "long_ratio", "short_ratio"]
     if not df_deriv.empty:
-        deriv_cols = ["funding_rate", "open_interest", "long_ratio", "short_ratio"]
-        for col in deriv_cols:
-            if col not in df_merged.columns:
-                df_merged[col] = np.nan
-                
-        df_deriv_sorted = df_deriv.sort_values("date")
-        for series_name in df_merged["series"].unique():
-            mask = df_merged["series"] == series_name
-            df_part = df_merged.loc[mask].copy().sort_values("date")
-            safe_name = str(series_name).replace("/", "_")
-            df_d = df_deriv_sorted[df_deriv_sorted["series"] == safe_name].copy()
-            if df_d.empty:
-                continue
-            if df_part["date"].dt.tz is None:
-                df_part["date"] = df_part["date"].dt.tz_localize("UTC")
-            if df_d["date"].dt.tz is None:
-                df_d["date"] = df_d["date"].dt.tz_localize("UTC")
-            merged_part = pd.merge_asof(
-                df_part.sort_values("date"),
-                df_d[["date"] + deriv_cols].sort_values("date"),
-                on="date",
-                direction="backward",
-                suffixes=("", "_deriv"),
-            )
-            for col in deriv_cols:
-                df_merged.loc[mask, col] = merged_part[col].values
+        df_merged["_dk"] = df_merged["series"].str.replace("/", "_")
+        deriv_merge = df_deriv[["date", "series"] + deriv_cols].copy()
+        deriv_merge = deriv_merge.rename(columns={"series": "_dk"})
 
-        for col in deriv_cols:
-            if col not in df_merged.columns:
-                df_merged[col] = np.nan
+        if df_merged["date"].dt.tz is None:
+            df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
+        if deriv_merge["date"].dt.tz is None:
+            deriv_merge["date"] = deriv_merge["date"].dt.tz_localize("UTC")
+
+        df_merged = df_merged.sort_values("date")
+        deriv_merge = deriv_merge.sort_values("date")
+
+        df_merged = pd.merge_asof(
+            df_merged, deriv_merge,
+            on="date", by="_dk", direction="backward",
+        )
+        df_merged.drop(columns=["_dk"], inplace=True)
+
+    for col in deriv_cols:
+        if col not in df_merged.columns:
+            df_merged[col] = np.nan
 
     for col in ["close_price"]:
         if col in df_merged.columns:
@@ -177,33 +169,35 @@ def build_unified_dataframe(as_of_date=None):
 
     df_main = df_merged[df_merged["series"] == main_symbol][
         ["date", "close_price"]
-    ].copy()
+    ].copy().drop_duplicates(subset=["date"], keep="last")
     df_main = df_main.rename(columns={"close_price": f"close_{main_symbol}"})
     df_main = df_main.set_index("date")
 
+    all_corr_series = {}
     for asset in external_assets:
         if asset not in df_merged["series"].unique():
             continue
         df_ext = df_merged[df_merged["series"] == asset][
             ["date", "close_price"]
-        ].copy()
+        ].copy().drop_duplicates(subset=["date"], keep="last")
         df_ext = df_ext.rename(columns={"close_price": f"close_{asset}"})
         df_ext = df_ext.set_index("date")
         df_corr = df_main.join(df_ext, how="inner")
         for win in windows:
             win_h = win * 24
             col_name = f"corr_{main_symbol.lower()}_{asset.lower()}_{win}d"
-            df_corr[col_name] = (
+            all_corr_series[col_name] = (
                 df_corr[f"close_{main_symbol}"]
                 .rolling(window=win_h, min_periods=12)
                 .corr(df_corr[f"close_{asset}"])
             )
-            df_merged = pd.merge(
-                df_merged,
-                df_corr[[col_name]].reset_index(),
-                on=["date"],
-                how="left",
-            )
+
+    if all_corr_series:
+        df_all_corr = pd.DataFrame(all_corr_series)
+        df_all_corr.index.name = "date"
+        df_merged = pd.merge(
+            df_merged, df_all_corr.reset_index(), on="date", how="left",
+        )
 
     # --- BTC leading indicator features (added to every coin) ---
     df_btc = df_merged[df_merged["series"] == main_symbol][
@@ -290,20 +284,22 @@ def build_unified_dataframe(as_of_date=None):
         ].drop_duplicates(subset=["date"], keep="last").rename(
             columns={"close_price": "_btc_close"}
         )
-        for alt in all_crypto:
-            mask = df_merged["series"] == alt
-            if mask.sum() == 0:
-                continue
-            alt_part = df_merged.loc[mask, ["date", "close_price"]].copy()
-            merged_ratio = pd.merge(alt_part, df_btc_close, on="date", how="left")
-            ratio = merged_ratio["close_price"] / merged_ratio["_btc_close"].replace(0, np.nan)
-            df_merged.loc[mask, "pair_btc_ratio"] = ratio.values
-            ratio_chg = ratio.pct_change(24, fill_method=None)
-            df_merged.loc[mask, "pair_btc_ratio_change_24h"] = ratio_chg.values
+        df_merged = pd.merge(df_merged, df_btc_close, on="date", how="left")
+
+        crypto_mask = ~df_merged["series"].isin(external_assets | {"FEAR_GREED"} | {main_symbol})
+        df_merged.loc[crypto_mask, "pair_btc_ratio"] = (
+            df_merged.loc[crypto_mask, "close_price"] /
+            df_merged.loc[crypto_mask, "_btc_close"].replace(0, np.nan)
+        )
+        df_merged["pair_btc_ratio_change_24h"] = (
+            df_merged.groupby("series")["pair_btc_ratio"].pct_change(24)
+        )
 
         btc_mask = df_merged["series"] == main_symbol
         df_merged.loc[btc_mask, "pair_btc_ratio"] = 1.0
         df_merged.loc[btc_mask, "pair_btc_ratio_change_24h"] = 0.0
+
+        df_merged.drop(columns=["_btc_close"], inplace=True)
         logging.info(f"Добавлены кросс-парные BTC ratios для {len(all_crypto)} монет")
 
     return df_merged

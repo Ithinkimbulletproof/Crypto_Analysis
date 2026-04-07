@@ -458,20 +458,101 @@ def train_all_models(
             return pnl - fee_round_trip
         return 0.0
 
+    # ================================================================
+    # DUAL-REGIME: предвычисляем ADX-14, RSI-14, BB, SMA-20
+    # ================================================================
+    close_s = pd.Series(close)
+
+    # --- ADX-14 (Wilder) ---
+    plus_dm = np.zeros(n)
+    minus_dm = np.zeros(n)
+    for idx in range(1, n):
+        up_move = high[idx] - high[idx - 1]
+        down_move = low[idx - 1] - low[idx]
+        if up_move > down_move and up_move > 0:
+            plus_dm[idx] = up_move
+        if down_move > up_move and down_move > 0:
+            minus_dm[idx] = down_move
+
+    adx_period = 14
+    smooth_plus = pd.Series(plus_dm).rolling(adx_period, min_periods=1).mean().values
+    smooth_minus = pd.Series(minus_dm).rolling(adx_period, min_periods=1).mean().values
+    plus_di = smooth_plus / (atr + 1e-10) * 100
+    minus_di = smooth_minus / (atr + 1e-10) * 100
+    dx = np.abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10) * 100
+    adx_14 = pd.Series(dx).rolling(adx_period, min_periods=1).mean().values
+
+    # --- RSI-14 ---
+    delta_c = close_s.diff()
+    gain_c = delta_c.where(delta_c > 0, 0.0).rolling(14, min_periods=1).mean()
+    loss_c = (-delta_c.where(delta_c < 0, 0.0)).rolling(14, min_periods=1).mean()
+    rsi_14 = (100 - 100 / (1 + gain_c / (loss_c + 1e-10))).values
+
+    # --- Bollinger Bands & SMA-20 ---
+    sma_20 = close_s.rolling(20, min_periods=1).mean().values
+    std_20 = close_s.rolling(20, min_periods=1).std(ddof=0).values
+    bb_upper = sma_20 + 2 * std_20
+    bb_lower = sma_20 - 2 * std_20
+
+    ADX_THRESHOLD = 25
+    mr_holding = max(max_holding // 2, 12)
+
     total_bars = n - max_holding
     log_step = max(total_bars // 10, 1)
-    logger.info(f"  Симуляция path-aware target для {total_bars} баров...")
+    mr_count = 0
+    trend_count = 0
+
+    logger.info(f"  Dual-Regime target: ADX threshold={ADX_THRESHOLD}, "
+                f"MR holding={mr_holding}, Trend holding={max_holding}")
+
     for i in range(total_bars):
         if np.isnan(close[i]) or close[i] <= 0:
             continue
 
-        pnl_long = _simulate_direction(i, "LONG")
-        pnl_short = _simulate_direction(i, "SHORT")
+        cur_adx = adx_14[i]
+        is_ranging = (not np.isnan(cur_adx)) and cur_adx <= ADX_THRESHOLD
 
-        if pnl_long > 0 and pnl_long >= pnl_short:
-            targets[i] = 2   # LONG
-        elif pnl_short > 0 and pnl_short > pnl_long:
-            targets[i] = 0   # SHORT
+        if is_ranging:
+            # -------- RANGING: mean-reversion target --------
+            mr_count += 1
+            cur_rsi = rsi_14[i]
+            cur_close = close[i]
+
+            if cur_rsi < 30 and cur_close < bb_lower[i] and sma_20[i] > cur_close:
+                target_exit = sma_20[i]
+                mr_sl = cur_close * (1 - np.clip(
+                    atr[i] * sl_mult / cur_close, ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX))
+                for k in range(i + 1, min(i + mr_holding, n)):
+                    if low[k] <= mr_sl:
+                        break
+                    if high[k] >= target_exit:
+                        pnl_mr = (target_exit - cur_close) / cur_close - fee_round_trip
+                        if pnl_mr > 0:
+                            targets[i] = 2  # LONG
+                        break
+
+            elif cur_rsi > 70 and cur_close > bb_upper[i] and sma_20[i] < cur_close:
+                target_exit = sma_20[i]
+                mr_sl = cur_close * (1 + np.clip(
+                    atr[i] * sl_mult / cur_close, ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX))
+                for k in range(i + 1, min(i + mr_holding, n)):
+                    if high[k] >= mr_sl:
+                        break
+                    if low[k] <= target_exit:
+                        pnl_mr = (cur_close - target_exit) / cur_close - fee_round_trip
+                        if pnl_mr > 0:
+                            targets[i] = 0  # SHORT
+                        break
+        else:
+            # -------- TRENDING: path-aware target --------
+            trend_count += 1
+            pnl_long = _simulate_direction(i, "LONG")
+            pnl_short = _simulate_direction(i, "SHORT")
+
+            if pnl_long > 0 and pnl_long >= pnl_short:
+                targets[i] = 2   # LONG
+            elif pnl_short > 0 and pnl_short > pnl_long:
+                targets[i] = 0   # SHORT
 
         if (i + 1) % log_step == 0:
             pct = (i + 1) / total_bars * 100
@@ -483,7 +564,8 @@ def train_all_models(
 
     target_counts = df_unified_with_target["target"].value_counts().sort_index()
     total = len(df_unified_with_target["target"].dropna())
-    logger.info(f"  Path-aware target distribution:")
+    logger.info(f"  Dual-Regime target distribution "
+                f"(MR bars={mr_count}, Trend bars={trend_count}):")
     for cls_val, cnt in target_counts.items():
         cls_name = {0: "SHORT", 1: "NO_TRADE", 2: "LONG"}.get(cls_val, f"class_{cls_val}")
         logger.info(f"    {cls_name}: {cnt} ({cnt/total*100:.1f}%)")

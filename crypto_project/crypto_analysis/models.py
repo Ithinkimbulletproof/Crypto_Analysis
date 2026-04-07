@@ -254,6 +254,25 @@ class DerivativesData(models.Model):
         return f"{self.cryptocurrency} | {self.date} | FR={self.funding_rate}"
 
 
+class LiquidationData(models.Model):
+    """Данные ликвидаций (собираются в реальном времени через WebSocket)."""
+    symbol = models.CharField(max_length=50, db_index=True)
+    timestamp = models.DateTimeField(db_index=True)
+    side = models.CharField(max_length=5)       # "Buy" / "Sell"
+    size = models.FloatField()                   # кол-во монет
+    price = models.FloatField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol} {self.side} {self.size}@{self.price} | {self.timestamp}"
+
+
 class AdaptiveSLTPConfig(models.Model):
     """Адаптивные SL/TP множители — обновляются на основе истории сделок."""
 

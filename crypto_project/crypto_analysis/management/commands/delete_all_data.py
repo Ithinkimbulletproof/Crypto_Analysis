@@ -4,6 +4,7 @@ from crypto_analysis.models import (
     MarketData,
     CryptoPrediction,
     DerivativesData,
+    LiquidationData,
 )
 
 
@@ -16,6 +17,7 @@ class Command(BaseCommand):
             ("MarketData", MarketData),
             ("CryptoPrediction", CryptoPrediction),
             ("DerivativesData", DerivativesData),
+            ("LiquidationData", LiquidationData),
         ]
         for name, model in tables:
             count, _ = model.objects.all().delete()
