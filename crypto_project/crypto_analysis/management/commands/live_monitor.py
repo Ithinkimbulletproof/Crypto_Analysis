@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 import numpy as np
@@ -51,6 +52,7 @@ from crypto_analysis.trading.grid_trading import (
     run_grid_cycle,
     get_grid_positions,
 )
+from crypto_analysis.ml_models.auto_retrain import AutoRetrainer
 from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
@@ -144,6 +146,7 @@ class Command(BaseCommand):
         self._min_conf_long_24h: float = MIN_CONFIDENCE_FOR_LONG_24H_FLOOR
         self._min_conf_short_24h: float = MIN_CONFIDENCE_FOR_SHORT_24H_FLOOR
         self._regime_conf_mult: dict[str, dict[str, float]] = dict(REGIME_CONF_MULT)
+        self._auto_retrainer: AutoRetrainer | None = None
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -157,6 +160,18 @@ class Command(BaseCommand):
         parser.add_argument(
             "--no-prepare", action="store_true", default=False,
             help="Не обновлять данные (prepare_data) перед каждым циклом",
+        )
+        parser.add_argument(
+            "--auto-retrain", action="store_true", default=False,
+            help="Enable automatic model retraining in background thread",
+        )
+        parser.add_argument(
+            "--retrain-interval", type=float, default=24.0,
+            help="Auto-retrain check interval in hours (default: 24)",
+        )
+        parser.add_argument(
+            "--max-model-age", type=float, default=72.0,
+            help="Force retrain if model older than N hours (default: 72)",
         )
 
     def handle(self, *args, **options):
@@ -251,6 +266,19 @@ class Command(BaseCommand):
         self._last_status_report = timezone.now()
         self._run_start = time.time()
 
+        if options.get("auto_retrain"):
+            self._auto_retrainer = AutoRetrainer(
+                retrain_interval_hours=options.get("retrain_interval", 24.0),
+                max_model_age_hours=options.get("max_model_age", 72.0),
+                enabled=True,
+            )
+            self._auto_retrainer.start_background()
+            logger.info(
+                "[STARTUP] Auto-retrain enabled (interval=%.0fh, max_age=%.0fh)",
+                options.get("retrain_interval", 24.0),
+                options.get("max_model_age", 72.0),
+            )
+
         while self._running:
             try:
                 cycle_start = time.time()
@@ -329,6 +357,8 @@ class Command(BaseCommand):
     def _signal_handler(self, signum, frame):
         logger.info(f"Получен сигнал {signum}, останавливаемся...")
         self._running = False
+        if self._auto_retrainer:
+            self._auto_retrainer.stop()
 
     def _load_and_apply_adaptive_runtime_config(self) -> tuple[dict, dict]:
         base_pairs = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
@@ -1445,6 +1475,23 @@ class Command(BaseCommand):
                 "[MONITOR] Торговля приостановлена — "
                 "критическая деградация моделей"
             )
+
+            if self._auto_retrainer and not self._auto_retrainer.is_retraining:
+                for key in stop_details:
+                    currency = key.split("/")[0]
+                    horizon = key.split("/")[1] if "/" in key else "24h"
+                    logger.info(
+                        "[AUTO-RETRAIN] Degradation triggered retrain for %s (%s)",
+                        currency, horizon,
+                    )
+                    threading.Thread(
+                        target=self._auto_retrainer.retrain_currency,
+                        args=(currency, horizon),
+                        kwargs={"validate": True},
+                        name=f"retrain-{currency}",
+                        daemon=True,
+                    ).start()
+                    break
 
     def _detect_currencies(self) -> list[str]:
         """Определить доступные валюты по файлам данных."""
