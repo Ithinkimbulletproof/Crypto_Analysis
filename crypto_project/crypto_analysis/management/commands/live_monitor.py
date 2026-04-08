@@ -12,6 +12,7 @@ from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from django.db import close_old_connections
+from django.db.utils import OperationalError, InterfaceError
 
 from crypto_analysis.ml_models.predictions import (
     load_model_and_transformer,
@@ -120,6 +121,8 @@ ADAPTIVE_COOLDOWN_STARTS = 2
 
 HEARTBEAT_INTERVAL_HOURS = 24
 STATUS_REPORT_INTERVAL_HOURS = 6
+DB_RETRY_ATTEMPTS = 3
+DB_RETRY_DELAY_SEC = 2
 
 
 class Command(BaseCommand):
@@ -237,7 +240,7 @@ class Command(BaseCommand):
         balance = check_balance()
         bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
         bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
-        open_count = len(get_open_trades())
+        open_count = len(self._safe_get_open_trades())
         tg.notify_startup(
             balance_usdt=bal_total,
             balance_available=bal_avail,
@@ -277,7 +280,7 @@ class Command(BaseCommand):
                     logger.info("Режим --once: выход")
                     break
 
-                open_trades = get_open_trades()
+                open_trades = self._safe_get_open_trades()
                 effective_interval = INTERVAL_WITH_POSITION_SEC if open_trades else interval
                 sleep_time = max(0, effective_interval - elapsed)
                 if sleep_time > 0:
@@ -489,7 +492,7 @@ class Command(BaseCommand):
         signal_candidates = []
         prediction_attempts = []
 
-        all_open = get_open_trades()
+        all_open = self._safe_get_open_trades()
         open_currencies = {t.currency for t in all_open}
         if open_currencies:
             logger.info(
@@ -602,7 +605,7 @@ class Command(BaseCommand):
 
         if GRID_ENABLED_LIVE:
             try:
-                _fresh_open = get_open_trades()
+                _fresh_open = self._safe_get_open_trades()
                 dir_currencies = {t.currency for t in _fresh_open}
                 bg_currencies = [c for c in currencies if c not in dir_currencies]
 
@@ -1175,7 +1178,7 @@ class Command(BaseCommand):
           - Закрыть по TIMEOUT если превышен лимит
         """
 
-        all_open = get_open_trades()
+        all_open = self._safe_get_open_trades()
         if not all_open:
             logger.info("  Нет открытых позиций")
             return
@@ -1571,7 +1574,7 @@ class Command(BaseCommand):
             from crypto_analysis.trading.telegram_notifier import notify_heartbeat
 
             bal = _get_balance_info()
-            open_trades = get_open_trades()
+            open_trades = self._safe_get_open_trades()
             health = _get_model_health()
             uptime_hours = (time.time() - self._run_start) / 3600
 
@@ -1618,7 +1621,7 @@ class Command(BaseCommand):
             balance = check_balance()
             bal_total = balance.get("usdt_wallet", balance.get("total", 0)) if balance else 0
             bal_avail = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
-            open_count = len(get_open_trades())
+            open_count = len(self._safe_get_open_trades())
             uptime_hours = (time.time() - self._run_start) / 3600
 
             tg.notify_heartbeat(
@@ -1630,3 +1633,26 @@ class Command(BaseCommand):
             )
             self._last_heartbeat = now
             logger.info("[HEARTBEAT] Отправлен отчёт о работоспособности")
+
+    def _safe_get_open_trades(self) -> list:
+        """Получить открытые сделки с авто-восстановлением соединения к БД."""
+        for attempt in range(1, DB_RETRY_ATTEMPTS + 1):
+            try:
+                close_old_connections()
+                return get_open_trades()
+            except (OperationalError, InterfaceError) as e:
+                if attempt < DB_RETRY_ATTEMPTS:
+                    logger.warning(
+                        "  [DB] get_open_trades: обрыв соединения "
+                        "(attempt %d/%d), retry через %ds: %s",
+                        attempt, DB_RETRY_ATTEMPTS, DB_RETRY_DELAY_SEC * attempt, e
+                    )
+                    close_old_connections()
+                    time.sleep(DB_RETRY_DELAY_SEC * attempt)
+                    continue
+                logger.error("  [DB] get_open_trades: retries exhausted", exc_info=True)
+                return []
+            except Exception:
+                logger.error("  [DB] get_open_trades: unexpected error", exc_info=True)
+                return []
+        return []

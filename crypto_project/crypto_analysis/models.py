@@ -273,6 +273,194 @@ class LiquidationData(models.Model):
         return f"{self.symbol} {self.side} {self.size}@{self.price} | {self.timestamp}"
 
 
+class BinanceLiquidationData(models.Model):
+    """Ликвидации с Binance Futures (cross-exchange coverage)."""
+    symbol = models.CharField(max_length=50, db_index=True)
+    timestamp = models.DateTimeField(db_index=True)
+    side = models.CharField(max_length=5)       # "BUY" / "SELL"
+    size = models.FloatField()
+    price = models.FloatField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"BN {self.symbol} {self.side} {self.size}@{self.price} | {self.timestamp}"
+
+
+class TakerBuySellData(models.Model):
+    """Taker Buy/Sell Volume с Binance Futures (бесплатный endpoint)."""
+    symbol = models.CharField(max_length=50)
+    timestamp = models.DateTimeField()
+    buy_sell_ratio = models.FloatField()
+    buy_volume = models.FloatField()
+    sell_volume = models.FloatField()
+
+    class Meta:
+        unique_together = ("symbol", "timestamp")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol} | {self.timestamp} | ratio={self.buy_sell_ratio:.3f}"
+
+
+class EstimatedLiquidationLevel(models.Model):
+    """
+    Расчётные уровни ликвидаций на основе текущей цены и типичных leverage.
+    Обновляются периодически (каждые 15 мин), хранят snapshot кластеров.
+    """
+    symbol = models.CharField(max_length=50)
+    timestamp = models.DateTimeField()
+    current_price = models.FloatField()
+
+    # Уровни ликвидаций LONG позиций (цены ниже текущей)
+    long_liq_5x = models.FloatField(help_text="Estimated liq price for 5x LONG")
+    long_liq_10x = models.FloatField(help_text="Estimated liq price for 10x LONG")
+    long_liq_25x = models.FloatField(help_text="Estimated liq price for 25x LONG")
+    long_liq_50x = models.FloatField(help_text="Estimated liq price for 50x LONG")
+    long_liq_100x = models.FloatField(help_text="Estimated liq price for 100x LONG")
+
+    # Уровни ликвидаций SHORT позиций (цены выше текущей)
+    short_liq_5x = models.FloatField(help_text="Estimated liq price for 5x SHORT")
+    short_liq_10x = models.FloatField(help_text="Estimated liq price for 10x SHORT")
+    short_liq_25x = models.FloatField(help_text="Estimated liq price for 25x SHORT")
+    short_liq_50x = models.FloatField(help_text="Estimated liq price for 50x SHORT")
+    short_liq_100x = models.FloatField(help_text="Estimated liq price for 100x SHORT")
+
+    # Расстояние до ближайшего крупного кластера (%)
+    nearest_long_cluster_pct = models.FloatField(
+        null=True, blank=True,
+        help_text="Distance to nearest long liq cluster as % of price"
+    )
+    nearest_short_cluster_pct = models.FloatField(
+        null=True, blank=True,
+        help_text="Distance to nearest short liq cluster as % of price"
+    )
+
+    class Meta:
+        unique_together = ("symbol", "timestamp")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol} | {self.timestamp} | price={self.current_price:.2f}"
+
+
+class OrderbookSnapshot(models.Model):
+    """
+    Агрегированные microstructure features из orderbook (Bybit WS, depth 50).
+    Сохраняются каждые ~60 секунд. Это real-time данные, которые нельзя скачать задним числом.
+    """
+    symbol = models.CharField(max_length=50)
+    timestamp = models.DateTimeField()
+
+    mid_price = models.FloatField()
+    best_bid = models.FloatField()
+    best_ask = models.FloatField()
+    spread_bps = models.FloatField(help_text="Spread in basis points")
+
+    # Imbalance signals (самые предиктивные, IC 0.05-0.065)
+    imbalance_top1 = models.FloatField(help_text="(bid1-ask1)/(bid1+ask1)")
+    imbalance_top5 = models.FloatField(help_text="Same across top 5 levels")
+    imbalance_top10 = models.FloatField(help_text="Same across top 10 levels")
+
+    # Microprice — size-weighted fair value deviation
+    microprice_bias = models.FloatField(help_text="Microprice - midprice")
+
+    # Depth metrics
+    total_bid_depth = models.FloatField(help_text="Total USD on bid side")
+    total_ask_depth = models.FloatField(help_text="Total USD on ask side")
+    depth_gradient = models.FloatField(help_text="top5_imbalance - top10_imbalance")
+
+    # Wall detection
+    max_single_bid = models.FloatField(help_text="Largest single bid level (USD)")
+    max_single_ask = models.FloatField(help_text="Largest single ask level (USD)")
+
+    class Meta:
+        unique_together = ("symbol", "timestamp")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol} | {self.timestamp} | imb1={self.imbalance_top1:+.3f}"
+
+
+class SentimentData(models.Model):
+    """
+    Sentiment данные из бесплатных источников.
+    Собираются периодически (каждые 15-60 мин).
+    """
+    symbol = models.CharField(max_length=50, help_text="Crypto symbol or 'GLOBAL'")
+    timestamp = models.DateTimeField()
+    source = models.CharField(max_length=30, help_text="lunarcrush / fear_greed / news")
+
+    sentiment_score = models.FloatField(
+        help_text="Normalized score: -1 (bearish) to +1 (bullish)"
+    )
+    volume_score = models.FloatField(
+        null=True, blank=True,
+        help_text="Social/news volume (higher = more attention)"
+    )
+    raw_value = models.FloatField(
+        null=True, blank=True,
+        help_text="Original value before normalization"
+    )
+
+    class Meta:
+        unique_together = ("symbol", "timestamp", "source")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+            models.Index(fields=["source", "timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol} {self.source} | {self.timestamp} | {self.sentiment_score:+.3f}"
+
+
+class CrossAssetData(models.Model):
+    """
+    Macro / cross-asset показатели: BTC dominance, DXY, VIX, S&P500, Gold.
+    Собираются периодически (каждые 15-60 мин) из бесплатных API.
+    """
+    timestamp = models.DateTimeField(unique=True)
+
+    # BTC dominance (CoinGecko free API)
+    btc_dominance = models.FloatField(null=True, blank=True, help_text="BTC market cap %")
+    total_crypto_mcap = models.FloatField(null=True, blank=True, help_text="Total crypto market cap USD")
+
+    # ETH/BTC ratio (из OHLCV)
+    eth_btc_ratio = models.FloatField(null=True, blank=True)
+
+    # Macro indicators (yfinance)
+    spx_price = models.FloatField(null=True, blank=True, help_text="S&P 500")
+    dxy_price = models.FloatField(null=True, blank=True, help_text="Dollar Index")
+    vix_price = models.FloatField(null=True, blank=True, help_text="VIX (fear index)")
+    gold_price = models.FloatField(null=True, blank=True, help_text="Gold futures")
+    us10y_yield = models.FloatField(null=True, blank=True, help_text="10Y Treasury yield")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        dom = f"BTC.D={self.btc_dominance:.1f}%" if self.btc_dominance else "no BTC.D"
+        return f"{self.timestamp} | {dom}"
+
+
 class AdaptiveSLTPConfig(models.Model):
     """Адаптивные SL/TP множители — обновляются на основе истории сделок."""
 
@@ -311,3 +499,32 @@ class AdaptiveSLTPConfig(models.Model):
     def __str__(self):
         return (f"{self.currency}/{self.horizon}/{self.signal_strength} | "
                 f"SL={self.sl_percent*100:.1f}% TP={self.tp_percent*100:.1f}%")
+
+
+class NewsHeadline(models.Model):
+    """
+    Сырые заголовки крипто-новостей из RSS для будущего FinBERT NLP анализа.
+    Собираются каждые 15-30 мин, хранятся как есть (без обработки).
+    """
+    source = models.CharField(max_length=30, db_index=True)
+    published_at = models.DateTimeField(db_index=True)
+    collected_at = models.DateTimeField(auto_now_add=True)
+
+    title = models.TextField()
+    url = models.URLField(max_length=500, unique=True)
+    summary = models.TextField(blank=True, default="")
+
+    symbols_mentioned = models.CharField(
+        max_length=200, blank=True, default="",
+        help_text="Comma-separated symbols detected in title, e.g. BTC,ETH,SOL"
+    )
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["source", "published_at"]),
+            models.Index(fields=["published_at"]),
+        ]
+        ordering = ["-published_at"]
+
+    def __str__(self):
+        return f"[{self.source}] {self.published_at:%Y-%m-%d %H:%M} | {self.title[:80]}"

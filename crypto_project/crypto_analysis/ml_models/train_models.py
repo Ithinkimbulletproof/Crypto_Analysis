@@ -616,24 +616,27 @@ def train_all_models(
     logger.info(f"🔍 Начальное количество признаков: {initial_feature_count}")
 
     logger.info("🔍 Удаление низковариативных признаков...")
-    X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-6)
+    X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-4)
+    logger.info(f"  После low-variance: {len(X_sel.columns)} признаков")
 
-    logger.info("🔍 Удаление мультиколлинеарных признаков...")
-    X_sel = remove_collinear_features(X_sel, threshold=0.995, method='correlation')
+    logger.info("🔍 Удаление мультиколлинеарных признаков (threshold=0.90)...")
+    X_sel = remove_collinear_features(X_sel, threshold=0.90, method='correlation')
+    logger.info(f"  После collinearity: {len(X_sel.columns)} признаков")
 
     logger.info("🔍 Удаление нестабильных признаков...")
     if len(X_sel.columns) > 50:
-        X_sel = remove_unstable_features(X_sel, y_train, stability_threshold=0.40, window_size=min(200, len(X_sel) // 4))
+        X_sel = remove_unstable_features(X_sel, y_train, stability_threshold=0.30, window_size=min(200, len(X_sel) // 4))
+        logger.info(f"  После unstable: {len(X_sel.columns)} признаков")
 
-    if len(X_sel.columns) > 120:
+    if len(X_sel.columns) > 80:
         logger.info("🔍 Удаление признаков с низкой корреляцией с целевой переменной...")
         correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
         low_corr_cols = correlations[correlations < 0.01].index.tolist()
         if low_corr_cols and len(X_sel.columns) - len(low_corr_cols) > 30:
-            logger.info(f"  Удалено {len(low_corr_cols)} признаков с низкой корреляцией")
+            logger.info(f"  Удалено {len(low_corr_cols)} признаков с корреляцией < 0.01")
             X_sel = X_sel.drop(columns=low_corr_cols)
 
-    max_features = 200
+    max_features = 150
     if len(X_sel.columns) > max_features:
         logger.warning(f"⚠️ Слишком много признаков ({len(X_sel.columns)}). Ограничиваем до {max_features} наиболее важных.")
         correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
@@ -643,12 +646,14 @@ def train_all_models(
     if len(X_sel.columns) < 10:
         logger.warning(f"⚠️ После фильтрации осталось слишком мало признаков ({len(X_sel.columns)}). Откат к базовой фильтрации.")
         X_sel = X_train_raw.copy()
-        X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-8)
-        X_sel = remove_collinear_features(X_sel, threshold=0.999, method='correlation')
+        X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-6)
+        X_sel = remove_collinear_features(X_sel, threshold=0.95, method='correlation')
         if len(X_sel.columns) > max_features:
             correlations = X_sel.apply(lambda col: abs(col.corr(y_train)) if col.dtype in [np.float64, np.float32] else 0).fillna(0)
             top_features = correlations.nlargest(max_features).index.tolist()
             X_sel = X_sel[top_features]
+
+    logger.info(f"🔍 Итог отбора: {initial_feature_count} → {len(X_sel.columns)} признаков ({initial_feature_count - len(X_sel.columns)} удалено)")
 
     selected_cols = X_sel.columns.tolist()
     logger.info(f"Размеры после отбора признаков: train={X_sel.shape}, holdout будет {len(X_holdout_raw)}×{len(selected_cols)}")

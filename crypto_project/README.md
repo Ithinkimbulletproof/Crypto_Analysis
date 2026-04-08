@@ -6,7 +6,7 @@
 
 **Рабочий каталог Django-приложения — `crypto_project/`** (там же `manage.py`, `requirements.txt`, `.env`). Команды вида `python manage.py …` нужно выполнять **из `crypto_project`**, если не указано иное.
 
-**Система поддерживает реальную торговлю на Bybit (USDT Perpetual)** через API: рыночные ордера, SL/TP на бирже, мониторинг деградации моделей, пауза торговли при критической просадке и возобновление после обновления моделей. Telegram-уведомления о сделках и здоровье системы.
+**Система поддерживает реальную торговлю на Bybit (USDT Perpetual)** через API: рыночные ордера, SL/TP на бирже, мониторинг деградации моделей, пауза торговли при критической просадке и возобновление после обновления моделей. Также поддерживается фоновый сбор ликвидаций Bybit через WebSocket.
 
 **База данных:** PostgreSQL (настройки `DB_*` в `.env`).
 
@@ -40,6 +40,7 @@
 - `manage.py`, `requirements.txt`, `crypto_project/settings.py`
 - `crypto_analysis/management/commands/` — основные команды:
   - `prepare_data.py`, `train_models.py`, `backtest.py`, `make_predictions.py`, `live_monitor.py`
+  - `collect_liquidations.py` — WebSocket-сбор ликвидаций Bybit в БД (`LiquidationData`)
   - `analyze_prediction_attempts.py` — отчёт по `prediction_attempts.csv` (качество сигналов, опция `--daily`)
   - `rebuild_prediction_attempts.py` — пересборка `prediction_attempts.csv` из истории за N дней
   - `delete_all_data.py`, `close_grid.py` — сброс данных/моделей; **аварийное закрытие grid** (отмена лимиток, продажа инвентаря в USDT, сводка в Telegram)
@@ -50,7 +51,7 @@
   - `grid_trading.py`, `grid_backtest.py`, `trade_journal.py`
 - `crypto_analysis/ml_models/` — `train_models.py`, `predictions.py`, `feature_engineering.py`, `advanced_stacking.py`, `hyperparams_tuner.py`, `hmm_regime.py`, др.
 - `crypto_analysis/preprocess/` — `data_aggregator.py`, `data_preprocessing.py`
-- `crypto_analysis/fetching/` — `data_fetcher.py`
+- `crypto_analysis/fetching/` — `data_fetcher.py`, `liquidation_collector.py`
 - `data_exports/` — подготовленные датасеты
 - `models/` — обученные модели (`.pkl`, метаданные)
 - `predictions/` — CSV (в т.ч. `prediction_attempts.csv`)
@@ -64,20 +65,13 @@
 
 ### Классы и горизонт
 - **Три класса:** `0` = SHORT, `1` = HOLD, `2` = LONG — многоклассовая классификация для `XGBClassifier` / `LGBMClassifier` / `CatBoostClassifier` и стекинга.
-- **Горизонт:** доходность считается от текущей свечи к цене **через N баров вперёд**: для `1h` сдвиг **−1** бар, для `24h` — **−24** бара (часовые свечи).
-- **Доходность:** \( \text{price\_change} = \frac{P_{t+h} - P_t}{P_t} \), где \(P_{t+h}\) — `close_price` со сдвигом.
+- **Горизонт:** для `24h` используется path simulation по будущим барам с ограничением удержания (`MAX_HOLDING_PERIODS`).
 
-### Адаптивные пороги (не фиксированный %)
-Пороги «значимого» движения не константы: они зависят от **волатильности** и **силы тренда**:
-- Комбинируются EWMA и rolling std доходностей → `combined_volatility`.
-- «Сила тренда» нормализуется по разнице EMA(12) и EMA(26) → коэффициент `k_adaptive` (в диапазоне ~0.2–0.5) и режимы `market_regime` (trend / flat / mixed) для логов и весов.
-- Базовый масштаб порога: `combined_volatility * sqrt(horizon_hours) * k_adaptive` с **асимметрией** для LONG и SHORT (коррекция по знаку тренда через `tanh` от разницы EMA).
-- Жёсткие ограничители (для `24h` примерно): default ~**1.0%**, min ~**0.3%**, max ~**6%** после clip; для `1h` — свои константы (см. код).
-
-### Назначение метки
-- **LONG (2):** `price_change > threshold_long`
-- **SHORT (0):** `price_change < -threshold_short`
-- **HOLD (1):** всё между порогами
+### Dual-Regime target (активен по умолчанию)
+В `train_models.py` используется гибридная схема:
+- **Trending regime (ADX > 25):** path-aware симуляция сделки (SL/TP/trailing, комиссии, проскальзывание), выбор между LONG/SHORT по лучшему положительному PnL.
+- **Ranging regime (ADX <= 25):** mean-reversion target (RSI + Bollinger + возврат к SMA20 в ограниченном окне).
+- Если ни один сценарий не даёт валидного положительного исхода — класс `HOLD`.
 
 `target` **не входит** в матрицу признаков: при сборке `X` колонки `target`, `date`, служебные поля и `trend_strength` / `market_regime` отбрасываются (см. `drop` в `train_models.py`).
 
@@ -169,6 +163,18 @@ python manage.py analyze_prediction_attempts --daily
 python manage.py rebuild_prediction_attempts --days 90
 ```
 
+### Отдельно: сбор ликвидаций Bybit (WebSocket)
+
+```bash
+python manage.py collect_liquidations
+python manage.py collect_liquidations --pairs BTC/USDT,ETH/USDT --batch 50
+```
+
+Примечание:
+- ликвидации **не подтягиваются исторически** через `prepare_data`;
+- данные накапливаются в реальном времени в таблице `LiquidationData`;
+- в текущем запуске по умолчанию используется batch flush по 50 записей + периодический flush.
+
 ---
 
 ## Живая торговля (Live Monitor)
@@ -181,10 +187,16 @@ python manage.py live_monitor --no-prepare
 ```
 
 **Поведение:**
-- Размер ордера: **доля от доступного баланса** (`POSITION_SIZE_PCT` в `strategy_config`, по умолчанию **5%**), не ниже `MIN_ORDER_USD`; плечо по силе сигнала — `LEVERAGE_BY_STRENGTH`.
+- Размер ордера: **доля от доступного баланса** (`POSITION_SIZE_PCT` в `strategy_config`, по умолчанию **8%**), не ниже `MIN_ORDER_USD`; плечо по силе сигнала — `LEVERAGE_BY_STRENGTH`.
 - Несколько позиций: **не больше одной открытой позиции на монету** в рамках сигнальной стратегии.
 - SL/TP на бирже; адаптация уровней по истории; при достижении TP возможен **trailing** (см. `TRAILING_*` и `EXCHANGE_KEEP_TP_WITH_TRAILING` в `strategy_config`).
 - **Деградация моделей** — пауза торговли и уведомления; после выкладки новых файлов в `models/` и перезапуска — возобновление.
+
+### Автозапуск в Windows
+
+Используется связка:
+- `run_predictions.bat` — запускает `collect_liquidations` (фоном) и `live_monitor`;
+- `run_hidden.vbs` — скрытый запуск `.bat` при старте системы.
 
 ### Закрытие grid перед остановкой сервера
 
@@ -200,7 +212,7 @@ python manage.py close_grid
 |------------|----------|
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | API Bybit (mainnet / testnet — см. `BYBIT_TESTNET`). |
 | `BYBIT_TESTNET` | `False` — основная сеть, `True` — тестовая. |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Уведомления. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Параметры Telegram (в текущем коде уведомления принудительно отключены). |
 | `SIGNAL_ENABLED_LIVE` | Включить сигнальную торговлю (futures по ML), по умолчанию выкл. |
 | `GRID_ENABLED_LIVE` | Включить grid на споте, по умолчанию вкл. |
 | `CRYPTOPAIRS` | Пары для данных и фоновых стратегий: `AAA/USDT,BBB/USDT,...`. |
@@ -257,6 +269,8 @@ python manage.py delete_all_data
 
 ### Производительность
 - Предвычисление индикаторов, единая трансформация фич, оптимизация DataFrame.
+- Ускоренная загрузка данных: Bybit-only crypto fetch, параллельная загрузка традиционных активов и деривативов.
+- Оптимизация агрегации: векторный `merge_asof` деривативов и групповые расчёты корреляций/ratio без множественных merge по сериям.
 
 ### Качество предсказаний
 - Адаптивный таргет, расширенный feature engineering, предобработка (IQR, Z-score и др.), взвешенный стекинг, калибровка вероятностей, отбор признаков.
