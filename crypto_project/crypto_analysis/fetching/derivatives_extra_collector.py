@@ -24,12 +24,14 @@ RETRY_BACKOFF = 2.0
 # Типичные уровни leverage на крипто-рынке для расчёта estimated liquidation levels.
 # Maintenance margin rate зависит от биржи и тира; используем Bybit-like approximation.
 LEVERAGE_LEVELS = [5, 10, 25, 50, 100]
+# Bybit Tier 1 maintenance margin rates (position value < 2M USDT).
+# Source: https://www.bybit.com/en/help-center/article/Maintenance-Margin-USDT-Contract
 MAINTENANCE_MARGIN_RATE = {
-    5: 0.025,
-    10: 0.05,
-    25: 0.05,
-    50: 0.05,
-    100: 0.05,
+    5: 0.005,
+    10: 0.005,
+    25: 0.005,
+    50: 0.005,
+    100: 0.005,
 }
 
 

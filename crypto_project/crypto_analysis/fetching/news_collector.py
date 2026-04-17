@@ -19,6 +19,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 
 import feedparser
+import requests
 
 logger = logging.getLogger("news_collector")
 
@@ -30,28 +31,34 @@ RSS_SOURCES = {
     "theblock": "https://www.theblock.co/rss.xml",
 }
 
+# Keywords matched case-insensitively (full names + unambiguous short tickers).
 SYMBOL_KEYWORDS = {
     "BTC": ["bitcoin", "btc", "saylor", "microstrategy"],
     "ETH": ["ethereum", "eth", "vitalik"],
     "SOL": ["solana", "sol"],
     "BNB": ["binance", "bnb"],
     "XRP": ["xrp", "ripple"],
-    "ADA": ["cardano", "ada"],
+    "ADA": ["cardano"],
     "DOGE": ["dogecoin", "doge"],
-    "DOT": ["polkadot", "dot"],
+    "DOT": ["polkadot"],
     "AVAX": ["avalanche", "avax"],
-    "LINK": ["chainlink", "link"],
-    "NEAR": ["near protocol", "near"],
+    "LINK": ["chainlink"],
+    "NEAR": ["near protocol"],
     "SUI": ["sui"],
-    "APT": ["aptos", "apt"],
-    "TON": ["toncoin", "ton"],
+    "APT": ["aptos"],
+    "TON": ["toncoin"],
     "INJ": ["injective", "inj"],
     "SEI": ["sei"],
     "TIA": ["celestia", "tia"],
     "JUP": ["jupiter", "jup"],
-    "ATOM": ["cosmos", "atom"],
-    "UNI": ["uniswap", "uni"],
+    "ATOM": ["cosmos"],
+    "UNI": ["uniswap"],
     "RUNE": ["thorchain", "rune"],
+}
+# Tickers that are common English words — only matched in ALL-CAPS in original text.
+# "near" (common) vs "NEAR" (ticker); "link" vs "LINK"; "dot" vs "DOT" etc.
+UPPERCASE_ONLY_TICKERS = {
+    "ADA", "DOT", "LINK", "NEAR", "APT", "TON", "ATOM", "UNI",
 }
 
 REQUEST_TIMEOUT = 20
@@ -59,14 +66,25 @@ MAX_AGE_DAYS = 7
 
 
 def _detect_symbols(text: str) -> str:
-    """Simple keyword detection of crypto symbols in text."""
+    """Keyword detection of crypto symbols in text.
+
+    Full coin names are matched case-insensitively.
+    Short tickers (SOL, NEAR, LINK, ...) are only matched if they appear
+    in UPPERCASE in the original text to avoid common-word false positives.
+    """
     text_lower = text.lower()
     found = []
     for symbol, keywords in SYMBOL_KEYWORDS.items():
+        matched = False
         for kw in keywords:
             if re.search(r'\b' + re.escape(kw) + r'\b', text_lower):
-                found.append(symbol)
+                matched = True
                 break
+        if not matched and symbol in UPPERCASE_ONLY_TICKERS:
+            if re.search(r'\b' + re.escape(symbol) + r'\b', text):
+                matched = True
+        if matched:
+            found.append(symbol)
     return ",".join(sorted(set(found)))
 
 
@@ -107,10 +125,20 @@ def _get_summary(entry) -> str:
 def fetch_rss_headlines(source_name: str, feed_url: str) -> list[dict]:
     """Fetch and parse one RSS feed. Returns list of headline dicts."""
     try:
-        feed = feedparser.parse(feed_url)
+        resp = requests.get(feed_url, timeout=REQUEST_TIMEOUT, headers={
+            "User-Agent": "Mozilla/5.0 (CryptoAnalysis RSS Bot)",
+        })
+        resp.raise_for_status()
+        feed = feedparser.parse(resp.text)
         if feed.bozo and not feed.entries:
             logger.warning("RSS %s: parse error: %s", source_name, feed.bozo_exception)
             return []
+    except requests.exceptions.Timeout:
+        logger.warning("RSS %s: timeout after %ds", source_name, REQUEST_TIMEOUT)
+        return []
+    except requests.exceptions.RequestException as e:
+        logger.warning("RSS %s: HTTP error: %s", source_name, e)
+        return []
     except Exception as e:
         logger.warning("RSS %s: fetch failed: %s", source_name, e)
         return []
@@ -150,9 +178,11 @@ def collect_news_snapshot():
 
     all_headlines = []
     for source_name, feed_url in RSS_SOURCES.items():
+        t0 = time.time()
         headlines = fetch_rss_headlines(source_name, feed_url)
+        elapsed = time.time() - t0
         all_headlines.extend(headlines)
-        logger.debug("RSS %s: %d entries parsed", source_name, len(headlines))
+        logger.info("RSS %s: %d entries (%.1fs)", source_name, len(headlines), elapsed)
         time.sleep(1)
 
     if not all_headlines:
@@ -184,10 +214,17 @@ def collect_news_snapshot():
 
 def collect_news_loop(interval_min: int = 15):
     """Infinite loop: collect news headlines every N minutes."""
-    logger.info("Starting news collector loop (interval=%d min).", interval_min)
+    logger.info(
+        "News collector loop started (interval=%d min, sources=%d: %s)",
+        interval_min, len(RSS_SOURCES), ", ".join(RSS_SOURCES.keys()),
+    )
+    cycle = 0
     while True:
+        cycle += 1
         try:
-            collect_news_snapshot()
+            logger.info("News cycle #%d starting...", cycle)
+            n = collect_news_snapshot()
+            logger.info("News cycle #%d done: %d new headlines saved.", cycle, n)
         except Exception:
-            logger.exception("News collection error")
+            logger.exception("News collection error in cycle #%d", cycle)
         time.sleep(interval_min * 60)

@@ -648,8 +648,26 @@ def compute_model_version(currency: str, horizon: str) -> str:
     return hasher.hexdigest()[:12]
 
 
-def save_wf_report(currency: str, horizon: str, metrics: dict):
-    """Save walk-forward validation report as JSON."""
+def save_wf_report(
+    currency: str,
+    horizon: str,
+    metrics: dict,
+    gate_result: Optional[dict] = None,
+    model_type: str = "stacking",
+    model_version_obj=None,
+):
+    """
+    Save walk-forward validation report as JSON AND persist to WalkForwardResult.
+
+    Args:
+        currency:   'BTC/USDT' и т.п.
+        horizon:    '12h' / '24h' / ...
+        metrics:    dict c f1_weighted, LONG_precision, cscv_overfit_probability, ...
+        gate_result: опционально результат ValidationGate.evaluate() (passed/reasons/recommendation)
+        model_type:  какая модель в отчёте (stacking/xgb/lgb/catboost/…)
+        model_version_obj: опциональный Django-объект ModelVersion,
+                           с которым связать отчёт (Фаза 1.1)
+    """
     report_dir = os.path.join("models", "wf_reports")
     os.makedirs(report_dir, exist_ok=True)
 
@@ -662,12 +680,82 @@ def save_wf_report(currency: str, horizon: str, metrics: dict):
         "horizon": horizon,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "model_version": compute_model_version(currency, horizon),
+        "model_type": model_type,
         **metrics,
     }
+    if gate_result:
+        report["gate"] = gate_result
 
     path = os.path.join(report_dir, filename)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, default=str)
 
     logger.info("WF report saved: %s", path)
+
+    _persist_wf_result_to_db(
+        currency=currency,
+        horizon=horizon,
+        model_type=model_type,
+        metrics=metrics,
+        gate_result=gate_result,
+        report_path=path,
+        model_version_obj=model_version_obj,
+    )
+
     return path
+
+
+def _persist_wf_result_to_db(
+    currency: str,
+    horizon: str,
+    model_type: str,
+    metrics: dict,
+    gate_result: Optional[dict],
+    report_path: str,
+    model_version_obj,
+):
+    """
+    Идемпотентная запись WalkForwardResult. Ошибки логируем, но не
+    прерываем обучение (отчёт уже на диске — данные не потеряны).
+    """
+    try:
+        from crypto_analysis.models import WalkForwardResult
+        from django.db import close_old_connections
+
+        close_old_connections()
+
+        gate_passed = bool(gate_result and gate_result.get("passed"))
+        recommendation = (gate_result or {}).get("recommendation", "review")
+        gate_reasons = list((gate_result or {}).get("reasons", []))
+
+        WalkForwardResult.objects.create(
+            currency=currency,
+            horizon=horizon,
+            model_type=model_type,
+            model_version=model_version_obj,
+            timestamp=datetime.now(timezone.utc),
+            n_folds=metrics.get("n_folds"),
+            train_size=metrics.get("train_size"),
+            test_size=metrics.get("test_size") or metrics.get("oof_size"),
+            f1_weighted=metrics.get("f1_weighted"),
+            accuracy=metrics.get("accuracy"),
+            long_precision=metrics.get("LONG_precision"),
+            long_recall=metrics.get("LONG_recall"),
+            short_precision=metrics.get("SHORT_precision"),
+            short_recall=metrics.get("SHORT_recall"),
+            long_count=metrics.get("LONG_count"),
+            short_count=metrics.get("SHORT_count"),
+            hold_count=metrics.get("HOLD_count"),
+            cscv_overfit_probability=metrics.get("cscv_overfit_probability"),
+            information_coefficient=metrics.get("information_coefficient"),
+            psi_max_feature=metrics.get("psi_max_feature"),
+            gate_passed=gate_passed,
+            gate_reasons=gate_reasons,
+            recommendation=recommendation,
+            report_path=report_path,
+            raw_metrics={k: v for k, v in metrics.items()
+                         if isinstance(v, (int, float, str, bool, list, dict, type(None)))},
+        )
+        logger.debug("WalkForwardResult persisted for %s %s", currency, horizon)
+    except Exception as e:
+        logger.warning("Failed to persist WalkForwardResult: %s", e)

@@ -65,15 +65,22 @@ class LiquidationCollector:
         with self._lock:
             for item in items:
                 try:
-                    ts_ms = item.get("updatedTime")
+                    ts_ms = item.get("T")
                     ts = (datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc)
                           if ts_ms else datetime.now(timezone.utc))
+                    symbol = item.get("s", "")
+                    side = item.get("S", "")
+                    size = float(item.get("v", 0))
+                    price = float(item.get("p", 0))
+                    if not symbol or not size:
+                        logger.debug("Skip empty liquidation: %s", item)
+                        continue
                     self._buffer.append({
-                        "symbol": item.get("symbol", ""),
+                        "symbol": symbol,
                         "timestamp": ts,
-                        "side": item.get("side", ""),
-                        "size": float(item.get("size", 0)),
-                        "price": float(item.get("price", 0)),
+                        "side": side,
+                        "size": size,
+                        "price": price,
                     })
                 except Exception as e:
                     logger.debug("Skip malformed liquidation item: %s", e)

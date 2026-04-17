@@ -3,6 +3,10 @@ from django.core.management.base import BaseCommand
 import warnings
 from crypto_analysis.ml_models.train_models import train_all_models
 from crypto_analysis.ml_models.hyperparams_tuner import load_and_preprocess_data_by_currency
+from crypto_analysis.preprocess.data_quality import (
+    MIN_QUALITY_SCORE_FOR_RETRAIN,
+    is_retrain_allowed,
+)
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -12,8 +16,46 @@ logger = logging.getLogger(__name__)
 class Command(BaseCommand):
     help = 'Запускает обучение моделей машинного обучения для всех доступных криптовалют.'
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Проигнорировать data-quality gate (не рекомендуется)",
+        )
+        parser.add_argument(
+            "--quality-lookback",
+            type=int,
+            default=7,
+            help="Сколько дней DataQualityEvent учитывать в gate",
+        )
+
     def handle(self, *args, **options):
         logger.info('🚀 Запуск обучения моделей...')
+
+        force = options.get("force", False)
+        lookback = options.get("quality_lookback", 7)
+        allowed, score, blocking = is_retrain_allowed(
+            lookback_days=lookback,
+            min_score=MIN_QUALITY_SCORE_FOR_RETRAIN,
+        )
+        logger.info(
+            "Data Quality Gate (Phase 1.0): score=%.4f, blocking_events=%d, "
+            "threshold=%.2f → %s",
+            score, blocking, MIN_QUALITY_SCORE_FOR_RETRAIN,
+            "OPEN" if allowed else "BLOCKED",
+        )
+        if not allowed:
+            if not force:
+                logger.error(
+                    "❌ Ретрейн заблокирован data-quality gate. "
+                    "Проверь `python manage.py check_data_quality` для деталей. "
+                    "Чтобы форс-проход: --force"
+                )
+                return
+            logger.warning(
+                "⚠️ Data-quality gate сработал, но --force включён. "
+                "Продолжаем обучение под ответственность оператора."
+            )
 
         try:
             logger.info('Шаг 1/3: Загрузка и предобработка данных...')

@@ -130,20 +130,22 @@ def backfill_fear_greed():
     from django.db import close_old_connections
 
     close_old_connections()
-    last_fng = SentimentData.objects.filter(
-        source="fear_greed", symbol="GLOBAL"
-    ).order_by("-timestamp").first()
+    fng_qs = SentimentData.objects.filter(source="fear_greed", symbol="GLOBAL")
+    unique_dates = fng_qs.values("timestamp__date").distinct().count()
 
-    if last_fng:
-        gap_days = (datetime.now(timezone.utc) - last_fng.timestamp).days
-        if gap_days <= 1:
-            logger.info("FnG backfill: no gap (last record %s)", last_fng.timestamp.date())
+    if unique_dates >= MAX_FNG_BACKFILL_DAYS - 5:
+        logger.info("FnG backfill: already have %d days of data, skipping", unique_dates)
+        return 0
+
+    if unique_dates > 0:
+        oldest = fng_qs.order_by("timestamp").first()
+        days_since_oldest = (datetime.now(timezone.utc) - oldest.timestamp).days
+        if days_since_oldest >= MAX_FNG_BACKFILL_DAYS - 5 and unique_dates >= days_since_oldest - 5:
+            logger.info("FnG backfill: good coverage (%d dates over %d days)", unique_dates, days_since_oldest)
             return 0
-        days_to_fetch = min(gap_days + 1, MAX_FNG_BACKFILL_DAYS)
-        logger.info("FnG backfill: gap = %d days, fetching %d", gap_days, days_to_fetch)
-    else:
-        days_to_fetch = MAX_FNG_BACKFILL_DAYS
-        logger.info("FnG backfill: no records, fetching %d days of history", days_to_fetch)
+
+    days_to_fetch = MAX_FNG_BACKFILL_DAYS
+    logger.info("FnG backfill: have %d unique dates, fetching %d days of history", unique_dates, days_to_fetch)
 
     fng_list = _fetch_fear_greed_sentiment(limit=days_to_fetch)
     if not fng_list:

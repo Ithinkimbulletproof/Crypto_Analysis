@@ -528,3 +528,690 @@ class NewsHeadline(models.Model):
 
     def __str__(self):
         return f"[{self.source}] {self.published_at:%Y-%m-%d %H:%M} | {self.title[:80]}"
+
+
+# ============================================================
+# Фаза 0: Расширенный сбор данных (real-time, нельзя получить задним числом)
+# ============================================================
+
+class TradeAggregate(models.Model):
+    """
+    Per-minute aggregate сырых сделок (Bybit publicTrade WS).
+    Используется для VPIN, whale vs retail анализа, order-flow imbalance.
+    Это real-time данные, которые НЕЛЬЗЯ получить задним числом после 30 дней.
+    """
+    symbol = models.CharField(max_length=50)
+    timestamp = models.DateTimeField(help_text="Minute-aligned UTC timestamp")
+
+    num_trades = models.IntegerField(default=0)
+    total_volume_usd = models.FloatField(default=0.0)
+
+    # Taker direction (market buy vs market sell)
+    taker_buy_volume_usd = models.FloatField(default=0.0)
+    taker_sell_volume_usd = models.FloatField(default=0.0)
+    taker_buy_ratio = models.FloatField(
+        default=0.5,
+        help_text="taker_buy / (taker_buy + taker_sell), 0..1"
+    )
+
+    # Whale vs retail segmentation
+    whale_volume_usd = models.FloatField(
+        default=0.0, help_text="Сумма сделок >= $10k"
+    )
+    whale_count = models.IntegerField(default=0)
+    retail_volume_usd = models.FloatField(
+        default=0.0, help_text="Сумма сделок < $1k"
+    )
+    retail_count = models.IntegerField(default=0)
+
+    # Intensity / order flow
+    max_trade_usd = models.FloatField(default=0.0, help_text="Крупнейшая сделка минуты")
+    avg_trade_usd = models.FloatField(default=0.0)
+
+    # Price range within the minute (tighter than 1m OHLCV, fills gaps)
+    price_open = models.FloatField(null=True, blank=True)
+    price_high = models.FloatField(null=True, blank=True)
+    price_low = models.FloatField(null=True, blank=True)
+    price_close = models.FloatField(null=True, blank=True)
+
+    class Meta:
+        unique_together = ("symbol", "timestamp")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return (f"{self.symbol} | {self.timestamp:%Y-%m-%d %H:%M} | "
+                f"vol=${self.total_volume_usd:,.0f} whales={self.whale_count}")
+
+
+class DollarBar(models.Model):
+    """
+    Dollar bar — OHLCV-бар переменной длительности с фиксированным $USD volume.
+    Формируется из raw trades по накоплению total_volume_usd >= threshold.
+    Лучше time-bars для волатильных рынков (López de Prado, Advances in Financial ML).
+    Порог индивидуален для пары: BTCUSDT=$500k, ETHUSDT=$250k, альты=$50k–$100k.
+    """
+    symbol = models.CharField(max_length=50)
+    start_ts = models.DateTimeField(help_text="First trade timestamp")
+    end_ts = models.DateTimeField(help_text="Last trade timestamp (bar close)")
+    dollar_threshold_usd = models.FloatField(help_text="Target $ volume that closed the bar")
+
+    open_price = models.FloatField()
+    high_price = models.FloatField()
+    low_price = models.FloatField()
+    close_price = models.FloatField()
+    volume_coins = models.FloatField()
+    volume_usd = models.FloatField()
+
+    buy_volume_usd = models.FloatField(default=0.0)
+    sell_volume_usd = models.FloatField(default=0.0)
+    num_trades = models.IntegerField(default=0)
+    duration_sec = models.FloatField(help_text="end_ts - start_ts in seconds")
+
+    class Meta:
+        unique_together = ("symbol", "start_ts")
+        indexes = [
+            models.Index(fields=["symbol", "end_ts"]),
+            models.Index(fields=["end_ts"]),
+        ]
+        ordering = ["-end_ts"]
+
+    def __str__(self):
+        return (f"{self.symbol} DBar | {self.end_ts:%m-%d %H:%M} | "
+                f"close={self.close_price:.2f} dur={self.duration_sec:.0f}s")
+
+
+class OnchainData(models.Model):
+    """
+    On-chain / macro-crypto метрики из бесплатных источников.
+    Универсальная схема (metric_name, value) — добавление новых метрик
+    не требует миграций.
+
+    Sources (бесплатные, без платных ключей):
+      - coingecko_global:  btc_dominance, eth_dominance, total_mcap, total_volume_24h,
+                           defi_tvl_usd, defi_dominance_pct
+      - defillama_stables: stable_mcap_total, usdt_supply, usdc_supply, dai_supply,
+                           stable_mcap_change_7d_pct
+      - farside_etf:       btc_etf_net_flow_usd_daily, btc_etf_aum_usd (spot BTC ETF сумма)
+      - blockchair_btc:    btc_hashrate_ths, btc_difficulty, btc_mempool_tx_count,
+                           btc_avg_tx_fee_sat, btc_tx_count_24h
+      - blockchair_eth:    eth_gas_price_gwei, eth_tx_count_24h, eth_median_fee_usd
+      - mempool_space:     btc_mempool_vsize, btc_fee_fast_sat_vb, btc_block_hashrate_ths
+      - coingecko_coin:    <SYMBOL>_circulating_supply, <SYMBOL>_total_supply
+    """
+    symbol = models.CharField(
+        max_length=50,
+        default="GLOBAL",
+        db_index=True,
+        help_text="Base symbol (BTC/ETH/…) or 'GLOBAL' for macro metrics"
+    )
+    timestamp = models.DateTimeField(db_index=True)
+    source = models.CharField(max_length=40, db_index=True)
+    metric_name = models.CharField(max_length=80, db_index=True)
+
+    value = models.FloatField(help_text="Normalized/canonical numeric value")
+    raw_value = models.FloatField(
+        null=True, blank=True,
+        help_text="Original unscaled value before transformation (if any)"
+    )
+
+    class Meta:
+        unique_together = ("symbol", "timestamp", "source", "metric_name")
+        indexes = [
+            models.Index(fields=["symbol", "metric_name", "timestamp"]),
+            models.Index(fields=["source", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"{self.symbol}|{self.metric_name}@{self.timestamp:%m-%d %H:%M}={self.value}"
+
+
+class WallEvent(models.Model):
+    """
+    Жизненный цикл крупной стены в orderbook (lifecycle tracking).
+    Спавн → исчезновение. Если за время жизни цена дошла до уровня и wall исчез —
+    исполнен (was_filled=True). Если цена ушла прочь и wall отменён — спуфинг
+    (was_filled=False). Используется для spoof_detector (Фаза 6.5).
+
+    Правила детекции (конфиг в wall_tracker.py):
+      - size_usd > WALL_MIN_USD (default $500k для BTC, $200k для альтов)
+      - wall сохраняется > WALL_MIN_LIFETIME_SEC (default 5s, иначе шум)
+      - spawn признаётся, когда price-level появился с size ≥ порога
+      - disappear — уровень удалён или size упал < 25% исходного
+    """
+    symbol = models.CharField(max_length=50, db_index=True)
+    side = models.CharField(max_length=4, help_text="bid | ask")
+    price = models.FloatField()
+
+    spawned_at = models.DateTimeField(db_index=True)
+    disappeared_at = models.DateTimeField(null=True, blank=True)
+    duration_sec = models.FloatField(null=True, blank=True)
+
+    initial_size_usd = models.FloatField()
+    peak_size_usd = models.FloatField()
+
+    mid_at_spawn = models.FloatField()
+    distance_from_mid_bps_at_spawn = models.FloatField(
+        help_text="(price - mid) / mid * 10000, signed: negative for bids, positive for asks"
+    )
+
+    was_filled = models.BooleanField(
+        null=True, blank=True,
+        help_text="True if price reached wall before it disappeared (executed). "
+                  "False if wall cancelled without price reaching it (spoof). "
+                  "None while still active."
+    )
+    min_distance_bps = models.FloatField(
+        null=True, blank=True,
+        help_text="Минимальное расстояние цены до стены за время её жизни (bps)"
+    )
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["symbol", "spawned_at"]),
+            models.Index(fields=["symbol", "was_filled"]),
+            models.Index(fields=["spawned_at"]),
+        ]
+        ordering = ["-spawned_at"]
+
+    def __str__(self):
+        status = "active" if self.disappeared_at is None else (
+            "filled" if self.was_filled else "spoof"
+        )
+        return (f"{self.symbol} {self.side}@{self.price:.2f} "
+                f"${self.initial_size_usd:,.0f} [{status}]")
+
+
+class FundingRatePrecise(models.Model):
+    """
+    Точные funding rates с нескольких бирж + predicted rate на следующий цикл.
+    В отличие от DerivativesData (снимок), здесь фиксируем ТОЧНОЕ время
+    исполнения funding (funding_time) — нужно для Funding Cycle Alignment (Фаза 2.3).
+
+    Биржи (все бесплатные, без auth):
+      bybit:   /v5/market/funding/history
+      binance: /fapi/v1/premiumIndex и /fapi/v1/fundingRate
+      okx:     /api/v5/public/funding-rate + /api/v5/public/funding-rate-history
+    """
+    exchange = models.CharField(max_length=20, db_index=True)
+    symbol = models.CharField(max_length=50, db_index=True)
+    funding_time = models.DateTimeField(
+        db_index=True,
+        help_text="Точное UTC-время применения funding (e.g. 00:00 / 08:00 / 16:00)"
+    )
+    funding_rate = models.FloatField(help_text="Фактический applied rate (fraction, e.g. 0.0001 = 0.01%)")
+
+    predicted_rate = models.FloatField(
+        null=True, blank=True,
+        help_text="Предсказанный rate на следующий цикл (если биржа отдаёт)"
+    )
+    next_funding_time = models.DateTimeField(null=True, blank=True)
+    mark_price_at_funding = models.FloatField(null=True, blank=True)
+
+    collected_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("exchange", "symbol", "funding_time")
+        indexes = [
+            models.Index(fields=["exchange", "symbol", "funding_time"]),
+            models.Index(fields=["symbol", "funding_time"]),
+        ]
+        ordering = ["-funding_time"]
+
+    def __str__(self):
+        rate_pct = self.funding_rate * 100
+        return (f"{self.exchange} {self.symbol} @ {self.funding_time:%m-%d %H:%M} "
+                f"rate={rate_pct:+.4f}%")
+
+
+class GoogleTrendsData(models.Model):
+    """
+    Retail attention proxy через Google Trends (pytrends, бесплатно).
+    Weekly / daily interest по ключевым словам: bitcoin, ethereum, solana,
+    "buy crypto", "crypto crash" и т.д.
+
+    Шкала: 0–100 относительно пика в запрошенном диапазоне.
+    """
+    keyword = models.CharField(max_length=60, db_index=True)
+    region = models.CharField(max_length=10, default="", help_text="'' = worldwide")
+    timestamp = models.DateTimeField(db_index=True, help_text="Период (daily/weekly start)")
+    interval = models.CharField(
+        max_length=10,
+        default="daily",
+        help_text="daily | weekly | hourly"
+    )
+
+    interest_value = models.FloatField(help_text="0..100 relative interest")
+    change_pct_1w = models.FloatField(
+        null=True, blank=True,
+        help_text="Изменение относительно значения неделю назад, %"
+    )
+
+    class Meta:
+        unique_together = ("keyword", "region", "timestamp", "interval")
+        indexes = [
+            models.Index(fields=["keyword", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        region = self.region or "WW"
+        return (f"GT {self.keyword}@{region} {self.timestamp:%Y-%m-%d} "
+                f"= {self.interest_value:.0f}")
+
+
+class CoinGeckoAdjustedVolume(models.Model):
+    """
+    Daily adjusted volume по CoinGecko — для wash-volume фильтра (Фаза 1.0-D).
+
+    CoinGecko алгоритм отсеивает подозрительные (wash-trading) биржи при
+    аггрегации volume. `volume_adjusted_usd` = их "очищенный" объём,
+    `volume_raw_usd` — суммарный с всех бирж. ratio = raw / adjusted:
+        ≈ 1.0     → чистый рынок, можно использовать raw volume
+        1.2 – 2.0 → средний уровень wash (типично для mid/lower-mid альтов)
+        > 2.0     → существенный wash, фича volume должна использовать
+                    adjusted или модель обучится на "фантомных" объёмах
+
+    Данные копятся DAILY (нет необходимости чаще — у CoinGecko free tier
+    почасовые обновления сглаживаются в суточный отчёт).
+
+    ПОЧЕМУ ЖИВОЕ НАКОПЛЕНИЕ КРИТИЧНО: CoinGecko `/coins/{id}/market_chart`
+    на free-tier отдаёт только ~90 дней истории. Старше — pro-only.
+    Поэтому без нашего live-сбора данные старше 3-х месяцев теряются.
+    """
+    symbol   = models.CharField(max_length=50, db_index=True,
+                                help_text="BTC/USDT, ETH/USDT и т.д. (как в CRYPTOPAIRS)")
+    cg_id    = models.CharField(max_length=60, db_index=True,
+                                help_text="CoinGecko coin_id: bitcoin, ethereum, solana, ...")
+    date     = models.DateField(db_index=True, help_text="UTC date (daily granularity)")
+
+    volume_raw_usd      = models.FloatField(null=True, blank=True)
+    volume_adjusted_usd = models.FloatField(null=True, blank=True)
+    wash_ratio          = models.FloatField(
+        null=True, blank=True,
+        help_text="raw / adjusted. NULL если один из них неизвестен"
+    )
+
+    price_usd            = models.FloatField(null=True, blank=True,
+                                             help_text="Цена на момент суточного среза")
+    market_cap_usd       = models.FloatField(null=True, blank=True)
+
+    anomaly_exchange_count = models.IntegerField(
+        null=True, blank=True,
+        help_text="Сколько бирж у пары помечены is_anomaly=true в CoinGecko tickers"
+    )
+    stale_exchange_count   = models.IntegerField(
+        null=True, blank=True,
+        help_text="Сколько бирж помечены is_stale=true"
+    )
+
+    collected_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("symbol", "date")
+        indexes = [
+            models.Index(fields=["symbol", "date"]),
+            models.Index(fields=["cg_id", "date"]),
+        ]
+        ordering = ["-date", "symbol"]
+
+    def __str__(self):
+        ratio_str = f"{self.wash_ratio:.2f}" if self.wash_ratio is not None else "?"
+        return f"{self.symbol} {self.date} wash={ratio_str}"
+
+
+# ============================================================
+# Фаза 1.0: Data Quality Pipeline
+# ============================================================
+
+class DataQualityEvent(models.Model):
+    """
+    Единый лог всех аномалий, обнаруженных DataQualityValidator:
+    пропуски баров, ценовые outliers, дубли timestamps, расхождения
+    между биржами, stale-data, подозрительные wash-volume.
+
+    Все пайплайны (fetch → preprocess → train → inference) пишут сюда
+    события. `compute_quality_score()` считает совокупный балл 0..1
+    за lookback_days для каждого symbol и блокирует ретрейн ниже 0.90.
+    """
+
+    EVENT_TYPE_CHOICES = [
+        ("gap",                  "gap — пропуск бара/свечи"),
+        ("outlier_price",        "outlier_price — ценовой outlier (IQR/Z)"),
+        ("outlier_volume",       "outlier_volume — объёмный outlier"),
+        ("timestamp_duplicate",  "timestamp_duplicate — дубликат timestamp"),
+        ("timestamp_non_monotonic", "timestamp_non_monotonic — порядок нарушен"),
+        ("timestamp_tz_naive",   "timestamp_tz_naive — timezone не задана"),
+        ("cross_exchange_drift", "cross_exchange_drift — расхождение между биржами"),
+        ("stale_data",           "stale_data — коллектор не пишет > N минут"),
+        ("wash_volume_suspect",  "wash_volume_suspect — volume_raw / adjusted > threshold"),
+        ("schema_anomaly",       "schema_anomaly — отсутствуют ожидаемые поля"),
+    ]
+
+    SEVERITY_CHOICES = [
+        ("info",     "info"),
+        ("warning",  "warning"),
+        ("critical", "critical"),
+    ]
+
+    event_type   = models.CharField(max_length=32, choices=EVENT_TYPE_CHOICES, db_index=True)
+    severity     = models.CharField(max_length=10, choices=SEVERITY_CHOICES, default="warning",
+                                    db_index=True)
+    symbol       = models.CharField(max_length=50, blank=True, default="", db_index=True,
+                                    help_text="Символ или '' если событие не привязано к паре")
+    source_table = models.CharField(max_length=50, db_index=True,
+                                    help_text="Имя Django-модели: MarketData, OrderbookSnapshot, …")
+    timestamp    = models.DateTimeField(
+        db_index=True,
+        help_text="UTC время бара/среза, к которому относится событие "
+                  "(а не время детекции — оно в detected_at)",
+    )
+    detected_at  = models.DateTimeField(auto_now_add=True, db_index=True,
+                                        help_text="Когда валидатор обнаружил проблему")
+
+    details      = models.JSONField(default=dict, blank=True,
+                                    help_text="Payload: {expected_delta, actual_delta, value, z_score, …}")
+
+    auto_fixed   = models.BooleanField(default=False,
+                                       help_text="Пропуск заполнен forward-fill / outlier заменён interpolation")
+    blocks_training = models.BooleanField(default=False, db_index=True,
+                                          help_text="Если True — ретрейн моделей не должен стартовать")
+    resolved_at  = models.DateTimeField(null=True, blank=True,
+                                        help_text="Если событие закрыто (ручное подтверждение или auto)")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["event_type", "detected_at"]),
+            models.Index(fields=["symbol", "detected_at"]),
+            models.Index(fields=["source_table", "detected_at"]),
+            models.Index(fields=["severity", "blocks_training"]),
+        ]
+        ordering = ["-detected_at"]
+
+    def __str__(self):
+        sym = self.symbol or "-"
+        return (f"[{self.severity}] {self.event_type} | {self.source_table} "
+                f"{sym} @ {self.timestamp:%Y-%m-%d %H:%M}")
+
+
+# ============================================================
+# Фаза 1.1: Model Registry + Walk-Forward Reports + Retrain Log
+# ============================================================
+
+class ModelVersion(models.Model):
+    """
+    Реестр всех версий моделей (champion / challenger / archived / rejected).
+    Каждая запись = один снимок обученной модели для конкретной
+    (currency, horizon, model_type). Связана с файлами в `models/` и
+    backup'ами в `models/backup/` через `artifacts_path`.
+
+    Смена champion происходит атомарно при успешном прохождении
+    ValidationGate в walk_forward.py. Предыдущий champion становится
+    'archived', новый — 'champion'. При rollback — обратно.
+
+    model_type: какая модель в стеке. stacking — финальный meta-learner,
+    xgb/lgb/catboost — base learners в стеке.
+    """
+
+    STATUS_CHOICES = [
+        ("candidate", "candidate — обучена, идёт валидация"),
+        ("champion",  "champion — активная production версия"),
+        ("challenger","challenger — shadow-режим (Фаза 6.1)"),
+        ("archived",  "archived — бывший champion, заменён"),
+        ("rejected",  "rejected — не прошла ValidationGate"),
+        ("rolled_back","rolled_back — откачена после деградации"),
+    ]
+
+    MODEL_TYPE_CHOICES = [
+        ("xgb",           "XGBoost"),
+        ("lgb",           "LightGBM"),
+        ("catboost",      "CatBoost"),
+        ("stacking",      "Stacking meta-learner"),
+        ("multi_stacking","Multi-stacking"),
+        ("lstm",          "BiLSTM+Attention"),
+        ("logreg",        "LogisticRegression"),
+        ("hmm",           "HMM regime router"),
+        ("meta",          "Meta-labeling secondary (Фаза 3.3)"),
+    ]
+
+    BACKTEST_VALIDITY_CHOICES = [
+        ("ok",              "ok — бэктест отражает live-инференс"),
+        ("pre_parity_fix",  "pre_parity_fix — до Фазы 1.4, данные неконсистентные"),
+        ("pending_rebacktest","pending_rebacktest — нужна переоценка"),
+        ("stale_features",  "stale_features — feature set устарел после freeze bump"),
+    ]
+
+    currency   = models.CharField(max_length=20, db_index=True,
+                                  help_text="BTC/USDT и т.п. (формат CRYPTOPAIRS)")
+    horizon    = models.CharField(max_length=10, db_index=True,
+                                  help_text="12h / 24h / 4h / 7d")
+    model_type = models.CharField(max_length=20, choices=MODEL_TYPE_CHOICES, db_index=True)
+
+    version_hash   = models.CharField(max_length=32, db_index=True,
+                                      help_text="compute_model_version() hash файлов")
+    feature_freeze_version = models.CharField(max_length=32, blank=True, default="",
+                                              db_index=True,
+                                              help_text="Версия feature set (Фаза 3.0.5). "
+                                                        "При bump'е все старые модели получают "
+                                                        "backtest_validity='stale_features'")
+
+    status       = models.CharField(max_length=16, choices=STATUS_CHOICES,
+                                    default="candidate", db_index=True)
+    backtest_validity = models.CharField(max_length=24, choices=BACKTEST_VALIDITY_CHOICES,
+                                         default="ok", db_index=True)
+
+    trained_at   = models.DateTimeField(db_index=True, help_text="Момент окончания обучения")
+    promoted_at  = models.DateTimeField(null=True, blank=True, db_index=True,
+                                        help_text="Когда стала champion")
+    archived_at  = models.DateTimeField(null=True, blank=True,
+                                        help_text="Когда заменена новой версией")
+
+    artifacts_path = models.CharField(max_length=512, blank=True, default="",
+                                      help_text="Абсолютный путь к .pkl / backup-папке")
+    meta_json_path = models.CharField(max_length=512, blank=True, default="",
+                                      help_text="Путь к *_meta.json с feature_columns + обучающими параметрами")
+
+    train_rows       = models.IntegerField(null=True, blank=True)
+    train_start_date = models.DateTimeField(null=True, blank=True)
+    train_end_date   = models.DateTimeField(null=True, blank=True)
+
+    f1_weighted      = models.FloatField(null=True, blank=True)
+    long_precision   = models.FloatField(null=True, blank=True)
+    short_precision  = models.FloatField(null=True, blank=True)
+    cscv_overfit_prob = models.FloatField(null=True, blank=True)
+
+    hyperparams    = models.JSONField(default=dict, blank=True,
+                                      help_text="Окончательные hyperparams модели")
+    feature_columns = models.JSONField(default=list, blank=True,
+                                       help_text="Список колонок, на которых обучена")
+
+    parent_version = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="successors",
+        help_text="Предыдущий champion для этой (currency, horizon, model_type)"
+    )
+
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["currency", "horizon", "model_type", "status"]),
+            models.Index(fields=["status", "trained_at"]),
+            models.Index(fields=["feature_freeze_version", "status"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["currency", "horizon", "model_type", "version_hash"],
+                name="uniq_modelversion_hash",
+            ),
+        ]
+        ordering = ["-trained_at"]
+
+    def __str__(self):
+        return (f"{self.model_type} {self.currency} {self.horizon} "
+                f"[{self.status}] {self.version_hash[:8]} "
+                f"@ {self.trained_at:%Y-%m-%d %H:%M}")
+
+
+class WalkForwardResult(models.Model):
+    """
+    Полные метрики одного walk-forward прогона, ранее сохранявшиеся
+    только в `models/wf_reports/*.json`. Дублируем в БД для:
+      * queryability (SELECT MAX(f1) WHERE currency=… AND trained_at>…)
+      * связки с ModelVersion (версия вышла → этот отчёт подписал gate)
+      * trend-анализа метрик по времени (SHAP drift будет использовать)
+
+    Один прогон wf может породить несколько WalkForwardResult,
+    если в prognоз включены разные model_types (xgb, lgb, stacking).
+    """
+
+    RECOMMENDATION_CHOICES = [
+        ("deploy", "deploy — gate passed, можно в production"),
+        ("reject", "reject — gate failed, не использовать"),
+        ("review", "review — marginal, нужно ручное подтверждение"),
+    ]
+
+    currency   = models.CharField(max_length=20, db_index=True)
+    horizon    = models.CharField(max_length=10, db_index=True)
+    model_type = models.CharField(max_length=20, default="stacking", db_index=True)
+
+    model_version = models.ForeignKey(
+        ModelVersion, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="wf_results",
+    )
+
+    timestamp = models.DateTimeField(db_index=True,
+                                     help_text="Момент окончания wf-прогона")
+    n_folds   = models.IntegerField(null=True, blank=True)
+    train_size = models.IntegerField(null=True, blank=True,
+                                     help_text="Строк в train-части (до last fold)")
+    test_size  = models.IntegerField(null=True, blank=True,
+                                     help_text="Строк в out-of-fold test")
+
+    f1_weighted       = models.FloatField(null=True, blank=True)
+    accuracy          = models.FloatField(null=True, blank=True)
+    long_precision    = models.FloatField(null=True, blank=True)
+    long_recall       = models.FloatField(null=True, blank=True)
+    short_precision   = models.FloatField(null=True, blank=True)
+    short_recall      = models.FloatField(null=True, blank=True)
+    long_count        = models.IntegerField(null=True, blank=True)
+    short_count       = models.IntegerField(null=True, blank=True)
+    hold_count        = models.IntegerField(null=True, blank=True)
+
+    cscv_overfit_probability = models.FloatField(null=True, blank=True,
+                                                 help_text="Combinatorial Symmetric CV overfit prob")
+    information_coefficient  = models.FloatField(null=True, blank=True,
+                                                 help_text="IC 30d (Фаза 3.1) — NULL до её внедрения")
+    psi_max_feature          = models.FloatField(null=True, blank=True,
+                                                 help_text="Максимальный PSI по фичам")
+
+    gate_passed      = models.BooleanField(default=False, db_index=True)
+    gate_reasons     = models.JSONField(default=list, blank=True,
+                                        help_text="Список reasons при reject")
+    recommendation   = models.CharField(max_length=10, choices=RECOMMENDATION_CHOICES,
+                                        default="review", db_index=True)
+
+    report_path = models.CharField(max_length=512, blank=True, default="",
+                                   help_text="Путь к *.json отчёту на диске")
+    raw_metrics = models.JSONField(default=dict, blank=True,
+                                   help_text="Полный dict метрик из save_wf_report")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["currency", "horizon", "-timestamp"]),
+            models.Index(fields=["gate_passed", "-timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        gate = "PASS" if self.gate_passed else "FAIL"
+        f1 = f"{self.f1_weighted:.3f}" if self.f1_weighted is not None else "?"
+        return (f"WF {self.currency} {self.horizon} {self.model_type} "
+                f"f1={f1} [{gate}] @ {self.timestamp:%Y-%m-%d %H:%M}")
+
+
+class RetrainEvent(models.Model):
+    """
+    Лог auto-retrain циклов: запуск → результат → действие.
+
+    Один event описывает полный попыточный цикл AutoRetrainer:
+        trigger (возраст модели / drift / ручной) →
+        backup → train → validate →
+        action (promoted | rejected | rolled_back | failed).
+
+    Связывается с ModelVersion (новая версия, если promoted) и с
+    WalkForwardResult (отчёт, на основании которого принято решение).
+    """
+
+    TRIGGER_CHOICES = [
+        ("age",            "age — модели старше max_model_age_hours"),
+        ("scheduled",      "scheduled — регулярный retrain-interval"),
+        ("drift",          "drift — SHAP/IC/PSI alert (Фаза 3.1)"),
+        ("degradation",    "degradation — live-performance ниже порога"),
+        ("manual",         "manual — вызван вручную"),
+        ("feature_freeze_bump", "feature_freeze_bump — обновлён feature set"),
+    ]
+
+    ACTION_CHOICES = [
+        ("promoted",     "promoted — новая модель заменила champion"),
+        ("rejected",     "rejected — ValidationGate не прошёл, champion не изменился"),
+        ("rolled_back",  "rolled_back — новую откатили по деградации"),
+        ("failed",       "failed — ошибка в процессе"),
+        ("blocked",      "blocked — не стартовали из-за data-quality gate"),
+    ]
+
+    currency   = models.CharField(max_length=20, db_index=True)
+    horizon    = models.CharField(max_length=10, db_index=True)
+
+    trigger    = models.CharField(max_length=32, choices=TRIGGER_CHOICES, db_index=True)
+    action     = models.CharField(max_length=16, choices=ACTION_CHOICES, db_index=True)
+
+    started_at  = models.DateTimeField(db_index=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    duration_sec = models.FloatField(null=True, blank=True)
+
+    previous_version = models.ForeignKey(
+        ModelVersion, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="superseded_by_events",
+        help_text="Champion ДО этого события",
+    )
+    new_version = models.ForeignKey(
+        ModelVersion, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="created_by_event",
+        help_text="Новая версия (если обучилась)",
+    )
+    wf_result = models.ForeignKey(
+        WalkForwardResult, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="retrain_events",
+    )
+
+    backup_tag   = models.CharField(max_length=32, blank=True, default="",
+                                    help_text="Тег backup'а (YYYYMMDD_HHMMSS)")
+    backup_path  = models.CharField(max_length=512, blank=True, default="")
+
+    reasons      = models.JSONField(default=list, blank=True,
+                                    help_text="Причины rejection / rollback")
+    error_message = models.TextField(blank=True, default="")
+
+    data_quality_score = models.FloatField(null=True, blank=True,
+                                           help_text="compute_quality_score() на момент старта")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["currency", "horizon", "-started_at"]),
+            models.Index(fields=["action", "-started_at"]),
+            models.Index(fields=["trigger", "-started_at"]),
+        ]
+        ordering = ["-started_at"]
+
+    def __str__(self):
+        dur = f"{self.duration_sec:.0f}s" if self.duration_sec else "?s"
+        return (f"Retrain {self.currency} {self.horizon} "
+                f"[{self.trigger}→{self.action}] {dur} "
+                f"@ {self.started_at:%Y-%m-%d %H:%M}")

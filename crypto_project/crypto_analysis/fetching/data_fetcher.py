@@ -379,43 +379,66 @@ def fetch_traditional_assets():
 
 
 def fetch_fear_greed_index():
+    """
+    Загрузка исторического Fear & Greed Index и запись в SentimentData
+    (source='fear_greed', symbol='GLOBAL').
+
+    ВАЖНО (миграция): ранее данные писались в MarketData.FEAR_GREED как
+    fake-OHLCV ряд (close_price = raw value 0..100). Это семантически
+    неверно — индекс не является рыночными ценами. С апреля 2026 F&G
+    хранится ТОЛЬКО в SentimentData. Единая точка чтения для ML —
+    SentimentData.filter(source='fear_greed'). См. также
+    sentiment_collector.backfill_fear_greed (та же логика, но для
+    real-time цикла). Обе функции идемпотентны и совместимы.
+    """
     logger.info("Загрузка индекса страха и жадности...")
 
     try:
+        from crypto_analysis.models import SentimentData
+
         url = "https://api.alternative.me/fng/?limit=0&format=json"
-        resp = requests.get(url)
+        resp = requests.get(url, timeout=30)
 
         if resp.status_code != 200:
             logger.error(f"Ошибка загрузки F&G Index: {resp.status_code}")
             return
 
         data = resp.json().get("data", [])
-        saved_count = 0
+        if not data:
+            logger.warning("F&G API вернул пустой список данных")
+            return
 
+        existing_dates = set(
+            SentimentData.objects
+            .filter(source="fear_greed", symbol="GLOBAL")
+            .values_list("timestamp__date", flat=True)
+        )
+
+        objs = []
         for entry in data:
-            timestamp = int(entry["timestamp"])
-            dt = pd.to_datetime(timestamp, unit="s", utc=True)
+            ts_unix = int(entry["timestamp"])
             value = float(entry["value"])
-
-            exists = MarketData.objects.filter(
-                cryptocurrency="FEAR_GREED", date=dt
-            ).exists()
-
-            if exists:
-                continue
-
-            MarketData.objects.create(
-                cryptocurrency="FEAR_GREED",
-                date=dt,
-                open_price=0.0,
-                high_price=0.0,
-                low_price=0.0,
-                close_price=value,
-                volume=0.0,
+            dt = datetime.fromtimestamp(ts_unix, tz=timezone.utc).replace(
+                hour=12, minute=0, second=0, microsecond=0
             )
-            saved_count += 1
+            if dt.date() in existing_dates:
+                continue
+            normalized = (value - 50) / 50.0
+            objs.append(SentimentData(
+                symbol="GLOBAL",
+                timestamp=dt,
+                source="fear_greed",
+                sentiment_score=round(normalized, 4),
+                raw_value=value,
+                volume_score=None,
+            ))
+            existing_dates.add(dt.date())
 
-        logger.info(f"Fear & Greed Index: загружено {saved_count} записей")
+        if objs:
+            SentimentData.objects.bulk_create(objs, ignore_conflicts=True)
+        logger.info(
+            f"Fear & Greed Index: загружено {len(objs)} записей в SentimentData"
+        )
 
     except Exception as e:
         logger.error(f"Ошибка при загрузке индекса страха и жадности: {str(e)}")

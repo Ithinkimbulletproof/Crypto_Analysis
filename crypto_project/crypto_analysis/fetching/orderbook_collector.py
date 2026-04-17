@@ -24,6 +24,26 @@ RECONNECT_DELAY_MAX = 120
 AGGREGATE_SEC = 60
 DEPTH = 50
 
+# ── Wall detection thresholds ────────────────────────────────────────────
+# Wall = крупный одиночный price-level в orderbook, >= порога в USD.
+# При исчезновении (delete) за короткое время регистрируем событие WallEvent.
+# Первая итерация (200k/2M) оказалась слишком жёсткой — WallEvent оставался пустым
+# за 10 дней. Понижаем в 2–3 раза, чтобы сохранять средние стены тоже.
+WALL_MIN_USD_DEFAULT = 75_000.0            # альты (SOL, AVAX и т.п.)
+WALL_MIN_USD_OVERRIDES = {
+    "BTCUSDT": 800_000.0,
+    "ETHUSDT": 400_000.0,
+    "SOLUSDT": 200_000.0,
+    "BNBUSDT": 150_000.0,
+    "XRPUSDT": 100_000.0,
+    "DOGEUSDT": 100_000.0,
+    "ADAUSDT": 80_000.0,
+}
+WALL_MIN_LIFETIME_SEC = 2.0                # <2s — шум, игнорируем
+WALL_MAX_DISTANCE_BPS = 100.0              # игнорируем стены дальше 1%
+WALL_DECAY_THRESHOLD = 0.25                # "исчезла" если size < 25% от peak
+WALL_EVENT_FLUSH_SEC = 30.0
+
 
 class _BookState:
     """In-memory orderbook state per symbol with snapshot/delta processing."""
@@ -114,6 +134,136 @@ def _compute_features(book: _BookState, mid: float) -> dict | None:
     }
 
 
+class _WallTracker:
+    """
+    Track lifecycle of large orderbook walls per symbol.
+
+    Логика:
+      - Level считается "wall", если size_usd ≥ threshold (и расстояние < WALL_MAX_DISTANCE_BPS).
+      - При появлении (price-level >= threshold впервые) → фиксируем spawn.
+      - Каждый тик обновляем peak_size_usd и min_distance_bps.
+      - Level считается "исчезнувшим", если он был удалён из books
+        ИЛИ size упал ниже WALL_DECAY_THRESHOLD × peak.
+      - Время жизни < WALL_MIN_LIFETIME_SEC → отбрасываем (шум).
+      - was_filled = True, если цена пришла на уровень (distance_bps ≤ 1) до исчезновения.
+    """
+
+    def __init__(self):
+        # key = (symbol, side, price) → active wall dict
+        self._active: dict[tuple[str, str, float], dict] = {}
+        self._pending_events: list[dict] = []
+        self._lock = threading.Lock()
+
+    def _threshold(self, symbol: str) -> float:
+        return WALL_MIN_USD_OVERRIDES.get(symbol, WALL_MIN_USD_DEFAULT)
+
+    def update(
+        self,
+        symbol: str,
+        mid: float,
+        bids: list[tuple[float, float]],
+        asks: list[tuple[float, float]],
+        now: datetime,
+    ):
+        """
+        Полный snapshot top-N levels. Вызывается из aggregate_loop каждые aggregate_sec.
+        Обновляет активные стены и генерирует события для исчезнувших.
+        """
+        if mid <= 0:
+            return
+
+        threshold = self._threshold(symbol)
+        current_levels: dict[tuple[str, str, float], float] = {}
+
+        for price, size in bids:
+            if price <= 0 or size <= 0:
+                continue
+            distance_bps = abs(mid - price) / mid * 10000.0
+            if distance_bps > WALL_MAX_DISTANCE_BPS:
+                continue
+            size_usd = price * size
+            if size_usd >= threshold:
+                current_levels[(symbol, "bid", round(price, 8))] = size_usd
+
+        for price, size in asks:
+            if price <= 0 or size <= 0:
+                continue
+            distance_bps = abs(price - mid) / mid * 10000.0
+            if distance_bps > WALL_MAX_DISTANCE_BPS:
+                continue
+            size_usd = price * size
+            if size_usd >= threshold:
+                current_levels[(symbol, "ask", round(price, 8))] = size_usd
+
+        with self._lock:
+            # 1) Update active + detect new
+            for key, size_usd in current_levels.items():
+                _, side, price = key
+                wall = self._active.get(key)
+                if wall is None:
+                    distance_bps = abs(mid - price) / mid * 10000.0
+                    signed_distance = -distance_bps if side == "bid" else distance_bps
+                    wall = {
+                        "symbol": symbol,
+                        "side": side,
+                        "price": price,
+                        "spawned_at": now,
+                        "initial_size_usd": size_usd,
+                        "peak_size_usd": size_usd,
+                        "mid_at_spawn": mid,
+                        "distance_from_mid_bps_at_spawn": round(signed_distance, 4),
+                        "min_distance_bps": distance_bps,
+                        "last_seen_at": now,
+                    }
+                    self._active[key] = wall
+                else:
+                    if size_usd > wall["peak_size_usd"]:
+                        wall["peak_size_usd"] = size_usd
+                    distance_bps = abs(mid - price) / mid * 10000.0
+                    if distance_bps < wall["min_distance_bps"]:
+                        wall["min_distance_bps"] = distance_bps
+                    wall["last_seen_at"] = now
+                    wall["_last_size_usd"] = size_usd
+
+            # 2) Detect disappearances: active keys not in current_levels OR size decayed
+            gone_keys = []
+            for key, wall in self._active.items():
+                if key[0] != symbol:
+                    continue
+                curr_size = current_levels.get(key)
+                if curr_size is None:
+                    gone_keys.append(key)
+                elif curr_size < wall["peak_size_usd"] * WALL_DECAY_THRESHOLD:
+                    gone_keys.append(key)
+
+            for key in gone_keys:
+                wall = self._active.pop(key)
+                duration = (now - wall["spawned_at"]).total_seconds()
+                if duration < WALL_MIN_LIFETIME_SEC:
+                    continue
+                was_filled = wall["min_distance_bps"] <= 1.0  # дошла ли цена
+                self._pending_events.append({
+                    "symbol": wall["symbol"],
+                    "side": wall["side"],
+                    "price": wall["price"],
+                    "spawned_at": wall["spawned_at"],
+                    "disappeared_at": now,
+                    "duration_sec": round(duration, 2),
+                    "initial_size_usd": round(wall["initial_size_usd"], 2),
+                    "peak_size_usd": round(wall["peak_size_usd"], 2),
+                    "mid_at_spawn": wall["mid_at_spawn"],
+                    "distance_from_mid_bps_at_spawn": wall["distance_from_mid_bps_at_spawn"],
+                    "was_filled": was_filled,
+                    "min_distance_bps": round(wall["min_distance_bps"], 4),
+                })
+
+    def drain_events(self) -> list[dict]:
+        with self._lock:
+            out = self._pending_events
+            self._pending_events = []
+            return out
+
+
 class OrderbookCollector:
     """Долгоживущий WS-клиент: подписка на orderbook.50 + периодическая агрегация → DB."""
 
@@ -121,12 +271,13 @@ class OrderbookCollector:
         self.symbols = symbols
         self.aggregate_sec = aggregate_sec
         self._books: dict[str, _BookState] = {s: _BookState() for s in symbols}
+        self._wall_tracker = _WallTracker()
         self._lock = threading.Lock()
         self._running = False
         self._ws: websocket.WebSocketApp | None = None
         self._agg_thread: threading.Thread | None = None
         self._reconnect_delay = RECONNECT_DELAY_INITIAL
-        self._stats = {"snapshots_saved": 0, "ws_messages": 0}
+        self._stats = {"snapshots_saved": 0, "ws_messages": 0, "wall_events_saved": 0}
 
     def _on_open(self, ws):
         topics = [f"orderbook.{DEPTH}.{s}" for s in self.symbols]
@@ -175,8 +326,8 @@ class OrderbookCollector:
             self._connect()
 
     def _aggregate_loop(self):
-        """Каждые aggregate_sec: вычислить features и сохранить в DB."""
-        from crypto_analysis.models import OrderbookSnapshot
+        """Каждые aggregate_sec: вычислить features, обновить wall tracker, сохранить в DB."""
+        from crypto_analysis.models import OrderbookSnapshot, WallEvent
         from django.db import close_old_connections
 
         while self._running:
@@ -186,11 +337,11 @@ class OrderbookCollector:
 
             with self._lock:
                 for symbol, book in self._books.items():
-                    bids = book.sorted_bids(1)
-                    asks = book.sorted_asks(1)
-                    if not bids or not asks:
+                    bids_1 = book.sorted_bids(1)
+                    asks_1 = book.sorted_asks(1)
+                    if not bids_1 or not asks_1:
                         continue
-                    mid = (bids[0][0] + asks[0][0]) / 2
+                    mid = (bids_1[0][0] + asks_1[0][0]) / 2
                     feat = _compute_features(book, mid)
                     if feat is None:
                         continue
@@ -200,20 +351,44 @@ class OrderbookCollector:
                         **feat,
                     ))
 
-            if not objs:
-                continue
+                    # Wall lifecycle tracking на полном DEPTH
+                    bids_full = book.sorted_bids(DEPTH)
+                    asks_full = book.sorted_asks(DEPTH)
+                    self._wall_tracker.update(symbol, mid, bids_full, asks_full, now)
 
-            try:
-                close_old_connections()
-                OrderbookSnapshot.objects.bulk_create(objs, ignore_conflicts=True)
-                self._stats["snapshots_saved"] += len(objs)
-                if self._stats["snapshots_saved"] % 100 == 0:
-                    logger.info(
-                        "Orderbook snapshots saved: %d total, ws_messages: %d",
-                        self._stats["snapshots_saved"], self._stats["ws_messages"],
+            if objs:
+                try:
+                    close_old_connections()
+                    OrderbookSnapshot.objects.bulk_create(objs, ignore_conflicts=True)
+                    self._stats["snapshots_saved"] += len(objs)
+                    if self._stats["snapshots_saved"] % 100 == 0:
+                        logger.info(
+                            "Orderbook snapshots saved: %d total, ws_messages: %d, walls: %d",
+                            self._stats["snapshots_saved"], self._stats["ws_messages"],
+                            self._stats["wall_events_saved"],
+                        )
+                except Exception:
+                    logger.exception("Failed to save orderbook snapshots")
+
+            # Сохраняем wall events (появились/исчезли)
+            wall_events = self._wall_tracker.drain_events()
+            if wall_events:
+                try:
+                    close_old_connections()
+                    WallEvent.objects.bulk_create(
+                        [WallEvent(**e) for e in wall_events],
+                        ignore_conflicts=True,
                     )
-            except Exception:
-                logger.exception("Failed to save orderbook snapshots")
+                    self._stats["wall_events_saved"] += len(wall_events)
+                    logger.info(
+                        "WallEvents: +%d (spoof=%d filled=%d) total=%d",
+                        len(wall_events),
+                        sum(1 for e in wall_events if not e["was_filled"]),
+                        sum(1 for e in wall_events if e["was_filled"]),
+                        self._stats["wall_events_saved"],
+                    )
+                except Exception:
+                    logger.exception("Failed to save WallEvent batch")
 
     def _connect(self):
         self._ws = websocket.WebSocketApp(
@@ -237,6 +412,7 @@ class OrderbookCollector:
         if self._ws:
             self._ws.close()
         logger.info(
-            "Orderbook collector stopped. Total snapshots: %d, WS messages: %d",
+            "Orderbook collector stopped. Total snapshots: %d, WS messages: %d, wall_events: %d",
             self._stats["snapshots_saved"], self._stats["ws_messages"],
+            self._stats["wall_events_saved"],
         )

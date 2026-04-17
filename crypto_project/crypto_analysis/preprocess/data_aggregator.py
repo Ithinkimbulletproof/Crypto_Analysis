@@ -99,19 +99,39 @@ def build_unified_dataframe(as_of_date=None):
         if col in df_merged.columns:
             df_merged[col] = pd.to_datetime(df_merged[col], unit="s", utc=True)
 
-    from crypto_analysis.models import MarketData
+    # Fear & Greed Index берём из SentimentData (source='fear_greed', symbol='GLOBAL').
+    # raw_value = оригинальное значение 0..100 — именно то, что модели видели ранее
+    # как MarketData.FEAR_GREED.close_price. Даёт полную обратную совместимость ML.
+    # В день может быть несколько записей (backfill в 12:00 UTC + real-time
+    # snapshots каждые 30 минут из sentiment_collector). Ресэмплим к дневному,
+    # беря последнее значение за день, чтобы merge_asof не прыгал внутри суток.
+    from crypto_analysis.models import SentimentData
 
-    fg_qs = MarketData.objects.filter(cryptocurrency="FEAR_GREED").values(
-        "date", "close_price"
-    )
+    fg_qs = SentimentData.objects.filter(
+        source="fear_greed", symbol="GLOBAL"
+    ).values("timestamp", "raw_value")
     df_fg = pd.DataFrame.from_records(fg_qs)
     if not df_fg.empty:
-        df_fg = df_fg.rename(columns={"close_price": "fear_greed_index"})
-        df_fg["date"] = pd.to_datetime(df_fg["date"])
-        df_fg = df_fg.sort_values("date")
+        df_fg = df_fg.rename(
+            columns={"timestamp": "date", "raw_value": "fear_greed_index"}
+        )
+        df_fg["date"] = pd.to_datetime(df_fg["date"], utc=True)
+        df_fg = df_fg.dropna(subset=["fear_greed_index"]).sort_values("date")
+
+        df_fg["_day"] = df_fg["date"].dt.floor("D")
+        df_fg = (
+            df_fg.groupby("_day", as_index=False)
+            .agg({"fear_greed_index": "last"})
+            .rename(columns={"_day": "date"})
+            .sort_values("date")
+        )
+
+        if df_merged["date"].dt.tz is None:
+            df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
+
         df_merged = pd.merge_asof(
             df_merged.sort_values("date"),
-            df_fg[["date", "fear_greed_index"]].sort_values("date"),
+            df_fg[["date", "fear_greed_index"]],
             on="date",
             direction="backward",
         )
@@ -257,7 +277,9 @@ def build_unified_dataframe(as_of_date=None):
     if has_derivs and df_merged["funding_rate"].notna().sum() > 0:
         traditional_assets_env = get_traditional_assets_env()
         trad_names = set(traditional_assets_env.values())
-        exclude_from_agg = external_assets | trad_names | {"FEAR_GREED"}
+        # Fear & Greed мигрирован в SentimentData и больше не присутствует в df_merged
+        # как series — исключение {"FEAR_GREED"} удалено.
+        exclude_from_agg = external_assets | trad_names
 
         df_crypto_only = df_merged[~df_merged["series"].isin(exclude_from_agg)].copy()
 
@@ -276,7 +298,7 @@ def build_unified_dataframe(as_of_date=None):
 
     # --- Cross-pair ratios (relative strength vs BTC) ---
     all_crypto = [s for s in df_merged["series"].unique()
-                  if s not in (external_assets | {"FEAR_GREED"})
+                  if s not in external_assets
                   and s != main_symbol]
     if main_symbol:
         df_btc_close = df_merged[df_merged["series"] == main_symbol][
@@ -286,7 +308,7 @@ def build_unified_dataframe(as_of_date=None):
         )
         df_merged = pd.merge(df_merged, df_btc_close, on="date", how="left")
 
-        crypto_mask = ~df_merged["series"].isin(external_assets | {"FEAR_GREED"} | {main_symbol})
+        crypto_mask = ~df_merged["series"].isin(external_assets | {main_symbol})
         df_merged.loc[crypto_mask, "pair_btc_ratio"] = (
             df_merged.loc[crypto_mask, "close_price"] /
             df_merged.loc[crypto_mask, "_btc_close"].replace(0, np.nan)
@@ -301,6 +323,63 @@ def build_unified_dataframe(as_of_date=None):
 
         df_merged.drop(columns=["_btc_close"], inplace=True)
         logging.info(f"Добавлены кросс-парные BTC ratios для {len(all_crypto)} монет")
+
+    # --- Wash-volume features (Фаза 1.0-D, CoinGecko adjusted_volume) ---
+    # Добавляет две фичи:
+    #   wash_ratio          = raw / adjusted (CoinGecko tickers)
+    #   volume_adjusted_usd = "очищенный" от wash-trading объём USD
+    # Также даём производную volume_wash_penalty = 1 / max(wash_ratio, 1)
+    # — универсальный "штраф": 1.0 = чистый рынок, 0.5 = raw ×2 от adjusted.
+    # Используется как feature, а не как hard-filter: модель сама решит,
+    # игнорировать ли volume на пары с высоким wash_ratio.
+    try:
+        from crypto_analysis.models import CoinGeckoAdjustedVolume
+
+        cg_qs = CoinGeckoAdjustedVolume.objects.values(
+            "symbol", "date", "wash_ratio",
+            "volume_adjusted_usd", "volume_raw_usd",
+            "anomaly_exchange_count",
+        )
+        df_cg = pd.DataFrame.from_records(cg_qs)
+    except Exception as e:
+        logging.warning(f"CoinGeckoAdjustedVolume недоступен: {e}")
+        df_cg = pd.DataFrame()
+
+    if not df_cg.empty:
+        df_cg["date"] = pd.to_datetime(df_cg["date"], utc=True)
+        df_cg = df_cg.rename(columns={
+            "symbol":               "series",
+            "wash_ratio":           "wash_ratio",
+            "volume_adjusted_usd":  "volume_adjusted_usd",
+            "volume_raw_usd":       "volume_raw_usd_cg",
+            "anomaly_exchange_count": "anomaly_exchanges_cg",
+        })
+        df_cg["volume_wash_penalty"] = 1.0 / df_cg["wash_ratio"].clip(lower=1.0)
+        df_cg = df_cg.sort_values(["series", "date"])
+
+        if df_merged["date"].dt.tz is None:
+            df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
+        df_merged = df_merged.sort_values(["series", "date"])
+
+        wash_cols = [
+            "wash_ratio", "volume_adjusted_usd", "volume_raw_usd_cg",
+            "anomaly_exchanges_cg", "volume_wash_penalty",
+        ]
+        df_merged = pd.merge_asof(
+            df_merged,
+            df_cg[["series", "date"] + wash_cols],
+            on="date", by="series", direction="backward",
+            tolerance=pd.Timedelta(days=3),
+        )
+        logging.info(
+            f"Добавлены wash-volume фичи: {wash_cols} "
+            f"(CoinGecko покрытие: {df_cg['series'].nunique()} пар, "
+            f"{len(df_cg)} дневных точек)"
+        )
+    else:
+        logging.info(
+            "CoinGeckoAdjustedVolume ещё пуст — wash-volume фичи пропущены"
+        )
 
     return df_merged
 
@@ -596,7 +675,6 @@ def save_csv_files_by_currency(as_of_date=None):
         traditional_asset_tickers
         | traditional_asset_names
         | external_assets
-        | {"FEAR_GREED"}
     )
 
     all_series = list(df["series"].unique())

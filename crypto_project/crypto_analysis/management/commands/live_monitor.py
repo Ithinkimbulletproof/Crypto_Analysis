@@ -126,6 +126,60 @@ STATUS_REPORT_INTERVAL_HOURS = 6
 DB_RETRY_ATTEMPTS = 3
 DB_RETRY_DELAY_SEC = 2
 
+MAX_DATA_STALE_MINUTES = int(os.getenv("MAX_DATA_STALE_MINUTES", "20"))
+
+
+def _is_data_fresh_enough(window: pd.DataFrame, currency: str) -> bool:
+    """
+    Data-quality gate (Phase 1.0) для live-сигналов.
+
+    Проверяет, что последний бар во входном window не старее
+    MAX_DATA_STALE_MINUTES минут относительно текущего UTC. При
+    stale-данных отказываемся генерировать сигнал: лучше пропустить
+    свечу, чем выдать сигнал на устаревшем feature-vector.
+
+    Также пишет событие stale_data в DataQualityEvent для аудита.
+    """
+    if window is None or window.empty or "date" not in window.columns:
+        return False
+
+    try:
+        last_ts = pd.to_datetime(window["date"].iloc[-1], utc=True)
+        from datetime import datetime, timezone as _tz
+        now_utc = pd.Timestamp(datetime.now(_tz.utc))
+        stale_min = (now_utc - last_ts).total_seconds() / 60.0
+    except Exception:
+        return True
+
+    if stale_min <= MAX_DATA_STALE_MINUTES:
+        return True
+
+    logger.warning(
+        "⚠️ Stale data gate: %s latest bar=%s (stale=%.1f min > %d min), "
+        "сигнал НЕ генерируется",
+        currency, last_ts, stale_min, MAX_DATA_STALE_MINUTES,
+    )
+
+    try:
+        from crypto_analysis.models import DataQualityEvent
+        DataQualityEvent.objects.create(
+            event_type="stale_data",
+            severity="warning" if stale_min < MAX_DATA_STALE_MINUTES * 4 else "critical",
+            symbol=currency,
+            source_table="MarketData",
+            timestamp=last_ts.to_pydatetime(),
+            details={
+                "stale_minutes":  round(stale_min, 1),
+                "max_stale_min":  MAX_DATA_STALE_MINUTES,
+                "context":        "live_monitor._evaluate_signal",
+            },
+            blocks_training=False,
+        )
+    except Exception:
+        logger.debug("Failed to persist DataQualityEvent for stale_data", exc_info=True)
+
+    return False
+
 
 class Command(BaseCommand):
     help = "Живой мониторинг: сигналы, реальная торговля через Bybit, Telegram-отчёты"
@@ -751,6 +805,9 @@ class Command(BaseCommand):
         Проверка открытых позиций выполняется в _run_cycle (один раз перед циклом).
         """
         if not SIGNAL_ENABLED_LIVE:
+            return None, None
+
+        if not _is_data_fresh_enough(window, currency):
             return None, None
 
         best_candidate = None

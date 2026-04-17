@@ -150,6 +150,7 @@ class AutoRetrainer:
         currency: str,
         horizon: str = "24h",
         validate: bool = True,
+        trigger: str = "age",
     ) -> dict:
         """
         Retrain models for a single currency with optional WF validation.
@@ -158,8 +159,11 @@ class AutoRetrainer:
         1. Backup current models
         2. Run train_all_models
         3. If validate: run WF → ValidationGate
-        4. If gate passes: keep new models
-        5. If gate fails: rollback to backup
+        4. If gate passes: keep new models + create ModelVersion (champion)
+        5. If gate fails: rollback to backup + mark RetrainEvent rejected
+
+        Все ключевые шаги пишутся в RetrainEvent (Фаза 1.1) для полной
+        прослеживаемости решений auto-retrain во времени.
 
         Returns result dict with status, metrics, gate decision.
         """
@@ -170,6 +174,10 @@ class AutoRetrainer:
 
         self._retraining = True
         result = {"currency": currency, "horizon": horizon, "status": "unknown"}
+
+        event_started_at = datetime.now(timezone.utc)
+        prev_version = _get_current_champion(currency, horizon)
+        data_quality_score = _safe_quality_score()
 
         try:
             Path(RETRAIN_LOCK_FILE).touch()
@@ -193,6 +201,15 @@ class AutoRetrainer:
                 logger.error("[AUTO-RETRAIN] Training failed: %s", e, exc_info=True)
                 self._rollback_models(safe_currency, horizon, backup_tag)
                 result.update(status="train_failed", reason=str(e))
+                _persist_retrain_event(
+                    currency=currency, horizon=horizon,
+                    trigger=trigger, action="failed",
+                    started_at=event_started_at, previous_version=prev_version,
+                    new_version=None, wf_result=None,
+                    backup_tag=backup_tag, backup_path=backup_path,
+                    reasons=[], error_message=str(e),
+                    data_quality_score=data_quality_score,
+                )
                 _send_retrain_notification(
                     f"Retrain FAILED for {currency}: {e}", level="error"
                 )
@@ -228,16 +245,39 @@ class AutoRetrainer:
                     }
 
                     # Step 4: ValidationGate
-                    from crypto_analysis.ml_models.walk_forward import ValidationGate, save_wf_report
+                    from crypto_analysis.ml_models.walk_forward import (
+                        ValidationGate, save_wf_report,
+                    )
                     gate = ValidationGate()
                     gate_result = gate.evaluate(wf_metrics)
                     result["gate"] = gate_result
 
-                    save_wf_report(currency, horizon, wf_metrics)
+                    new_version = _create_candidate_model_version(
+                        currency=currency, horizon=horizon,
+                        wf_metrics=wf_metrics, train_result=train_result,
+                        parent_version=prev_version,
+                    )
+                    save_wf_report(
+                        currency, horizon, wf_metrics,
+                        gate_result=gate_result, model_type="stacking",
+                        model_version_obj=new_version,
+                    )
+                    wf_result_obj = _fetch_last_wf_result(currency, horizon)
 
                     if gate_result["passed"]:
                         logger.info("[AUTO-RETRAIN] Gate PASSED — deploying new models")
                         result["status"] = "deployed"
+                        _promote_model_version(new_version, prev_version)
+                        _persist_retrain_event(
+                            currency=currency, horizon=horizon,
+                            trigger=trigger, action="promoted",
+                            started_at=event_started_at,
+                            previous_version=prev_version, new_version=new_version,
+                            wf_result=wf_result_obj,
+                            backup_tag=backup_tag, backup_path=backup_path,
+                            reasons=[], error_message="",
+                            data_quality_score=data_quality_score,
+                        )
                         _send_retrain_notification(
                             f"Retrain SUCCESS for {currency}\n"
                             f"F1={wf_metrics.get('f1_weighted', 0):.4f}, "
@@ -251,7 +291,18 @@ class AutoRetrainer:
                             gate_result["reasons"],
                         )
                         self._rollback_models(safe_currency, horizon, backup_tag)
+                        _mark_version_rejected(new_version, gate_result["reasons"])
                         result["status"] = "rejected"
+                        _persist_retrain_event(
+                            currency=currency, horizon=horizon,
+                            trigger=trigger, action="rejected",
+                            started_at=event_started_at,
+                            previous_version=prev_version, new_version=new_version,
+                            wf_result=wf_result_obj,
+                            backup_tag=backup_tag, backup_path=backup_path,
+                            reasons=gate_result["reasons"], error_message="",
+                            data_quality_score=data_quality_score,
+                        )
                         _send_retrain_notification(
                             f"Retrain REJECTED for {currency}\n"
                             f"Reasons: {'; '.join(gate_result['reasons'])}\n"
@@ -261,12 +312,33 @@ class AutoRetrainer:
                 else:
                     logger.warning("[AUTO-RETRAIN] WF validation failed/incomplete, keeping new models")
                     result["status"] = "deployed_no_validation"
+                    _persist_retrain_event(
+                        currency=currency, horizon=horizon,
+                        trigger=trigger, action="promoted",
+                        started_at=event_started_at,
+                        previous_version=prev_version, new_version=None,
+                        wf_result=None,
+                        backup_tag=backup_tag, backup_path=backup_path,
+                        reasons=["wf_validation_skipped_or_failed"],
+                        error_message="",
+                        data_quality_score=data_quality_score,
+                    )
                     _send_retrain_notification(
                         f"Retrain for {currency}: models deployed (WF validation skipped/failed)",
                         level="warning",
                     )
             else:
                 result["status"] = "deployed_no_validation"
+                _persist_retrain_event(
+                    currency=currency, horizon=horizon,
+                    trigger=trigger, action="promoted",
+                    started_at=event_started_at,
+                    previous_version=prev_version, new_version=None,
+                    wf_result=None,
+                    backup_tag=backup_tag, backup_path=backup_path,
+                    reasons=["validate=False"], error_message="",
+                    data_quality_score=data_quality_score,
+                )
 
         finally:
             self._retraining = False
@@ -408,3 +480,196 @@ def _send_retrain_notification(message: str, level: str = "info"):
         tg.send_message(f"{prefix} <b>Auto-Retrain</b>\n\n{message}")
     except Exception as e:
         logger.warning("[AUTO-RETRAIN] TG notification failed: %s", e)
+
+
+# ════════════════════════════════════════════════════════════════
+# Фаза 1.1: ModelVersion + RetrainEvent integration helpers
+# ════════════════════════════════════════════════════════════════
+
+def _safe_quality_score() -> Optional[float]:
+    """compute_quality_score() с graceful fallback."""
+    try:
+        from crypto_analysis.preprocess.data_quality import compute_quality_score
+        return compute_quality_score(lookback_days=7)
+    except Exception as e:
+        logger.debug("[AUTO-RETRAIN] quality score unavailable: %s", e)
+        return None
+
+
+def _get_current_champion(currency: str, horizon: str):
+    """Вернуть текущий champion ModelVersion (stacking) или None."""
+    try:
+        from crypto_analysis.models import ModelVersion
+        from django.db import close_old_connections
+        close_old_connections()
+        return (
+            ModelVersion.objects
+            .filter(currency=currency, horizon=horizon,
+                    model_type="stacking", status="champion")
+            .order_by("-promoted_at", "-trained_at")
+            .first()
+        )
+    except Exception as e:
+        logger.debug("[AUTO-RETRAIN] champion lookup failed: %s", e)
+        return None
+
+
+def _create_candidate_model_version(
+    currency: str,
+    horizon: str,
+    wf_metrics: dict,
+    train_result: dict,
+    parent_version,
+):
+    """Создать ModelVersion в статусе 'candidate' сразу после успешного WF."""
+    try:
+        from crypto_analysis.ml_models.walk_forward import compute_model_version
+        from crypto_analysis.models import ModelVersion
+        from django.db import close_old_connections
+        close_old_connections()
+
+        safe_currency = currency.replace("/", "_")
+        version_hash = compute_model_version(currency, horizon)
+        meta_path = os.path.join(MODEL_DIR, f"stacking_{horizon}_{safe_currency}_meta.json")
+        artifacts_path = os.path.join(MODEL_DIR, f"stacking_{horizon}_{safe_currency}.pkl")
+
+        feature_columns = []
+        hyperparams: dict = {}
+        train_start = None
+        train_end = None
+        train_rows = None
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                feature_columns = meta.get("feature_columns", []) or []
+                hyperparams = meta.get("hyperparams", {}) or {}
+                if meta.get("train_start"):
+                    train_start = datetime.fromisoformat(
+                        meta["train_start"].replace("Z", "+00:00")
+                    )
+                if meta.get("train_end"):
+                    train_end = datetime.fromisoformat(
+                        meta["train_end"].replace("Z", "+00:00")
+                    )
+                train_rows = meta.get("train_rows")
+            except Exception as e:
+                logger.debug("[AUTO-RETRAIN] meta parse warning: %s", e)
+
+        version, created = ModelVersion.objects.get_or_create(
+            currency=currency, horizon=horizon,
+            model_type="stacking", version_hash=version_hash,
+            defaults=dict(
+                status="candidate",
+                trained_at=datetime.now(timezone.utc),
+                artifacts_path=artifacts_path,
+                meta_json_path=meta_path,
+                train_rows=train_rows,
+                train_start_date=train_start,
+                train_end_date=train_end,
+                f1_weighted=wf_metrics.get("f1_weighted"),
+                long_precision=wf_metrics.get("LONG_precision"),
+                short_precision=wf_metrics.get("SHORT_precision"),
+                cscv_overfit_prob=wf_metrics.get("cscv_overfit_probability"),
+                hyperparams=hyperparams,
+                feature_columns=feature_columns,
+                parent_version=parent_version,
+            ),
+        )
+        if created:
+            logger.info(
+                "[AUTO-RETRAIN] ModelVersion created: %s %s stacking %s",
+                currency, horizon, version_hash[:8],
+            )
+        return version
+    except Exception as e:
+        logger.warning("[AUTO-RETRAIN] ModelVersion create failed: %s", e)
+        return None
+
+
+def _promote_model_version(new_version, prev_version):
+    """Атомарный switch: prev → archived, new → champion."""
+    if new_version is None:
+        return
+    try:
+        from django.db import transaction, close_old_connections
+        close_old_connections()
+        now = datetime.now(timezone.utc)
+        with transaction.atomic():
+            if prev_version is not None:
+                prev_version.status = "archived"
+                prev_version.archived_at = now
+                prev_version.save(update_fields=["status", "archived_at"])
+            new_version.status = "champion"
+            new_version.promoted_at = now
+            new_version.save(update_fields=["status", "promoted_at"])
+        logger.info(
+            "[AUTO-RETRAIN] Promoted %s %s %s → champion",
+            new_version.currency, new_version.horizon, new_version.version_hash[:8],
+        )
+    except Exception as e:
+        logger.warning("[AUTO-RETRAIN] promote failed: %s", e)
+
+
+def _mark_version_rejected(new_version, reasons: list):
+    """Пометить не прошедшую gate версию."""
+    if new_version is None:
+        return
+    try:
+        from django.db import close_old_connections
+        close_old_connections()
+        new_version.status = "rejected"
+        new_version.notes = "; ".join(reasons) if reasons else "gate failed"
+        new_version.save(update_fields=["status", "notes"])
+    except Exception as e:
+        logger.warning("[AUTO-RETRAIN] mark_rejected failed: %s", e)
+
+
+def _fetch_last_wf_result(currency: str, horizon: str):
+    """Взять последний WalkForwardResult (создан в save_wf_report)."""
+    try:
+        from crypto_analysis.models import WalkForwardResult
+        from django.db import close_old_connections
+        close_old_connections()
+        return (
+            WalkForwardResult.objects
+            .filter(currency=currency, horizon=horizon)
+            .order_by("-timestamp")
+            .first()
+        )
+    except Exception:
+        return None
+
+
+def _persist_retrain_event(
+    currency: str, horizon: str,
+    trigger: str, action: str,
+    started_at, previous_version, new_version, wf_result,
+    backup_tag: str, backup_path: str,
+    reasons: list, error_message: str,
+    data_quality_score: Optional[float],
+):
+    """Создать запись RetrainEvent (один цикл auto-retrain → одна запись)."""
+    try:
+        from crypto_analysis.models import RetrainEvent
+        from django.db import close_old_connections
+        close_old_connections()
+        finished = datetime.now(timezone.utc)
+        duration = (finished - started_at).total_seconds() if started_at else None
+        RetrainEvent.objects.create(
+            currency=currency, horizon=horizon,
+            trigger=trigger, action=action,
+            started_at=started_at, finished_at=finished,
+            duration_sec=duration,
+            previous_version=previous_version,
+            new_version=new_version,
+            wf_result=wf_result,
+            backup_tag=backup_tag, backup_path=backup_path,
+            reasons=list(reasons or []),
+            error_message=error_message or "",
+            data_quality_score=data_quality_score,
+        )
+        logger.debug("[AUTO-RETRAIN] RetrainEvent persisted: %s/%s → %s",
+                     currency, horizon, action)
+    except Exception as e:
+        logger.warning("[AUTO-RETRAIN] RetrainEvent persist failed: %s", e)
