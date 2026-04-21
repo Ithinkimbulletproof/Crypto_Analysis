@@ -58,6 +58,7 @@ GRID_MIN_RANGE_PCT = 0.03       # мин. ширина BB для активац�
 GRID_ATR_WINDOW = 14            # окно ATR для мин. grid spacing
 GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = ATR × множитель
 GRID_STALE_HOURS = 24           # TTL bought-уровня: после этого — market sell и сброс
+GRID_BUY_PENDING_STALE_HOURS = 48  # TTL неисполненного buy-ордера: после этого — отмена
 GRID_RECENTER_BB_MULT = 2.0     # если цена ушла > 2× BB width — перестроить сетку
 _GRID_DIR = Path(__file__).resolve().parent.parent.parent / DATA_DIR
 GRID_POSITIONS_FILE = str(_GRID_DIR / "grid_positions.json")
@@ -404,6 +405,13 @@ def run_grid_cycle(
     data = get_grid_positions()
     existing_grid = data.get(currency)
 
+    # Orphan cleanup: снять всё, что висит на бирже, но не числится в state.
+    # Защита от потерянных grid_positions.json или недочищенных close/recenter.
+    try:
+        _reconcile_orphan_orders(session, currency, existing_grid)
+    except Exception as e:
+        logger.warning(f"[GRID] {currency}: orphan reconcile failed: {e}")
+
     if not gp["active"]:
         reason = gp["block_reason"]
         if existing_grid:
@@ -509,6 +517,7 @@ def _open_new_grid(
                 "buy_order_id": result["order_id"],
                 "status": "buy_pending",
                 "sell_order_id": None,
+                "placed_at": datetime.now(timezone.utc).isoformat(),
             })
 
     if not placed_levels:
@@ -539,8 +548,112 @@ def _open_new_grid(
 
 
 # =====================================================================
+# Orphan order reconciliation
+# =====================================================================
+def _collect_known_order_ids(grid_info: dict | None) -> set[str]:
+    """Все order_id, про которые знает state (buy_order_id + sell_order_id)."""
+    known: set[str] = set()
+    if not grid_info:
+        return known
+    for lvl in grid_info.get("levels", []) or []:
+        for key in ("buy_order_id", "sell_order_id"):
+            oid = lvl.get(key)
+            if oid:
+                known.add(str(oid))
+    return known
+
+
+def _reconcile_orphan_orders(
+    session, currency: str, grid_info: dict | None,
+) -> tuple[int, list[dict]]:
+    """
+    Снять с биржи все открытые лимитные ордера по паре, которых нет в state.
+
+    Это защита от сирот: если grid_positions.json потерян/сброшен, или
+    recenter / close_grid раньше не дочистили ордер — он может висеть днями.
+    Реальный кейс: ордер от 08.04 висел 10 дней, пришлось закрывать руками.
+
+    Возвращает (число отменённых, список всех открытых ордеров ДО отмены).
+    Второй элемент нужен вызывающему коду, чтобы не делать повторный API call.
+    """
+    open_orders = get_spot_open_orders(session, currency)
+    if not open_orders:
+        return 0, []
+    known_ids = _collect_known_order_ids(grid_info)
+    cancelled = 0
+    for order in open_orders:
+        oid = str(order.get("orderId") or "")
+        if not oid or oid in known_ids:
+            continue
+        side = order.get("side", "?")
+        price = order.get("price") or order.get("orderPrice") or "?"
+        if cancel_spot_order(session, currency, oid):
+            cancelled += 1
+            logger.warning(
+                f"[GRID] {currency}: orphan {side} @ {price} "
+                f"(id={oid[:10]}...) отменён — нет в state"
+            )
+        else:
+            logger.warning(
+                f"[GRID] {currency}: orphan {side} @ {price} "
+                f"(id={oid[:10]}...) отмена FAILED"
+            )
+    return cancelled, open_orders
+
+
+# =====================================================================
 # Stale level policy
 # =====================================================================
+def _handle_stale_buy_pending_levels(
+    session, currency: str, levels_data: list, open_order_ids: set[str],
+    grid_opened_at: str | None = None,
+) -> int:
+    """
+    buy_pending-ордера старше GRID_BUY_PENDING_STALE_HOURS → cancel + inactive.
+    Fallback на opened_at сетки, если у уровня нет placed_at.
+    Возвращает число отменённых.
+    """
+    now = datetime.now(timezone.utc)
+    cancelled = 0
+    for lvl in levels_data:
+        if lvl.get("status") != "buy_pending":
+            continue
+        buy_oid = lvl.get("buy_order_id")
+        # Если ордера нет среди open — им разберётся основной цикл
+        # (через _check_order_filled), не наше дело.
+        if not buy_oid or buy_oid not in open_order_ids:
+            continue
+
+        placed_at_str = lvl.get("placed_at") or grid_opened_at
+        if not placed_at_str:
+            continue
+        try:
+            placed_at = datetime.fromisoformat(placed_at_str)
+            if placed_at.tzinfo is None:
+                placed_at = placed_at.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            continue
+
+        hours = (now - placed_at).total_seconds() / 3600
+        if hours < GRID_BUY_PENDING_STALE_HOURS:
+            continue
+
+        if cancel_spot_order(session, currency, buy_oid):
+            lvl["status"] = "inactive"
+            lvl["buy_order_id"] = None
+            cancelled += 1
+            logger.info(
+                f"[GRID] {currency}: STALE buy_pending @ {lvl['price']:.4f} "
+                f"(висел {hours:.0f}h > {GRID_BUY_PENDING_STALE_HOURS}h), отменён"
+            )
+        else:
+            logger.warning(
+                f"[GRID] {currency}: STALE buy_pending @ {lvl['price']:.4f} "
+                f"отмена FAILED (hours={hours:.0f})"
+            )
+    return cancelled
+
+
 def _handle_stale_bought_levels(session, currency: str, levels_data: list, inventory_qty: float,
                                 qty_step: float, min_qty: float,
                                 grid_opened_at: str | None = None) -> float:
@@ -699,7 +812,14 @@ def _manage_existing_grid(
     open_orders = get_spot_open_orders(session, currency)
     open_order_ids = {o["orderId"] for o in open_orders}
 
-    # Stale policy: bought > GRID_STALE_HOURS → market sell
+    # Stale policy (1): buy_pending > GRID_BUY_PENDING_STALE_HOURS → cancel
+    # (если цена 48h не коснулась уровня — ордер потерял актуальность)
+    _handle_stale_buy_pending_levels(
+        session, currency, levels_data, open_order_ids,
+        grid_opened_at=grid_info.get("opened_at"),
+    )
+
+    # Stale policy (2): bought > GRID_STALE_HOURS → market sell
     inventory_qty = _handle_stale_bought_levels(
         session, currency, levels_data, inventory_qty, qty_step, min_qty,
         grid_opened_at=grid_info.get("opened_at"),
@@ -832,6 +952,7 @@ def _manage_existing_grid(
                         lvl_info["sell_order_id"] = None
                         lvl_info["qty"] = qty
                         lvl_info["status"] = "buy_pending"
+                        lvl_info["placed_at"] = datetime.now(timezone.utc).isoformat()
                     else:
                         lvl_info["status"] = "inactive"
                 else:

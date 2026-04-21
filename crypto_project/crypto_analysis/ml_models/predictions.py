@@ -430,7 +430,27 @@ def precompute_signals_bulk(history: pd.DataFrame, models: dict, transformers: d
 
     # --- 1. Трансформируем весь датасет один раз ---
     transformer_tree = transformers["tree"]
-    X_all = transformer_tree.transform(history.copy())
+
+    # ---------------------------------------------------------------
+    # Фаза 1.4: Backtest/Live Feature Parity Fix.
+    # Раньше здесь вызывался transformer_tree.transform(history.copy())
+    # напрямую — без Feature Engineering. В результате сотни колонок,
+    # на которых обучался DataTransformer.fit (после engineer_features),
+    # отсутствовали в истории и молча добивались нулями в transformer
+    # (см. tree_models.DataTransformer.transform, ветка `missing`).
+    # Модель прогнозировала на почти нулевом feature vector, и backtest
+    # переставал отражать live-инференс.
+    #
+    # В live-path (make_predictions) engineer_features вызывается
+    # перед transform. Теперь здесь — тоже. FeatureEngineer использует
+    # только прошлые значения (shift/rolling), поэтому один vectorized
+    # проход по всему history эквивалентен независимому вызову
+    # engineer_features(history[:i+1]) для каждого бара i.
+    # ---------------------------------------------------------------
+    fe = FeatureEngineer()
+    history_enhanced = fe.engineer_features(history.copy())
+
+    X_all = transformer_tree.transform(history_enhanced)
     if not isinstance(X_all, pd.DataFrame):
         X_all = pd.DataFrame(X_all)
     X_all = X_all.fillna(0)

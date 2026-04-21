@@ -14,6 +14,7 @@ from sklearn.utils.class_weight import compute_class_weight
 from crypto_analysis.ml_models.tree_models import DataTransformer
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
+from crypto_analysis.trading.strategy_config import MAX_HOLDING_PERIODS
 from crypto_analysis.ml_models.hmm_regime import (
     fit_hmm, predict_regime_features_bulk, save_hmm,
 )
@@ -602,13 +603,84 @@ def train_all_models(
     X_all = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
     X_all.columns = X_all.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
-    # ---------- Holdout split BEFORE feature selection (prevents leakage) ----------
-    holdout_size = max(int(0.15 * len(X_all)), 200)
-    X_train_raw = X_all.iloc[:-holdout_size]
-    X_holdout_raw = X_all.iloc[-holdout_size:]
-    y_train = y_all.iloc[:-holdout_size]
-    y_holdout = y_all.iloc[-holdout_size:]
-    logger.info(f"  Train: {len(X_train_raw)}, Holdout: {len(X_holdout_raw)}")
+    # ---------- 3-level temporal split BEFORE feature selection (Phase 1.2) ----------
+    # Схема: [ TRAIN ] [ PURGE ] [ STACKING ] [ PURGE ] [ VALIDATION ]
+    #
+    #   * TRAIN       — базовые модели (XGB/LGB/CAT) обучаются здесь.
+    #   * STACKING    — base-модели делают predictions, meta-модель AdvancedStacking
+    #                    (и MultiLevelStacking) обучаются на этих preds + истинных y.
+    #   * VALIDATION  — итоговая оценка: base+stacking никогда не видели эти bars.
+    #
+    # Между зонами выдерживается PURGE = MAX_HOLDING_PERIODS[horizon] баров —
+    # столько шагов в будущее «смотрит» path-aware target (дуальный SL/TP/trailing).
+    # Без purge последние TRAIN-bars через окно таргета «заглядывают» в STACKING,
+    # а последние STACKING-bars — в VALIDATION, что и есть data-leakage, который
+    # мы здесь устраняем.
+    #
+    # Fallback: если данных мало для 3-level split, откатываемся к старой
+    # 85/15 схеме с WARNING — но такие метрики помечаются legacy_inflated.
+    purge_bars = int(MAX_HOLDING_PERIODS.get(horizon, 36))
+    n_total = len(X_all)
+
+    VALIDATION_FRACTION = 0.15
+    STACKING_FRACTION = 0.15
+    MIN_VALIDATION_SIZE = 100
+    MIN_STACKING_SIZE = 100
+    MIN_TRAIN_FOR_3LEVEL = 500
+
+    validation_size = max(int(VALIDATION_FRACTION * n_total), MIN_VALIDATION_SIZE)
+    stacking_size = max(int(STACKING_FRACTION * n_total), MIN_STACKING_SIZE)
+
+    val_end = n_total
+    val_start = n_total - validation_size
+    stack_end = val_start - purge_bars
+    stack_start = stack_end - stacking_size
+    train_end = stack_start - purge_bars
+
+    use_3level_split = (
+        train_end >= MIN_TRAIN_FOR_3LEVEL
+        and stack_start > 0
+        and stack_end > stack_start
+        and val_start > stack_end
+    )
+
+    if use_3level_split:
+        logger.info(
+            f"📐 3-level temporal split (Phase 1.2): "
+            f"TRAIN [0..{train_end}] n={train_end} | "
+            f"PURGE {purge_bars} | "
+            f"STACKING [{stack_start}..{stack_end}] n={stacking_size} | "
+            f"PURGE {purge_bars} | "
+            f"VALIDATION [{val_start}..{val_end}] n={validation_size}"
+        )
+        X_train_raw = X_all.iloc[:train_end]
+        X_stacking_raw = X_all.iloc[stack_start:stack_end]
+        X_holdout_raw = X_all.iloc[val_start:val_end]
+        y_train = y_all.iloc[:train_end]
+        y_stacking = y_all.iloc[stack_start:stack_end]
+        y_holdout = y_all.iloc[val_start:val_end]
+        holdout_size = validation_size  # legacy-переменная для совместимости ниже
+    else:
+        logger.warning(
+            f"⚠️ Недостаточно данных для 3-level split "
+            f"(need train >= {MIN_TRAIN_FOR_3LEVEL} + 2*purge({purge_bars}) "
+            f"+ stacking({stacking_size}) + validation({validation_size}), "
+            f"have n={n_total}). "
+            f"Fallback: legacy 85/15 split — stacking обучается на holdout, "
+            f"метрики stacking in-sample и будут inflated."
+        )
+        holdout_size = max(int(0.15 * n_total), 200)
+        X_train_raw = X_all.iloc[:-holdout_size]
+        X_stacking_raw = X_all.iloc[-holdout_size:]  # legacy: stacking fit == holdout
+        X_holdout_raw = X_all.iloc[-holdout_size:]
+        y_train = y_all.iloc[:-holdout_size]
+        y_stacking = y_all.iloc[-holdout_size:]
+        y_holdout = y_all.iloc[-holdout_size:]
+
+    logger.info(
+        f"  Train: {len(X_train_raw)}, Stacking: {len(X_stacking_raw)}, "
+        f"Validation: {len(X_holdout_raw)} (purge={purge_bars}, 3level={use_3level_split})"
+    )
 
     # ---------- Feature selection on TRAIN only ----------
     X_sel = X_train_raw.copy()
@@ -660,8 +732,9 @@ def train_all_models(
     if len(selected_cols) == 0:
         raise ValueError("После фильтрации признаков не осталось ни одного признака! Проверьте данные и параметры фильтрации.")
 
-    # Apply same columns to holdout
+    # Apply same columns to stacking & validation zones
     X_train = X_sel
+    X_stacking_features = X_stacking_raw[selected_cols]
     X_holdout = X_holdout_raw[selected_cols]
     
     # --- Undersampling HOLD класса для сокращения дисбаланса ---
@@ -687,13 +760,16 @@ def train_all_models(
         logger.info(f"  HOLD не доминирует ({hold_count}/{len(y_train)}), undersampling не нужен")
 
     # Получаем режимные данные для train set (после undersampling)
+    # Границу train-zone определяем из 3-level split, а не из -holdout_size,
+    # иначе regime/trend попадут из stacking/validation зон.
+    train_slice_end = train_end if use_3level_split else (n_total - holdout_size)
     if "market_regime" in df_enhanced.columns:
-        train_regime = df_enhanced["market_regime"].iloc[:-holdout_size]
+        train_regime = df_enhanced["market_regime"].iloc[:train_slice_end]
         train_regime = train_regime.loc[train_regime.index.isin(y_train.index)].values
     else:
         train_regime = None
     if "trend_strength" in df_enhanced.columns:
-        train_trend_strength = df_enhanced["trend_strength"].iloc[:-holdout_size]
+        train_trend_strength = df_enhanced["trend_strength"].iloc[:train_slice_end]
         train_trend_strength = train_trend_strength.loc[train_trend_strength.index.isin(y_train.index)].values
     else:
         train_trend_strength = None
@@ -745,7 +821,8 @@ def train_all_models(
 
     # Для transformer_tree нужны исходные данные с close_price, а не только признаки
     # Используем df_enhanced (до удаления колонок), но только train часть
-    df_enhanced_train = df_enhanced.iloc[:-holdout_size].copy()
+    # (ограниченную train_end из 3-level split, чтобы stacking/validation не утекли).
+    df_enhanced_train = df_enhanced.iloc[:train_slice_end].copy()
 
     transformer_tree = DataTransformer(standardize=False)
     transformer_tree.fit(df_enhanced_train)
@@ -763,22 +840,37 @@ def train_all_models(
     train_nn_models = False
     tft_model = None
 
-    logger.info("\n--- Подготовка данных для стекинга ---")
-    base_preds_holdout = []
+    logger.info("\n--- Подготовка данных для стекинга (Phase 1.2) ---")
 
-    base_preds_holdout.append(xgb_model.predict_proba(X_holdout))
-    base_preds_holdout.append(lgb_model.predict_proba(X_holdout))
-    base_preds_holdout.append(cat_model.predict_proba(X_holdout))
+    # 1) Base predictions на STACKING zone — идут в fit стэкинга.
+    base_preds_stack = [
+        xgb_model.predict_proba(X_stacking_features),
+        lgb_model.predict_proba(X_stacking_features),
+        cat_model.predict_proba(X_stacking_features),
+    ]
+    min_len_stack = min(len(p) for p in base_preds_stack)
+    base_preds_stack_aligned = [p[:min_len_stack] for p in base_preds_stack]
+    y_stacking_aligned = y_stacking.iloc[:min_len_stack].values
+    X_stacking_fit = np.nan_to_num(
+        np.concatenate(base_preds_stack_aligned, axis=1)
+    )
 
+    # 2) Base predictions на VALIDATION zone — идут только в финальную оценку,
+    #    НИ В КОЕМ СЛУЧАЕ не используются для обучения stacking/multi-stacking.
+    base_preds_holdout = [
+        xgb_model.predict_proba(X_holdout),
+        lgb_model.predict_proba(X_holdout),
+        cat_model.predict_proba(X_holdout),
+    ]
     min_len = min(len(p) for p in base_preds_holdout)
     base_preds_holdout_aligned = [p[:min_len] for p in base_preds_holdout]
     y_holdout_aligned = y_holdout.iloc[:min_len].values
+    X_stacking_eval = np.nan_to_num(
+        np.concatenate(base_preds_holdout_aligned, axis=1)
+    )
 
     labels_all_str, labels_all_imb = _class_balance_triplet(y_all)
     holdout_str, holdout_imb = _class_balance_triplet(y_holdout_aligned)
-    
-    X_stacking = np.concatenate(base_preds_holdout_aligned, axis=1)
-    X_stacking = np.nan_to_num(X_stacking)
 
     # --- HMM Regime Detector ---
     # HMM обучается и сохраняется, но НЕ добавляется в стекинг.
@@ -791,22 +883,58 @@ def train_all_models(
         logger.info(f"✅ HMM обучен и сохранён (используется как фильтр, не в стекинге)")
     except Exception as e:
         logger.warning(f"⚠️ HMM не обучен (не критично): {e}")
-    logger.info(f"  Стекинг-вход: {X_stacking.shape[1]} фичей (только base probs)")
+    logger.info(f"  Стекинг-вход: {X_stacking_fit.shape[1]} фичей (только base probs)")
 
     logger.info("\n--- Обучение продвинутого стекинга ---")
     stacking_model = None
     multi_level_stacking = None
-    
-    if len(np.unique(y_holdout_aligned)) > 1:
-        stacking_model = AdvancedStacking()
-        stacking_model.fit(X_stacking, y_holdout_aligned)
 
-        multi_level_stacking = MultiLevelStacking()
+    if use_3level_split and len(np.unique(y_stacking_aligned)) > 1:
+        # Inner temporal split внутри STACKING zone: первые 80% — fit, последние
+        # 20% — calibration (isotonic) на непересекающемся hold-out'е. Это
+        # отделённый от VALIDATION zone контур, поэтому итоговые метрики
+        # остаются out-of-sample.
+        n_stack = len(y_stacking_aligned)
+        calib_size = max(int(n_stack * 0.20), 30)
+        fit_end = n_stack - calib_size
+
+        if fit_end >= 60 and calib_size >= 30 and len(np.unique(y_stacking_aligned[:fit_end])) > 1:
+            stacking_model = AdvancedStacking(purge_bars=purge_bars)
+            stacking_model.fit(X_stacking_fit[:fit_end], y_stacking_aligned[:fit_end])
+            stacking_model.calibrate(
+                X_stacking_fit[fit_end:], y_stacking_aligned[fit_end:], method='isotonic'
+            )
+        else:
+            logger.warning(
+                f"⚠️ STACKING zone мала (n={n_stack}) — обучаем stacking без отдельной "
+                f"калибровки (fit на всей zone, isotonic пропущен)."
+            )
+            stacking_model = AdvancedStacking(purge_bars=purge_bars)
+            stacking_model.fit(X_stacking_fit, y_stacking_aligned)
+
+        multi_level_stacking = MultiLevelStacking(purge_bars=purge_bars)
+        multi_level_stacking.fit(base_preds_stack_aligned, y_stacking_aligned)
+
+        logger.info(
+            f"✅ Продвинутый стекинг для {currency} ({horizon}) обучен на STACKING zone "
+            f"(n={len(y_stacking_aligned)}), метрики будут считаться на VALIDATION zone "
+            f"(n={len(y_holdout_aligned)})."
+        )
+    elif not use_3level_split and len(np.unique(y_holdout_aligned)) > 1:
+        # Legacy-путь: stacking fit == eval (inflated metrics). Оставлен для
+        # малых датасетов, где 3-level split невозможен.
+        logger.warning(
+            "Legacy stacking fit: STACKING zone == VALIDATION zone, метрики завышены."
+        )
+        stacking_model = AdvancedStacking(purge_bars=purge_bars)
+        stacking_model.fit(X_stacking_eval, y_holdout_aligned)
+        multi_level_stacking = MultiLevelStacking(purge_bars=purge_bars)
         multi_level_stacking.fit(base_preds_holdout_aligned, y_holdout_aligned)
-        
-        logger.info(f"✅ Продвинутый стекинг для {currency} ({horizon}) успешно обучен!")
     else:
-        logger.warning(f"Невозможно обучить стекинг-модель для {currency} ({horizon}): в holdout-наборе меньше 2 классов. Пропускаем.")
+        logger.warning(
+            f"Невозможно обучить стекинг-модель для {currency} ({horizon}): "
+            f"в stacking/validation-наборе меньше 2 классов. Пропускаем."
+        )
 
     logger.info("\n--- Сохранение моделей ---")
     save_model_with_metadata(xgb_model, f"xgb_{horizon}", safe_currency, {"unified": df_unified})
@@ -883,8 +1011,8 @@ def train_all_models(
             logger.info(confusion_matrix(y_holdout_aligned, preds))
 
     if stacking_model:
-        stacking_preds = stacking_model.predict(X_stacking)
-        stacking_proba = stacking_model.predict_proba(X_stacking)
+        stacking_preds = stacking_model.predict(X_stacking_eval)
+        stacking_proba = stacking_model.predict_proba(X_stacking_eval)
         f1_stacking = f1_score(
             y_holdout_aligned, stacking_preds, average="weighted", zero_division=0
         )

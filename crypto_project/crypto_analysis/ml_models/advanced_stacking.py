@@ -1,16 +1,57 @@
 import numpy as np
-import pandas as pd
 import logging
-from sklearn.model_selection import cross_val_score, TimeSeriesSplit
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.metrics import f1_score
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
-from typing import List, Tuple, Any
+from typing import Iterator, List, Tuple, Any
 
 logger = logging.getLogger(__name__)
+
+
+DEFAULT_PURGE_BARS = 36  # соответствует MAX_HOLDING_PERIODS['24h']
+
+
+def purged_time_series_split(
+    n_samples: int,
+    n_splits: int = 3,
+    purge: int = DEFAULT_PURGE_BARS,
+    min_fold_size: int = 20,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Temporal CV с purge-зоной между train и test.
+
+    В отличие от sklearn.TimeSeriesSplit, между train- и test-фолдом
+    вставляется purge из `purge` баров — это критично, когда таргеты
+    path-aware (формируются из будущих N баров): без purge последние
+    train-bars «заглядывают» в первые test-bars через общее окно label'а
+    и мета-модель обучается на leak'нутых фичах.
+
+    Схема (n_splits=3): [FOLD0][PURGE][TEST0]  [FOLD0+FOLD1][PURGE][TEST1]  ...
+    Yields tuples (train_idx, test_idx) с гарантированным gap'ом между ними.
+    """
+    if n_samples <= purge + 2 * min_fold_size:
+        return
+
+    fold_size = n_samples // (n_splits + 1)
+    if fold_size < min_fold_size:
+        return
+
+    for k in range(n_splits):
+        train_end = fold_size * (k + 1)
+        test_start = train_end + purge
+        test_end = min(test_start + fold_size, n_samples)
+
+        if test_start >= n_samples or test_end - test_start < min_fold_size:
+            continue
+        if train_end < min_fold_size:
+            continue
+
+        train_idx = np.arange(0, train_end)
+        test_idx = np.arange(test_start, test_end)
+        yield train_idx, test_idx
 
 class AverageMetaModel(BaseEstimator, ClassifierMixin):
     """Мета-модель для простого или взвешенного усреднения предсказаний.
@@ -80,11 +121,11 @@ class AverageMetaModel(BaseEstimator, ClassifierMixin):
         return self
 
 class AdvancedStacking:
-    
-    def __init__(self):
-        # Определяем количество моделей и классов динамически
+
+    def __init__(self, purge_bars: int = DEFAULT_PURGE_BARS):
         self.n_base_models = 3  # xgb, lgb, catboost
         self.n_classes = 3  # SHORT, HOLD, LONG
+        self.purge_bars = int(purge_bars)
         
         self.meta_models = {
             'average': AverageMetaModel(n_models=self.n_base_models, n_classes=self.n_classes, weighted=False),
@@ -124,36 +165,83 @@ class AdvancedStacking:
         self.base_model_weights = None  # Веса для адаптивного взвешивания
         
     def select_best_meta_model(self, X_stacking: np.ndarray, y_true: np.ndarray) -> Tuple[Any, str]:
-        """Выбирает лучший мета-алгоритм через кросс-валидацию"""
-        logger.info("🔍 Выбираем лучший мета-алгоритм...")
-        
-        best_score = -1
+        """Выбирает лучший мета-алгоритм через purged temporal CV.
+
+        В отличие от старого TimeSeriesSplit(3) без purge, здесь между
+        train- и test-фолдом вставляется gap = self.purge_bars, что
+        устраняет label-leakage (path-aware таргет на горизонте 24h
+        занимает до MAX_HOLDING_PERIODS баров в будущее, поэтому
+        соседние bars нельзя использовать для обучения и валидации
+        одновременно).
+        """
+        logger.info("🔍 Выбираем лучший мета-алгоритм (purged CV)...")
+
+        n_samples = len(y_true)
+        folds = list(
+            purged_time_series_split(
+                n_samples=n_samples,
+                n_splits=3,
+                purge=self.purge_bars,
+            )
+        )
+
+        if not folds:
+            logger.warning(
+                f"⚠️ Недостаточно данных для purged CV "
+                f"(n={n_samples}, purge={self.purge_bars}). "
+                f"Fallback: выбираем 'average' как безопасный default."
+            )
+            default = self.meta_models['average']
+            return default, 'average'
+
+        best_score = -1.0
         best_model = None
         best_name = None
-        
+
         for name, model in self.meta_models.items():
-            try:
-                tscv = TimeSeriesSplit(n_splits=3)
-                scores = cross_val_score(
-                    model, X_stacking, y_true,
-                    cv=tscv, scoring='f1_weighted', n_jobs=-1
-                )
-                mean_score = scores.mean()
-                
-                logger.info(f"  {name}: F1 = {mean_score:.4f} (±{scores.std():.4f})")
-                
-                if mean_score > best_score:
-                    best_score = mean_score
-                    best_model = model
-                    best_name = name
-                    
-            except Exception as e:
-                logger.warning(f"Ошибка при тестировании {name}: {e}")
+            fold_scores = []
+            for train_idx, test_idx in folds:
+                try:
+                    if len(np.unique(y_true[train_idx])) < 2:
+                        continue
+                    candidate = clone(model)
+                    candidate.fit(X_stacking[train_idx], y_true[train_idx])
+                    preds = candidate.predict(X_stacking[test_idx])
+                    fold_scores.append(
+                        f1_score(
+                            y_true[test_idx],
+                            preds,
+                            average='weighted',
+                            zero_division=0,
+                        )
+                    )
+                except Exception as fold_err:
+                    logger.warning(f"  {name}: ошибка на fold — {fold_err}")
+                    continue
+
+            if not fold_scores:
+                logger.warning(f"  {name}: все фолды упали, пропускаем.")
                 continue
-        
+
+            scores = np.array(fold_scores)
+            mean_score = float(scores.mean())
+            logger.info(
+                f"  {name}: F1 = {mean_score:.4f} "
+                f"(±{scores.std():.4f}, folds={len(scores)})"
+            )
+
+            if mean_score > best_score:
+                best_score = mean_score
+                best_model = model
+                best_name = name
+
+        if best_model is None:
+            logger.warning("⚠️ Ни один мета-алгоритм не прошёл CV. Fallback: 'average'.")
+            return self.meta_models['average'], 'average'
+
         logger.info(f"🏆 Выбран лучший мета-алгоритм: {best_name} (F1 = {best_score:.4f})")
         return best_model, best_name
-    
+
     def fit(self, X_stacking: np.ndarray, y_true: np.ndarray) -> 'AdvancedStacking':
         # Вычисляем веса базовых моделей на основе их уверенности и точности
         # Используем только base_probs часть (первые n_base_models * n_classes столбцов)
@@ -187,24 +275,67 @@ class AdvancedStacking:
         
         logger.info(f"Веса базовых моделей: {self.base_model_weights}")
         
-        # Выбираем лучший мета-алгоритм
+        # Выбираем лучший мета-алгоритм через purged CV...
         self.best_meta_model, self.best_meta_name = self.select_best_meta_model(X_stacking, y_true)
 
-        # Калибровка вероятностей (пропускаем для AverageMetaModel, так как это просто усреднение)
+        # ... и обучаем его на полном stacking-наборе.
+        # ВАЖНО: калибровка намеренно вынесена в отдельный метод calibrate(),
+        # чтобы проводиться на temporal hold-out set'е ПОСЛЕ stacking training
+        # (см. Phase 1.2). Старая схема calibrated(..., cv=TimeSeriesSplit(3))
+        # протекала и давала оптимистично-смещённые вероятности.
+        if not isinstance(self.best_meta_model, AverageMetaModel):
+            self.best_meta_model.fit(X_stacking, y_true)
+
+        self._is_calibrated = False
+        return self
+
+    def calibrate(
+        self,
+        X_calib: np.ndarray,
+        y_calib: np.ndarray,
+        method: str = 'isotonic',
+    ) -> 'AdvancedStacking':
+        """Platt/Isotonic калибровка на ОТДЕЛЬНОМ temporal hold-out'е.
+
+        Вызывать ПОСЛЕ fit(), передавая непересекающийся с train-зоной
+        отрезок данных (в нашем пайплайне — хвост stacking-zone или отдельная
+        calibration-zone между stacking и validation). AverageMetaModel
+        калибровке не подлежит: он и так оперирует вероятностями base-моделей.
+        """
+        if self.best_meta_model is None:
+            raise ValueError("Модель не обучена. Вызовите fit() перед calibrate().")
+
         if isinstance(self.best_meta_model, AverageMetaModel):
-            logger.info(f"🔧 Пропускаем калибровку для {self.best_meta_name} (это усреднение вероятностей)")
-            # AverageMetaModel уже работает с вероятностями, калибровка не нужна
-        else:
-            # Используем isotonic regression для лучшей калибровки (работает лучше для многоклассовых задач)
-            logger.info(f"🔧 Калибровка вероятностей для {self.best_meta_name} (method='isotonic')...")
-            calibrated_model = CalibratedClassifierCV(
-                estimator=self.best_meta_model,
-                method='isotonic',
-                cv=TimeSeriesSplit(n_splits=3),
+            logger.info(
+                f"🔧 Пропускаем калибровку для {self.best_meta_name} "
+                f"(AverageMetaModel работает на вероятностях base-моделей)."
             )
-            calibrated_model.fit(X_stacking, y_true)
-            self.best_meta_model = calibrated_model
-        
+            self._is_calibrated = True
+            return self
+
+        if len(np.unique(y_calib)) < 2 or len(y_calib) < 30:
+            logger.warning(
+                f"⚠️ Слишком мало данных/классов для калибровки "
+                f"(n={len(y_calib)}, classes={len(np.unique(y_calib))}). Пропускаем."
+            )
+            return self
+
+        logger.info(
+            f"🔧 Калибровка {self.best_meta_name} на hold-out "
+            f"(n={len(y_calib)}, method='{method}')..."
+        )
+        try:
+            calibrated = CalibratedClassifierCV(
+                estimator=self.best_meta_model,
+                method=method,
+                cv='prefit',
+            )
+            calibrated.fit(X_calib, y_calib)
+            self.best_meta_model = calibrated
+            self._is_calibrated = True
+        except Exception as calib_err:
+            logger.warning(f"⚠️ Калибровка не удалась ({calib_err}). Используем raw-модель.")
+
         return self
     
     def predict(self, X_stacking: np.ndarray) -> np.ndarray:
@@ -220,36 +351,67 @@ class AdvancedStacking:
         return self.best_meta_model.predict_proba(X_stacking)
 
 class MultiLevelStacking:
-    
-    def __init__(self):
+
+    def __init__(self, purge_bars: int = DEFAULT_PURGE_BARS):
         self.level1_model = None
         self.level2_model = None
         self.level1_name = None
         self.level2_name = None
-        
+        self.purge_bars = int(purge_bars)
+
     def fit(self, base_predictions: List[np.ndarray], y_true: np.ndarray) -> 'MultiLevelStacking':
-        logger.info("🏗️ Обучаем многоуровневый стекинг...")
+        """Двухуровневый stacking с temporal-изоляцией между уровнями.
 
-        X_level1 = np.concatenate(base_predictions, axis=1)
+        Раньше Level-2 обучался на in-sample предсказаниях Level-1 (fit и
+        predict на одних и тех же X_level1) — классический leak. Теперь:
+        Level-1 fit'ится на первой части stacking-zone, его OOS-предсказания
+        на второй части становятся фичами Level-2. Между частями
+        выдерживается purge = MAX_HOLDING_PERIODS.
+        """
+        logger.info("🏗️ Обучаем многоуровневый стекинг (temporal-изоляция между уровнями)...")
 
-        level1_stacking = AdvancedStacking()
-        level1_stacking.fit(X_level1, y_true)
+        X_level1_full = np.concatenate(base_predictions, axis=1)
+        n = len(y_true)
+
+        level2_share = 0.40
+        n_level2 = max(int(n * level2_share), 60)
+        level1_end = n - n_level2 - self.purge_bars
+
+        if level1_end < 60 or n_level2 < 60:
+            logger.warning(
+                f"⚠️ Недостаточно данных для purged split между Level-1 и Level-2 "
+                f"(n={n}, purge={self.purge_bars}). Fallback: единый AdvancedStacking без Level-2."
+            )
+            level1_stacking = AdvancedStacking(purge_bars=self.purge_bars)
+            level1_stacking.fit(X_level1_full, y_true)
+            self.level1_model = level1_stacking.best_meta_model
+            self.level1_name = level1_stacking.best_meta_name
+            self.level2_model = level1_stacking.best_meta_model
+            self.level2_name = level1_stacking.best_meta_name
+            return self
+
+        X_l1_fit = X_level1_full[:level1_end]
+        y_l1_fit = y_true[:level1_end]
+        X_l2_fit = X_level1_full[level1_end + self.purge_bars :]
+        y_l2_fit = y_true[level1_end + self.purge_bars :]
+
+        level1_stacking = AdvancedStacking(purge_bars=self.purge_bars)
+        level1_stacking.fit(X_l1_fit, y_l1_fit)
         self.level1_model = level1_stacking.best_meta_model
         self.level1_name = level1_stacking.best_meta_name
 
-        level1_predictions = level1_stacking.predict_proba(X_level1)
+        level1_oos_preds = level1_stacking.predict_proba(X_l2_fit)
+        X_level2 = np.concatenate([X_l2_fit, level1_oos_preds], axis=1)
 
-        X_level2 = np.concatenate([X_level1, level1_predictions], axis=1)
-
-        level2_stacking = AdvancedStacking()
-        level2_stacking.fit(X_level2, y_true)
+        level2_stacking = AdvancedStacking(purge_bars=self.purge_bars)
+        level2_stacking.fit(X_level2, y_l2_fit)
         self.level2_model = level2_stacking.best_meta_model
         self.level2_name = level2_stacking.best_meta_name
-        
+
         logger.info(f"✅ Многоуровневый стекинг обучен:")
-        logger.info(f"  Уровень 1: {self.level1_name}")
-        logger.info(f"  Уровень 2: {self.level2_name}")
-        
+        logger.info(f"  Уровень 1: {self.level1_name} (n={level1_end})")
+        logger.info(f"  Уровень 2: {self.level2_name} (n={n - level1_end - self.purge_bars})")
+
         return self
     
     def predict(self, base_predictions: List[np.ndarray]) -> np.ndarray:

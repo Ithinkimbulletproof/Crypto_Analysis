@@ -217,7 +217,6 @@ class WalkForwardTrainer:
         )
 
         oof_base_preds = np.full((n_samples, n_classes * 3), np.nan)
-        oof_stacking_preds = np.full((n_samples, n_classes), np.nan)
         oof_labels = np.full(n_samples, -1, dtype=int)
         self.fold_results = []
 
@@ -275,24 +274,13 @@ class WalkForwardTrainer:
             oof_base_preds[test_idx] = base_concat
             oof_labels[test_idx] = y_test.values
 
-            # --- Per-fold stacking (train on this fold's train, predict on test) ---
-            try:
-                train_preds_xgb = xgb_model.predict_proba(X_train)
-                train_preds_lgb = lgb_model.predict_proba(X_train)
-                train_preds_cat = cat_model.predict_proba(X_train)
-                X_stack_train = np.concatenate(
-                    [train_preds_xgb, train_preds_lgb, train_preds_cat], axis=1
-                )
-                X_stack_train = np.nan_to_num(X_stack_train)
-
-                fold_stacking = AdvancedStacking()
-                fold_stacking.fit(X_stack_train, y_train.values)
-
-                X_stack_test = np.nan_to_num(base_concat)
-                stack_proba = fold_stacking.predict_proba(X_stack_test)
-                oof_stacking_preds[test_idx] = stack_proba
-            except Exception as e:
-                logger.warning("Fold %d stacking failed: %s", fold_idx + 1, e)
+            # NOTE (Phase 1.2): per-fold stacking removed.
+            # Старая схема обучала AdvancedStacking на in-sample predictions
+            # базовых моделей (X_stack_train = xgb.predict_proba(X_train)),
+            # а затем оценивала на OOF — meta-модель видела переобученные
+            # in-sample паттерны base-моделей. Теперь stacking обучается
+            # один раз после всех folds на OOF base preds с purged inner split
+            # (см. блок "Global stacking on OOF" ниже).
 
             # --- Per-fold metrics ---
             fold_preds = np.argmax(base_concat, axis=1)
@@ -326,15 +314,51 @@ class WalkForwardTrainer:
 
         metrics = self._compute_metrics(self.oof_labels, self.oof_predictions, oof_preds_class)
 
-        # --- Stacking OOF metrics ---
-        stacking_valid = ~np.isnan(oof_stacking_preds[valid_mask]).any(axis=1)
-        if stacking_valid.sum() > 100:
-            stack_labels = self.oof_labels[stacking_valid]
-            stack_preds_proba = oof_stacking_preds[valid_mask][stacking_valid]
-            stack_preds_class = np.argmax(stack_preds_proba, axis=1)
-            stack_f1 = f1_score(stack_labels, stack_preds_class, average="weighted", zero_division=0)
-            metrics["stacking_f1"] = float(stack_f1)
-            logger.info("  Stacking OOF F1 (weighted): %.4f", stack_f1)
+        # --- Global stacking on OOF (Phase 1.2) ---
+        # Inner purged temporal split по OOF base preds:
+        #   [ STACK_FIT ] [ PURGE ] [ STACK_EVAL ]
+        # stacking обучается на первой части и оценивается на второй.
+        # Purge между ними защищает от label-leakage (path-aware target).
+        purge_bars = self.splitter.purge_bars
+        n_valid = len(self.oof_labels)
+        stack_eval_size = max(int(n_valid * 0.20), 100)
+        stack_fit_end = n_valid - stack_eval_size - purge_bars
+
+        if stack_fit_end >= 200 and len(np.unique(self.oof_labels[:stack_fit_end])) > 1:
+            try:
+                oof_preds_clean = np.nan_to_num(self.oof_predictions)
+                global_stacking = AdvancedStacking(purge_bars=purge_bars)
+                global_stacking.fit(
+                    oof_preds_clean[:stack_fit_end],
+                    self.oof_labels[:stack_fit_end],
+                )
+
+                stack_eval_start = stack_fit_end + purge_bars
+                stack_eval_X = oof_preds_clean[stack_eval_start:]
+                stack_eval_y = self.oof_labels[stack_eval_start:]
+                stack_preds_class = global_stacking.predict(stack_eval_X)
+
+                stack_f1 = f1_score(
+                    stack_eval_y, stack_preds_class,
+                    average="weighted", zero_division=0,
+                )
+                metrics["stacking_f1"] = float(stack_f1)
+                logger.info(
+                    "  Stacking global F1 (OOF, purged inner split): %.4f "
+                    "(fit n=%d, purge=%d, eval n=%d, meta=%s)",
+                    stack_f1, stack_fit_end, purge_bars,
+                    len(stack_eval_y), global_stacking.best_meta_name,
+                )
+            except Exception as e:
+                logger.warning("Global stacking on OOF failed: %s", e)
+                metrics["stacking_f1"] = None
+        else:
+            logger.warning(
+                "Недостаточно OOF для global stacking (fit_end=%d, n_valid=%d, "
+                "purge=%d). Пропускаем stacking metrics.",
+                stack_fit_end, n_valid, purge_bars,
+            )
+            metrics["stacking_f1"] = None
 
         # --- CSCV ---
         try:

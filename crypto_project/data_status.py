@@ -1,0 +1,377 @@
+"""
+Quick snapshot of data-collection health for ML readiness.
+
+Usage (run from crypto_project/):
+    python data_status.py
+    python data_status.py --delta 6   # прирост за 6 часов вместо 3
+    python data_status.py --target 2026-07-07   # другая целевая дата
+
+Что показывает:
+    1. Количество процессов python.exe (грубая проверка "коллекторы живы")
+    2. По каждой таблице: всего строк, последняя запись, возраст,
+       прирост за N часов, статус свежести.
+    3. Coverage: сколько из 21 пары пишут MarketData за последние 2 дня.
+    4. Прогресс к таргетам на целевую дату (по умолчанию 2026-07-07).
+    5. Global quality score + retrain gate state.
+
+Никакие файлы не пишет, никуда не отправляет — чисто read-only отчёт в stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from datetime import date, datetime, timedelta, timezone
+
+import django
+
+# UTF-8 stdout, иначе PowerShell cp1251 падает на русских строках.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "crypto_project.settings")
+django.setup()
+
+from django.apps import apps  # noqa: E402
+from django.conf import settings  # noqa: E402
+from django.db.models import Count, Max, Q  # noqa: E402
+
+
+# ----------------------------------------------------------------------------
+# Настройки: ожидаемые интервалы (мин) и таргеты на 07.07.2026
+# ----------------------------------------------------------------------------
+
+# None = backfill/historical only, stale-проверка не применяется.
+FRESHNESS_MIN = {
+    "OrderbookSnapshot":          10,
+    "TradeAggregate":              10,
+    "LiquidationData":             60,
+    "BinanceLiquidationData":      60,
+    "MarketData":                 120,
+    "DerivativesData":            120,
+    "SentimentData":               90,
+    "CrossAssetData":              60,
+    "NewsHeadline":               120,
+    "OnchainData":            60 * 26,
+    "WallEvent":               60 * 6,
+    "FundingRatePrecise":      60 * 9,
+    "GoogleTrendsData":       60 * 26,
+    "CoinGeckoAdjustedVolume":60 * 26,
+    "DollarBar":                  120,
+    "TakerBuySellData":           120,
+    "EstimatedLiquidationLevel":  120,
+    "ModelHealth":                 30,
+    "PerformanceSnapshot":         30,
+    "IndicatorData":              120,
+    "DataQualityEvent":          None,
+    "AdaptiveSLTPConfig":        None,
+    "TradeRecord":               None,
+    "CryptoPrediction":          None,
+    "ModelVersion":              None,
+    "WalkForwardResult":         None,
+    "RetrainEvent":              None,
+}
+
+# Таргеты на 07.07.2026 (см. раздел про прогресс в плане / чате).
+# Прочерк — таблица не целевая или зависит от волатильности / регистровых событий.
+TARGET_2026_07_07 = {
+    "IndicatorData":            30_000_000,
+    "MarketData":                1_250_000,
+    "DerivativesData":             820_000,
+    "OrderbookSnapshot":           600_000,
+    "OnchainData":                  80_000,
+    "ModelHealth":                  55_000,
+    "PerformanceSnapshot":          55_000,
+    "BinanceLiquidationData":       90_000,
+    "FundingRatePrecise":           20_000,
+    "LiquidationData":              60_000,
+    "TakerBuySellData":             32_000,
+    "EstimatedLiquidationLevel":    30_000,
+    "SentimentData":                 9_500,
+    "GoogleTrendsData":              7_000,
+    "TradeAggregate":              125_000,
+    "WallEvent":                    35_000,
+    "CoinGeckoAdjustedVolume":       3_500,
+    "NewsHeadline":                  3_500,
+    "CrossAssetData":                1_700,
+    "DollarBar":                    20_000,
+}
+
+TS_CANDIDATES = [
+    "date", "timestamp", "funding_time", "started_at",
+    "published_at", "appeared_at", "detected_at", "created_at",
+]
+
+EXPECTED_COLLECTORS = {
+    "collect_liquidations", "collect_binance_liquidations", "collect_orderbook",
+    "collect_trades", "collect_extra_derivatives", "collect_cross_asset",
+    "collect_sentiment", "collect_news", "collect_onchain",
+    "collect_funding_rates", "collect_google_trends", "collect_cg_volume",
+    "collect_coinmetrics", "collect_defillama_history",
+    "collect_github_activity", "collect_coingecko_history", "live_monitor",
+}
+
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+
+def _h(title: str) -> None:
+    print()
+    print("=" * 78)
+    print(title)
+    print("=" * 78)
+
+
+def _to_dt_utc(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime.combine(value, datetime.max.time(), tzinfo=timezone.utc)
+    return None
+
+
+def _count_python_processes() -> int:
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-Process python -ErrorAction SilentlyContinue).Count"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+        return int(out) if out.isdigit() else 0
+    except Exception:
+        return 0
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--delta", type=float, default=3.0,
+                        help="Окно прироста в часах (default 3)")
+    parser.add_argument("--target", type=str, default="2026-07-07",
+                        help="Целевая дата для прогресс-чека YYYY-MM-DD "
+                             "(default 2026-07-07)")
+    parser.add_argument("--no-quality", action="store_true",
+                        help="Пропустить запуск check_data_quality")
+    args = parser.parse_args()
+
+    try:
+        target_date = datetime.strptime(args.target, "%Y-%m-%d").date()
+    except ValueError:
+        print(f"Bad --target: {args.target}, use YYYY-MM-DD")
+        return 2
+
+    now = datetime.now(timezone.utc)
+    delta_ago = now - timedelta(hours=args.delta)
+    today = now.date()
+    days_to_target = (target_date - today).days
+
+    # --- 1. Processes -------------------------------------------------------
+    _h("1. PROCESSES")
+    n_py = _count_python_processes()
+    expected_min = len(EXPECTED_COLLECTORS) * 2  # venv stub даёт х2
+    status = "OK" if n_py >= expected_min else "LOW"
+    print(f"  python.exe running: {n_py}  "
+          f"(ожидаемо ~{expected_min}-{expected_min * 3}, {status})")
+    print(f"  ожидаемых коллекторов: {len(EXPECTED_COLLECTORS)}  "
+          f"(см. _launcher.py). Если свежесть ниже в порядке — коллекторы живы.")
+
+    # --- 2. Таблицы: freshness + delta + target -----------------------------
+    _h(f"2. ТАБЛИЦЫ  (прирост за {args.delta:g}h, таргет на {target_date})")
+
+    rows = []
+    for M in apps.get_app_config("crypto_analysis").get_models():
+        try:
+            n_total = M.objects.count()
+        except Exception:
+            continue
+        name = M.__name__
+
+        field_names = {f.name for f in M._meta.get_fields()
+                       if hasattr(f, "name")}
+        ts = next((c for c in TS_CANDIDATES if c in field_names), None)
+
+        latest_raw = None
+        delta_rows = None
+        if ts and n_total:
+            try:
+                latest_raw = M.objects.aggregate(mx=Max(ts))["mx"]
+                delta_rows = M.objects.filter(**{f"{ts}__gte": delta_ago}).count()
+            except Exception:
+                pass
+
+        latest_dt = _to_dt_utc(latest_raw)
+        if latest_dt is not None:
+            age_min = (now - latest_dt).total_seconds() / 60
+        else:
+            age_min = None
+
+        limit = FRESHNESS_MIN.get(name, "skip")
+        if limit == "skip" or limit is None or ts is None:
+            freshness = "—"
+        elif age_min is None:
+            freshness = "EMPTY"
+        elif age_min <= limit:
+            freshness = "OK"
+        elif age_min <= limit * 2:
+            freshness = "WARN"
+        else:
+            freshness = "STALE"
+
+        target = TARGET_2026_07_07.get(name)
+        if target:
+            pct = n_total / target * 100
+            progress = f"{pct:5.1f}%"
+            on_track = "OK" if pct >= _expected_progress_pct(today, target_date) else "LAG"
+        else:
+            progress = "—"
+            on_track = "—"
+
+        rows.append({
+            "name": name,
+            "rows": n_total,
+            "ts": ts,
+            "last": latest_raw,
+            "age_min": age_min,
+            "delta": delta_rows,
+            "freshness": freshness,
+            "target": target,
+            "progress": progress,
+            "on_track": on_track,
+        })
+
+    rows.sort(key=lambda r: -r["rows"])
+
+    h1 = f"{'Model':28s}"
+    h2 = f"{'Rows':>12s}"
+    h3 = f"{'Last write':17s}"
+    h4 = f"{'Age':>8s}"
+    h5 = f"{'+':>7s}{args.delta:g}h "
+    h6 = f"{'Fresh':6s}"
+    h7 = f"{'Target':>10s}"
+    h8 = f"{'Progress':>9s}"
+    h9 = "Track"
+    print(f"{h1} {h2} {h3} {h4} {h5}{h6} {h7} {h8}  {h9}")
+    print("-" * 108)
+
+    for r in rows:
+        last_s = (r["last"].strftime("%Y-%m-%d %H:%M")
+                  if hasattr(r["last"], "strftime") else "-")
+        age_s = (f"{r['age_min']:.0f}m" if r["age_min"] is not None else "-")
+        delta_s = (f"{r['delta']:+d}" if r["delta"] is not None else "-")
+        target_s = (f"{r['target']:,}" if r["target"] else "—")
+        print(
+            f"{r['name']:28s} {r['rows']:>12,} {last_s:17s} {age_s:>8s} "
+            f"{delta_s:>8s} {r['freshness']:6s} {target_s:>10s} "
+            f"{r['progress']:>9s}  {r['on_track']}"
+        )
+
+    # --- 3. Coverage --------------------------------------------------------
+    _h("3. COVERAGE: 21 пара в MarketData за последние 2 дня")
+    try:
+        from crypto_analysis.models import MarketData
+        cutoff = now - timedelta(days=2)
+        pairs = list(getattr(settings, "CRYPTOPAIRS", []))
+        present = set(
+            MarketData.objects.filter(date__gte=cutoff)
+            .values_list("cryptocurrency", flat=True)
+            .distinct()
+        )
+        missing = [p for p in pairs if p not in present]
+        ok = len(set(pairs) & present)
+        print(f"  Expected: {len(pairs)}  |  Present last 2d: {ok}")
+        if missing:
+            print(f"  MISSING last 2d: {missing}")
+        else:
+            print("  OK: все 21 пара пишутся за последние 2 дня")
+    except Exception as e:
+        print(f"  coverage check failed: {e}")
+
+    # --- 4. OHLCV sanity ----------------------------------------------------
+    _h("4. MARKETDATA OHLCV SANITY (last 14d)")
+    try:
+        from crypto_analysis.models import MarketData
+        cutoff = now - timedelta(days=14)
+        qs = MarketData.objects.filter(date__gte=cutoff)
+        total = qs.count()
+        bad = qs.filter(
+            Q(open_price__isnull=True) | Q(high_price__isnull=True)
+            | Q(low_price__isnull=True) | Q(close_price__isnull=True)
+            | Q(volume__isnull=True)
+        ).count()
+        dups = (
+            qs.values("cryptocurrency", "date")
+            .annotate(c=Count("id"))
+            .filter(c__gt=1)
+            .count()
+        )
+        pct = (bad / total * 100) if total else 0
+        print(f"  Rows 14d: {total:,}  |  NaN OHLCV: {bad} ({pct:.3f}%)  "
+              f"|  (coin,date) duplicates: {dups}  "
+              f"|  {'OK' if bad == 0 and dups == 0 else 'WARN'}")
+    except Exception as e:
+        print(f"  sanity check failed: {e}")
+
+    # --- 5. Quality gate ----------------------------------------------------
+    if not args.no_quality:
+        _h("5. DATA QUALITY GATE (lookback 7d)")
+        try:
+            from crypto_analysis.preprocess.data_quality import (
+                compute_quality_score, is_retrain_allowed,
+            )
+            score = compute_quality_score(lookback_days=7)
+            allowed, _, blocking = is_retrain_allowed(lookback_days=7)
+            print(f"  Score: {score:.4f}  (threshold 0.90)")
+            print(f"  Retrain gate: {'OPEN' if allowed else 'BLOCKED'}  "
+                  f"(blocking events: {blocking})")
+            print(f"  Полный аудит с деталями:  "
+                  f"python manage.py check_data_quality --lookback 7 --report")
+        except Exception as e:
+            print(f"  quality check failed: {e}")
+
+    # --- 6. Summary ---------------------------------------------------------
+    _h("6. SUMMARY")
+    print(f"  Дней до таргет-даты ({target_date}): {days_to_target}")
+
+    lag_tables = [r["name"] for r in rows if r["on_track"] == "LAG"]
+    stale_tables = [r["name"] for r in rows if r["freshness"] in ("STALE", "WARN")]
+    empty_tables = [r["name"] for r in rows if r["freshness"] == "EMPTY"]
+
+    if not (lag_tables or stale_tables or empty_tables):
+        print("  Всё в норме: свежесть OK, прирост идёт по таргету.")
+    else:
+        if stale_tables:
+            print(f"  STALE/WARN: {stale_tables}")
+        if lag_tables:
+            print(f"  LAG (отстают от таргета): {lag_tables}")
+        if empty_tables:
+            print(f"  EMPTY: {empty_tables}")
+
+    print()
+    return 0
+
+
+def _expected_progress_pct(today: date, target_date: date) -> float:
+    """
+    Сколько % таргета должно быть накоплено к сегодняшнему дню,
+    если линейно идти от 2026-04-07 (старт реал-тайма) до target_date.
+    Backfilled-таблицы всегда будут over 100% — это ОК.
+    """
+    start = date(2026, 4, 7)
+    total_days = max((target_date - start).days, 1)
+    elapsed = max((today - start).days, 0)
+    return min(elapsed / total_days * 100, 100.0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
