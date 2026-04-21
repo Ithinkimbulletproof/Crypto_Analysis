@@ -381,6 +381,25 @@ def build_unified_dataframe(as_of_date=None):
             "CoinGeckoAdjustedVolume ещё пуст — wash-volume фичи пропущены"
         )
 
+    # --- Фаза 2.1: интеграция "забытых" источников ---
+    # По умолчанию включено (ENABLE_INTEGRATED_FEATURES=1). Можно выключить
+    # переменной окружения чтобы воспроизвести "старое" поведение unified
+    # (например, для сравнения моделей до/после включения фичей).
+    if os.getenv("ENABLE_INTEGRATED_FEATURES", "1") not in ("0", "false", "False"):
+        try:
+            from crypto_analysis.preprocess.data_aggregator_integration import (
+                add_integrated_features,
+            )
+            df_merged = add_integrated_features(df_merged, as_of_date=as_of_date)
+            logging.info(
+                "Интеграция Фазы 2.1: добавлены orderbook / liquidations / "
+                "taker / sentiment / news / cross_asset / onchain + chunk_id"
+            )
+        except Exception as exc:
+            logging.exception(
+                f"add_integrated_features упал, продолжаем без него: {exc}"
+            )
+
     return df_merged
 
 

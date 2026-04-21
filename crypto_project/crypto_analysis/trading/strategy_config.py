@@ -24,7 +24,7 @@ SPOT_MAKER_FEE = 0.0010   # 0.10%
 SPOT_TAKER_FEE = 0.0010   # 0.10%
 GRID_FEE_PER_FILL = SPOT_MAKER_FEE * 2  # buy + sell round trip
 
-DEFAULT_SLIPPAGE = 0.0002  # 0.02% расчётное проскальзывание
+DEFAULT_SLIPPAGE = 0.0002  # 0.02% расчётное проскальзывание (fallback — см. Фазу 1.5)
 
 # =====================================================================
 # Включение / отключение стратегий (live)
@@ -43,6 +43,25 @@ def _env_bool(name: str, default: bool) -> bool:
 
 SIGNAL_ENABLED_LIVE = _env_bool("SIGNAL_ENABLED_LIVE", False)   # сигнальная стратегия (ML-driven futures)
 GRID_ENABLED_LIVE = _env_bool("GRID_ENABLED_LIVE", True)        # grid trading (spot)
+
+# =====================================================================
+# Realistic Slippage Model (Фаза 1.5)
+# Если REALISTIC_SLIPPAGE_ENABLED=1 — backtest и live_monitor используют
+# RealisticSlippageModel из trading/slippage_model.py (Talos TMI:
+# spread + sqrt-impact + time risk + session multiplier).
+# Отсутствие входов (spread/depth/ATR) автоматически падает во fallback
+# на DEFAULT_SLIPPAGE, поэтому бэктест остаётся backward-compatible.
+# SLIPPAGE_CALIBRATION_PATH — путь к JSON-калибровке (см. Фазу 5.1 TCA).
+# =====================================================================
+REALISTIC_SLIPPAGE_ENABLED = _env_bool("REALISTIC_SLIPPAGE_ENABLED", False)
+SLIPPAGE_CALIBRATION_PATH = os.getenv("SLIPPAGE_CALIBRATION_PATH", "").strip()
+
+# =====================================================================
+# Realistic P&L toolkit (Фаза 1.5)
+# Если BACKTEST_FUNDING_COST_ENABLED=1 — бэктест вычитает интегрированный
+# funding cost из P&L (см. trading/execution_cost.compute_realistic_pnl).
+# =====================================================================
+BACKTEST_FUNDING_COST_ENABLED = _env_bool("BACKTEST_FUNDING_COST_ENABLED", False)
 
 # --- Funding (Perpetual) ---
 FUNDING_RATE_DEFAULT = 0.0001

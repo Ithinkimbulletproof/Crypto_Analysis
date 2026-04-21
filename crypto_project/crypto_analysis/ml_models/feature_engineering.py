@@ -522,6 +522,749 @@ class FeatureEngineer:
         
         return df
     
+
+    def _rolling_onchain(
+        self,
+        df: pd.DataFrame,
+        col: str,
+        window: int,
+        agg: str,
+    ) -> pd.Series:
+        if agg == "sum":
+            min_per = 1
+        elif agg == "std":
+            min_per = max(20, window // 3)
+        else:
+            min_per = max(1, window // 3)
+        if "chunk_id" in df.columns:
+            from crypto_analysis.preprocess.dataset_stitching import (
+                rolling_by_chunk,
+            )
+            group_col = (
+                "series" if ("series" in df.columns
+                             and df["series"].nunique() > 1)
+                else None
+            )
+            return rolling_by_chunk(
+                df, col, window=window, agg=agg,
+                chunk_col="chunk_id", group_col=group_col,
+                min_periods=min_per,
+            )
+        if "series" in df.columns and df["series"].nunique() > 1:
+            return df.groupby("series")[col].transform(
+                lambda s: getattr(
+                    s.rolling(window, min_periods=min_per), agg,
+                )()
+            )
+        return getattr(
+            df[col].rolling(window, min_periods=min_per), agg,
+        )()
+
+    def create_onchain_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if df.empty:
+            return df
+
+        onchain_cols = [c for c in df.columns if c.startswith("onchain_")]
+        if not onchain_cols:
+            return df
+
+        # 1. Exchange netflow (BTC/ETH, CoinMetrics)
+        flow_in_col = "onchain_FlowInExNtv"
+        flow_out_col = "onchain_FlowOutExNtv"
+        if flow_in_col in df.columns and flow_out_col in df.columns:
+            flow_in = df[flow_in_col].fillna(0.0)
+            flow_out = df[flow_out_col].fillna(0.0)
+            df["onchain_exchange_netflow_1d"] = flow_in - flow_out
+            df["onchain_exchange_netflow_7d"] = self._rolling_onchain(
+                df, "onchain_exchange_netflow_1d", 7 * 24, "sum",
+            )
+
+        # 2. MVRV Z-score (90-day rolling, BTC-specific bottom/top detector)
+        if "onchain_CapMVRVCur" in df.columns:
+            mvrv = df["onchain_CapMVRVCur"]
+            mvrv_mean = self._rolling_onchain(df, "onchain_CapMVRVCur", 90 * 24, "mean")
+            mvrv_std = self._rolling_onchain(df, "onchain_CapMVRVCur", 90 * 24, "std")
+            df["onchain_mvrv_z_score"] = (
+                (mvrv - mvrv_mean) / (mvrv_std.replace(0, np.nan))
+            )
+
+        # 3. NUPL zones (capitulation <0, euphoria >0.75)
+        if "onchain_NUPL" in df.columns:
+            nupl = df["onchain_NUPL"]
+            df["onchain_nupl_capitulation"] = (nupl < 0).astype(int)
+            df["onchain_nupl_euphoria"] = (nupl > 0.75).astype(int)
+
+        # 4. Active addresses z-score (30d rolling)
+        if "onchain_AdrActCnt" in df.columns:
+            adr = df["onchain_AdrActCnt"]
+            adr_mean = self._rolling_onchain(df, "onchain_AdrActCnt", 30 * 24, "mean")
+            adr_std = self._rolling_onchain(df, "onchain_AdrActCnt", 30 * 24, "std")
+            df["onchain_active_addresses_zscore"] = (
+                (adr - adr_mean) / (adr_std.replace(0, np.nan))
+            )
+
+        # 5. Stablecoin supply change (GLOBAL, DefiLlama)
+        supply_map = {
+            "total": "onchain_stablecoin_mcap_total_usd",
+            "usdt": "onchain_stable_USDT_supply_usd",
+            "usdc": "onchain_stable_USDC_supply_usd",
+        }
+        for name, col in supply_map.items():
+            if col in df.columns:
+                s = df[col].ffill()
+                # 7 дней * 24 бара
+                df[f"onchain_{name}_supply_change_7d"] = s.pct_change(
+                    7 * 24, fill_method=None,
+                )
+                df[f"onchain_{name}_supply_change_30d"] = s.pct_change(
+                    30 * 24, fill_method=None,
+                )
+
+        # Acceleration: фактический темп на 7d vs "нормализованный" 30d,
+        # приведённый к 7-дневному эквиваленту. Положительное значение =
+        # последняя неделя растёт быстрее среднего за 30 дней.
+        if (
+            "onchain_total_supply_change_7d" in df.columns
+            and "onchain_total_supply_change_30d" in df.columns
+        ):
+            df["onchain_stablecoin_supply_acceleration"] = (
+                df["onchain_total_supply_change_7d"]
+                - df["onchain_total_supply_change_30d"] * (7.0 / 30.0)
+            )
+
+        # 6. Dev activity change (per-symbol, GitHub)
+        if "onchain_dev_commits_weekly" in df.columns:
+            dev = df["onchain_dev_commits_weekly"].ffill()
+            df["onchain_dev_commits_change_4w"] = dev.pct_change(
+                4 * 7 * 24, fill_method=None,
+            )
+
+        # 7. Composite accumulation score (−1..+1, >0 bullish)
+        # Веса взяты из эмпирики Glassnode/CryptoQuant — exchange netflow и
+        # MVRV дают самый сильный lead, stablecoin supply — средний, dev
+        # activity — long-term фон (меньший вес).
+        components = []
+
+        if "onchain_exchange_netflow_7d" in df.columns:
+            # < 0 = accumulation (bullish), > 0 = sell pressure (bearish)
+            normalised = -np.tanh(
+                df["onchain_exchange_netflow_7d"] / 10_000.0
+            )
+            components.append(("netflow", normalised, 0.35))
+
+        if "onchain_mvrv_z_score" in df.columns:
+            # < 0 = undervalued (bullish), > 0 = overvalued (bearish)
+            normalised = -np.tanh(df["onchain_mvrv_z_score"])
+            components.append(("mvrv", normalised, 0.30))
+
+        if "onchain_total_supply_change_7d" in df.columns:
+            # +1% week = сухой порох → bullish
+            normalised = np.tanh(
+                df["onchain_total_supply_change_7d"] * 100.0
+            )
+            components.append(("stable", normalised, 0.25))
+
+        if "onchain_dev_commits_change_4w" in df.columns:
+            # рост dev activity = bullish long-term
+            normalised = np.tanh(df["onchain_dev_commits_change_4w"])
+            components.append(("dev", normalised, 0.10))
+
+        if components:
+            weights = np.array([c[2] for c in components])
+            weights = weights / weights.sum()  # renormalise
+            stacked = pd.concat([c[1] for c in components], axis=1)
+            df["onchain_accumulation_score"] = (
+                stacked.mul(weights, axis=1).sum(axis=1, skipna=True)
+            )
+            df["onchain_regime_bullish"] = (
+                df["onchain_accumulation_score"] > 0.30
+            ).astype(int)
+            df["onchain_regime_bearish"] = (
+                df["onchain_accumulation_score"] < -0.30
+            ).astype(int)
+
+        return df
+
+    def create_cross_asset_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if df.empty:
+            return df
+
+        cross_cols = [c for c in df.columns if c.startswith("cross_")]
+        has_fng = "fear_greed_index" in df.columns
+        if not cross_cols and not has_fng:
+            return df
+
+        # 1. BTC dominance + regime flags
+        if "cross_btc_dominance" in df.columns:
+            btcd = df["cross_btc_dominance"]
+            df["cross_btc_dominance_change_24h"] = btcd.pct_change(
+                24, fill_method=None,
+            )
+            df["cross_btc_dominance_change_7d"] = btcd.pct_change(
+                7 * 24, fill_method=None,
+            )
+            # BTC Season: doma > 58% (ZenAlgo 2025–2026)
+            df["cross_btc_season"] = (btcd > 58.0).astype(int)
+            # Alt Season: doma < 45%
+            df["cross_alt_season"] = (btcd < 45.0).astype(int)
+
+        # 2. ETH/BTC ratio
+        if "cross_eth_btc_ratio" in df.columns:
+            ebr = df["cross_eth_btc_ratio"]
+            df["cross_eth_btc_ratio_change_24h"] = ebr.pct_change(
+                24, fill_method=None,
+            )
+            df["cross_eth_btc_ratio_change_7d"] = ebr.pct_change(
+                7 * 24, fill_method=None,
+            )
+
+        # 3. Traditional returns (SPX / DXY / Gold)
+        for src, label in (
+            ("cross_spx_price", "spx"),
+            ("cross_dxy_price", "dxy"),
+            ("cross_gold_price", "gold"),
+        ):
+            if src in df.columns:
+                s = df[src]
+                df[f"cross_{label}_return_24h"] = s.pct_change(
+                    24, fill_method=None,
+                )
+                df[f"cross_{label}_return_7d"] = s.pct_change(
+                    7 * 24, fill_method=None,
+                )
+
+        # 4. VIX signals
+        if "cross_vix_price" in df.columns:
+            vix = df["cross_vix_price"]
+            df["cross_vix_level"] = vix
+            df["cross_vix_change_24h"] = vix.pct_change(24, fill_method=None)
+            df["cross_vix_high_fear"] = (vix > 25.0).astype(int)
+            df["cross_vix_extreme_fear"] = (vix > 30.0).astype(int)
+            # 30d rolling z-score (с уважением chunk_id)
+            vix_mean = self._rolling_onchain(df, "cross_vix_price", 30 * 24, "mean")
+            vix_std = self._rolling_onchain(df, "cross_vix_price", 30 * 24, "std")
+            df["cross_vix_z_score_30d"] = (
+                (vix - vix_mean) / (vix_std.replace(0, np.nan))
+            )
+
+        # 5. US10Y yield
+        if "cross_us10y_yield" in df.columns:
+            y10 = df["cross_us10y_yield"]
+            df["cross_us10y_change_24h"] = y10.diff(24)  # процентные пункты
+            df["cross_us10y_change_7d"] = y10.diff(7 * 24)
+
+        # 6. Rolling корреляции pair vs SPX (20d, 60d)
+        # NB: корреляция pct-return'ов устойчивее, чем корреляция уровней.
+        if "close_price" in df.columns and "cross_spx_price" in df.columns:
+            pair_ret = df["close_price"].pct_change(fill_method=None)
+            spx_ret = df["cross_spx_price"].pct_change(fill_method=None)
+            win20 = 20 * 24
+            win60 = 60 * 24
+            df["cross_corr_pair_spx_20d"] = pair_ret.rolling(
+                win20, min_periods=win20 // 3,
+            ).corr(spx_ret)
+            df["cross_corr_pair_spx_60d"] = pair_ret.rolling(
+                win60, min_periods=win60 // 3,
+            ).corr(spx_ret)
+            df["cross_corr_breakaway_spx"] = (
+                df["cross_corr_pair_spx_20d"]
+                - df["cross_corr_pair_spx_60d"]
+            ).abs()
+
+        if "close_price" in df.columns and "cross_dxy_price" in df.columns:
+            pair_ret = df["close_price"].pct_change(fill_method=None)
+            dxy_ret = df["cross_dxy_price"].pct_change(fill_method=None)
+            df["cross_corr_pair_dxy_20d"] = pair_ret.rolling(
+                20 * 24, min_periods=(20 * 24) // 3,
+            ).corr(dxy_ret)
+
+        # 7. Fear & Greed
+        if has_fng:
+            fng = df["fear_greed_index"]
+            fng_mean = self._rolling_onchain(df, "fear_greed_index", 30 * 24, "mean")
+            fng_std = self._rolling_onchain(df, "fear_greed_index", 30 * 24, "std")
+            df["fear_greed_z_score"] = (
+                (fng - fng_mean) / (fng_std.replace(0, np.nan))
+            )
+            df["fear_greed_change_3d"] = fng.diff(3 * 24)
+            df["fear_greed_extreme_fear"] = (fng < 25).astype(int)
+            df["fear_greed_extreme_greed"] = (fng > 75).astype(int)
+
+        # 8. Composite risk-on / risk-off regime
+        # risk_on:   SPX ret > 0, DXY ret < 0, VIX level < 20
+        # risk_off:  SPX ret < 0, DXY ret > 0, VIX level > 25
+        # Флаги и continuous score в диапазоне [-1, +1].
+        components = []
+
+        if "cross_spx_return_24h" in df.columns:
+            components.append(
+                ("spx", np.tanh(df["cross_spx_return_24h"] * 50.0), 0.30)
+            )
+        if "cross_dxy_return_24h" in df.columns:
+            components.append(
+                ("dxy", -np.tanh(df["cross_dxy_return_24h"] * 100.0), 0.25)
+            )
+        if "cross_vix_level" in df.columns:
+            # VIX=15 нормален, VIX=25 уже страх → нормализуем относительно 20.
+            components.append(
+                ("vix", -np.tanh((df["cross_vix_level"] - 20.0) / 10.0), 0.30)
+            )
+        if "cross_gold_return_24h" in df.columns:
+            # Сильный рост gold = risk-off (safe haven)
+            components.append(
+                ("gold", -np.tanh(df["cross_gold_return_24h"] * 100.0), 0.15)
+            )
+
+        if components:
+            weights = np.array([c[2] for c in components])
+            weights = weights / weights.sum()
+            stacked = pd.concat([c[1] for c in components], axis=1)
+            df["cross_regime_score"] = (
+                stacked.mul(weights, axis=1).sum(axis=1, skipna=True)
+            )
+            df["cross_regime_risk_on"] = (
+                df["cross_regime_score"] > 0.30
+            ).astype(int)
+            df["cross_regime_risk_off"] = (
+                df["cross_regime_score"] < -0.30
+            ).astype(int)
+
+        return df
+
+    def create_liquidation_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if df.empty:
+            return df
+
+        liq_cols = [c for c in df.columns if c.startswith("liq_")]
+        if not liq_cols:
+            return df
+
+        vol_1h = df.get("liq_volume_usd_1h", pd.Series(np.nan, index=df.index))
+        count_1h = df.get("liq_count_1h", pd.Series(np.nan, index=df.index))
+        long_1h = df.get("liq_long_volume_usd_1h", pd.Series(np.nan, index=df.index))
+        short_1h = df.get("liq_short_volume_usd_1h", pd.Series(np.nan, index=df.index))
+        imb_1h = df.get("liq_imbalance_1h", pd.Series(np.nan, index=df.index))
+        max_single = df.get("liq_max_single_usd_1h", pd.Series(np.nan, index=df.index))
+
+        # 1. Volume dynamics (chunk-aware rolling)
+        if "liq_volume_usd_1h" in df.columns:
+            df["liq_volume_usd_1h_filled"] = vol_1h.fillna(0.0)
+            df["liq_volume_usd_24h"] = self._rolling_onchain(
+                df, "liq_volume_usd_1h_filled", 24, "sum",
+            )
+            df["liq_volume_usd_ma_7d"] = self._rolling_onchain(
+                df, "liq_volume_usd_1h_filled", 7 * 24, "mean",
+            )
+            vol_std_7d = self._rolling_onchain(
+                df, "liq_volume_usd_1h_filled", 7 * 24, "std",
+            )
+            df["liq_volume_z_score_7d"] = (
+                (df["liq_volume_usd_1h_filled"] - df["liq_volume_usd_ma_7d"])
+                / vol_std_7d.replace(0, np.nan)
+            )
+            # Spike: > 3× 7d MA (Smart Money API-style cascade building).
+            # Важно: во время warm-up MA = NaN — тогда spike=0, не True, чтобы
+            # не зажигать алерт на первых 7 днях истории.
+            ma7 = df["liq_volume_usd_ma_7d"]
+            df["liq_volume_spike"] = (
+                (df["liq_volume_usd_1h_filled"] > ma7 * 3.0)
+                & ma7.notna()
+            ).astype(int)
+
+        # 2. Imbalance derivatives
+        if (
+            "liq_long_volume_usd_1h" in df.columns
+            and "liq_short_volume_usd_1h" in df.columns
+        ):
+            long_f = long_1h.fillna(0.0)
+            short_f = short_1h.fillna(0.0)
+            # 24h агрегированный imbalance (без чувствительности к нулевым часам)
+            long_24h = self._rolling_onchain_raw(long_f, df, 24, "sum")
+            short_24h = self._rolling_onchain_raw(short_f, df, 24, "sum")
+            total_24h = (long_24h + short_24h).replace(0, np.nan)
+            df["liq_imbalance_24h"] = (long_24h - short_24h) / total_24h
+
+        if "liq_imbalance_1h" in df.columns:
+            df["liq_imbalance_ma_6h"] = self._rolling_onchain(
+                df, "liq_imbalance_1h", 6, "mean",
+            )
+            # Directional dominance flags (1h уровень)
+            df["liq_long_dominance"] = (imb_1h > 0.50).astype(int)
+            df["liq_short_dominance"] = (imb_1h < -0.50).astype(int)
+
+        # 3. Velocity / acceleration
+        if "liq_count_1h" in df.columns:
+            cnt = count_1h.fillna(0.0)
+            df["liq_velocity_1h"] = cnt.diff(1)
+            df["liq_acceleration_1h"] = df["liq_velocity_1h"].diff(1)
+
+        # 4. Whale markers
+        if "liq_volume_usd_1h" in df.columns and "liq_count_1h" in df.columns:
+            vol_f = vol_1h.fillna(0.0)
+            cnt_f = count_1h.fillna(0.0)
+            df["liq_avg_size_usd_1h"] = np.where(
+                cnt_f > 0, vol_f / cnt_f.replace(0, np.nan), 0.0,
+            )
+
+        if (
+            "liq_max_single_usd_1h" in df.columns
+            and "liq_volume_usd_1h" in df.columns
+        ):
+            vol_safe = vol_1h.replace(0, np.nan)
+            df["liq_whale_share_1h"] = (max_single / vol_safe).fillna(0.0)
+            df["liq_whale_event_1h"] = (max_single.fillna(0.0) > 1_000_000).astype(int)
+
+        # 5. Relative significance (liq vs рыночный объём, если есть `volume`)
+        if "liq_volume_usd_1h" in df.columns and "volume" in df.columns:
+            price = df.get("close_price", pd.Series(np.nan, index=df.index))
+            market_usd = df["volume"] * price
+            market_usd = market_usd.replace(0, np.nan)
+            df["liq_to_market_volume_ratio"] = (
+                vol_1h.fillna(0.0) / market_usd
+            )
+
+        # 6. Composite cascade risk score ∈ [0, 1]
+        # Комбинация (все нормализованы в [0,1] через tanh):
+        #   z-score volume (vs 7d)  — 0.35
+        #   velocity (vs 24h mean)  — 0.25
+        #   abs(imbalance_1h)       — 0.25
+        #   whale_event_1h          — 0.15
+        components = []
+        if "liq_volume_z_score_7d" in df.columns:
+            # z>0 → fuel; z<0 → спокойно. clip>=0 чтобы отрицательный z не
+            # давал "негативный риск" (это же не safety, это calm — NaN/0 ok).
+            z = df["liq_volume_z_score_7d"].clip(lower=0)
+            components.append(("z", np.tanh(z / 2.0), 0.35))
+
+        if "liq_velocity_1h" in df.columns:
+            # Нормализуем velocity относительно 24h rolling std.
+            vel_std = self._rolling_onchain(df, "liq_velocity_1h", 24, "std")
+            vel_norm = df["liq_velocity_1h"].clip(lower=0) / vel_std.replace(0, np.nan)
+            components.append(("vel", np.tanh(vel_norm.fillna(0.0) / 2.0), 0.25))
+
+        if "liq_imbalance_1h" in df.columns:
+            # Сильный перекос в любую сторону = directional cascade fuel.
+            components.append(("imb", imb_1h.abs().fillna(0.0), 0.25))
+
+        if "liq_whale_event_1h" in df.columns:
+            components.append((
+                "whale",
+                df["liq_whale_event_1h"].astype(float),
+                0.15,
+            ))
+
+        if components:
+            weights = np.array([c[2] for c in components])
+            weights = weights / weights.sum()
+            stacked = pd.concat([c[1] for c in components], axis=1)
+            df["liq_cascade_risk_score"] = (
+                stacked.mul(weights, axis=1).sum(axis=1, skipna=True)
+            ).clip(0.0, 1.0)
+            df["liq_cascade_warning"] = (
+                df["liq_cascade_risk_score"] > 0.50
+            ).astype(int)
+            df["liq_cascade_critical"] = (
+                df["liq_cascade_risk_score"] > 0.75
+            ).astype(int)
+
+        # 7. Directional squeeze (after cascade score — он не зависит от squeeze)
+        if (
+            "liq_imbalance_1h" in df.columns
+            and "liq_velocity_1h" in df.columns
+        ):
+            vel = df["liq_velocity_1h"].fillna(0.0)
+            df["liq_long_squeeze_active"] = (
+                (imb_1h > 0.50) & (vel > 0)
+            ).astype(int)
+            df["liq_short_squeeze_active"] = (
+                (imb_1h < -0.50) & (vel > 0)
+            ).astype(int)
+
+        # Уборка временной колонки _filled (не должна уходить в X).
+        df.drop(columns=["liq_volume_usd_1h_filled"], errors="ignore", inplace=True)
+
+        return df
+
+    def _rolling_onchain_raw(
+        self,
+        series: pd.Series,
+        df: pd.DataFrame,
+        window: int,
+        agg: str,
+    ) -> pd.Series:
+        """
+        Rolling-агрегация готовой Series (без чтения колонки по имени).
+        Нужно когда промежуточный ряд (например fillna(0)) не лежит в df.
+        """
+        # Используем временную колонку, чтобы переиспользовать логику.
+        tmp_name = "__rolling_tmp__"
+        df[tmp_name] = series.values
+        try:
+            out = self._rolling_onchain(df, tmp_name, window, agg)
+        finally:
+            df.drop(columns=[tmp_name], errors="ignore", inplace=True)
+        return out
+
+    def create_orderbook_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if df.empty:
+            return df
+
+        ob_cols = [c for c in df.columns if c.startswith("ob_")]
+        if not ob_cols:
+            return df
+
+        # 1. Spread dynamics
+        if "ob_spread_bps" in df.columns:
+            sp = df["ob_spread_bps"]
+            df["ob_spread_bps_ma_24h"] = self._rolling_onchain(
+                df, "ob_spread_bps", 24, "mean",
+            )
+            sp_std = self._rolling_onchain(df, "ob_spread_bps", 24, "std")
+            df["ob_spread_bps_z_score_24h"] = (
+                (sp - df["ob_spread_bps_ma_24h"])
+                / sp_std.replace(0, np.nan)
+            )
+            df["ob_spread_bps_high"] = (sp > 5.0).astype(int)
+
+        # 2. Imbalance derivatives (делаем для top1/5/10 если есть)
+        for level in (1, 5, 10):
+            col = f"ob_imbalance_top{level}"
+            if col not in df.columns:
+                continue
+            s = df[col]
+            df[f"{col}_ma_6h"] = self._rolling_onchain(df, col, 6, "mean")
+            df[f"{col}_velocity"] = s.diff(1)
+            df[f"{col}_extreme_bid"] = (s > 0.30).astype(int)
+            df[f"{col}_extreme_ask"] = (s < -0.30).astype(int)
+            # Sign-flip в imbalance (полезно как microstructure event flag).
+            prev = s.shift(1)
+            df[f"{col}_sign_flip"] = (
+                ((s > 0) & (prev < 0)) | ((s < 0) & (prev > 0))
+            ).astype(int)
+
+        # 3. Microprice bias
+        if "ob_microprice_bias" in df.columns:
+            mp = df["ob_microprice_bias"]
+            df["ob_microprice_bias_ma_6h"] = self._rolling_onchain(
+                df, "ob_microprice_bias", 6, "mean",
+            )
+            mp_mean = self._rolling_onchain(df, "ob_microprice_bias", 24, "mean")
+            mp_std = self._rolling_onchain(df, "ob_microprice_bias", 24, "std")
+            df["ob_microprice_bias_z_score_24h"] = (
+                (mp - mp_mean) / mp_std.replace(0, np.nan)
+            )
+
+        # 4. Depth dynamics
+        has_bid = "ob_total_bid_depth" in df.columns
+        has_ask = "ob_total_ask_depth" in df.columns
+        if has_bid and has_ask:
+            bid_d = df["ob_total_bid_depth"].fillna(0.0)
+            ask_d = df["ob_total_ask_depth"].fillna(0.0)
+            total_d = bid_d + ask_d
+            df["ob_total_depth"] = total_d
+            df["ob_total_depth_change_1h"] = total_d.pct_change(
+                1, fill_method=None,
+            )
+            df["ob_total_depth_change_24h"] = total_d.pct_change(
+                24, fill_method=None,
+            )
+            # 6h rolling pct — "draining" если упало > 20% за 6 часов
+            depth_change_6h = total_d.pct_change(6, fill_method=None)
+            df["ob_depth_draining"] = (depth_change_6h < -0.20).astype(int)
+
+            # 5. Depth imbalance total
+            total_safe = total_d.replace(0, np.nan)
+            df["ob_depth_imbalance_total"] = (
+                (bid_d - ask_d) / total_safe
+            )
+
+        # 6. Wall detection (max_single vs avg level size, depth=50)
+        DEPTH_LEVELS = 50.0
+        WALL_MULT = 5.0
+        if has_bid and "ob_max_single_bid" in df.columns:
+            avg_bid_level = df["ob_total_bid_depth"] / DEPTH_LEVELS
+            df["ob_wall_bid"] = (
+                df["ob_max_single_bid"]
+                > (avg_bid_level.replace(0, np.nan) * WALL_MULT)
+            ).fillna(False).astype(int)
+        if has_ask and "ob_max_single_ask" in df.columns:
+            avg_ask_level = df["ob_total_ask_depth"] / DEPTH_LEVELS
+            df["ob_wall_ask"] = (
+                df["ob_max_single_ask"]
+                > (avg_ask_level.replace(0, np.nan) * WALL_MULT)
+            ).fillna(False).astype(int)
+
+        # 7. Composite pressure score ∈ [-1, +1]
+        # Веса из Delphi Alpha IC table: imbalance_top1 (IC 0.065) > microprice
+        # (0.061) > imbalance_top5 (0.058) > imbalance_top10 (0.052).
+        components = []
+        if "ob_imbalance_top1" in df.columns:
+            components.append(("imb1", df["ob_imbalance_top1"].clip(-1, 1), 0.30))
+        if "ob_microprice_bias" in df.columns:
+            # microprice_bias в долях цены, ×100 чтобы попасть в "ощущаемую" шкалу
+            components.append((
+                "mp",
+                np.tanh(df["ob_microprice_bias"] * 100.0),
+                0.28,
+            ))
+        if "ob_imbalance_top5" in df.columns:
+            components.append(("imb5", df["ob_imbalance_top5"].clip(-1, 1), 0.22))
+        if "ob_imbalance_top10" in df.columns:
+            components.append(("imb10", df["ob_imbalance_top10"].clip(-1, 1), 0.12))
+        if "ob_depth_imbalance_total" in df.columns:
+            components.append((
+                "depth_imb",
+                df["ob_depth_imbalance_total"].clip(-1, 1),
+                0.08,
+            ))
+
+        if components:
+            weights = np.array([c[2] for c in components])
+            weights = weights / weights.sum()
+            stacked = pd.concat([c[1] for c in components], axis=1)
+            df["ob_pressure_score"] = (
+                stacked.mul(weights, axis=1).sum(axis=1, skipna=True)
+            )
+            df["ob_bullish_pressure"] = (
+                df["ob_pressure_score"] > 0.30
+            ).astype(int)
+            df["ob_bearish_pressure"] = (
+                df["ob_pressure_score"] < -0.30
+            ).astype(int)
+
+        return df
+
+    def create_sentiment_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if df.empty:
+            return df
+
+        sent_score_cols = [
+            c for c in df.columns
+            if c.startswith("sentiment_") and c.endswith("_score")
+        ]
+        has_news_count = "news_count_1h" in df.columns
+        if not sent_score_cols and not has_news_count:
+            return df
+
+        # 1. Per-source derivatives
+        # Веса для aggregate — из Фазы 2.1d плана. Неизвестным источникам
+        # даём дефолт 0.15, чтобы они вносили вклад, но не доминировали.
+        DEFAULT_WEIGHTS = {
+            "news": 0.35,
+            "lunarcrush": 0.25,
+            "reddit": 0.20,
+            "twitter": 0.20,
+        }
+
+        component_series = []
+        component_weights = []
+        sources_counted = []
+
+        for score_col in sent_score_cols:
+            # "sentiment_lunarcrush_score" → "lunarcrush"
+            source = score_col[len("sentiment_"):-len("_score")]
+            s = df[score_col]
+
+            # 24h rolling z-score
+            mean_24 = self._rolling_onchain(df, score_col, 24, "mean")
+            std_24 = self._rolling_onchain(df, score_col, 24, "std")
+            df[f"sentiment_{source}_z_score_24h"] = (
+                (s - mean_24) / std_24.replace(0, np.nan)
+            )
+
+            # Velocity (6h momentum)
+            df[f"sentiment_{source}_velocity_6h"] = s.diff(6)
+
+            # Extreme flags (SentimentData.sentiment_score ∈ [-1, +1])
+            df[f"sentiment_{source}_extreme_pos"] = (s > 0.60).astype(int)
+            df[f"sentiment_{source}_extreme_neg"] = (s < -0.60).astype(int)
+
+            # Для aggregate: берём исходный score (не z).
+            w = DEFAULT_WEIGHTS.get(source, 0.15)
+            component_series.append(s)
+            component_weights.append(w)
+            sources_counted.append(source)
+
+        # 2. Aggregate sentiment (weighted среднее по НЕ-NaN sources)
+        if component_series:
+            stacked = pd.concat(component_series, axis=1)
+            stacked.columns = sources_counted
+            weights = np.array(component_weights, dtype=float)
+
+            # Маска где значение не NaN (per-row, per-source)
+            mask = stacked.notna().to_numpy().astype(float)
+            weighted_sum = np.nansum(
+                stacked.to_numpy() * weights[np.newaxis, :], axis=1
+            )
+            weight_sum = mask @ weights
+            with np.errstate(invalid="ignore", divide="ignore"):
+                aggregate = np.where(
+                    weight_sum > 0,
+                    weighted_sum / np.where(weight_sum > 0, weight_sum, 1.0),
+                    np.nan,
+                )
+            df["sentiment_aggregate_score"] = aggregate
+            df["sentiment_sources_count"] = stacked.notna().sum(axis=1).astype(int)
+
+            # z-score 24h для aggregate (chunk-aware)
+            agg_mean = self._rolling_onchain(df, "sentiment_aggregate_score", 24, "mean")
+            agg_std = self._rolling_onchain(df, "sentiment_aggregate_score", 24, "std")
+            df["sentiment_aggregate_z_score"] = (
+                (df["sentiment_aggregate_score"] - agg_mean)
+                / agg_std.replace(0, np.nan)
+            )
+
+        # 3. News volume features
+        if has_news_count:
+            nc = df["news_count_1h"].fillna(0.0)
+            df["news_count_24h"] = self._rolling_onchain(
+                df, "news_count_1h", 24, "sum",
+            )
+            df["news_count_24h_ma_7d"] = self._rolling_onchain(
+                df, "news_count_24h", 7 * 24, "mean",
+            )
+            df["news_velocity_6h"] = nc.diff(6)
+
+            # Spike: 24h count > 2× средняя за 7d
+            ma = df["news_count_24h_ma_7d"].replace(0, np.nan)
+            df["news_volume_spike"] = (
+                (df["news_count_24h"] / ma) > 2.0
+            ).astype(int)
+
+        # 4. Price-sentiment divergence (только если есть aggregate и price)
+        if (
+            "sentiment_aggregate_score" in df.columns
+            and "close_price" in df.columns
+        ):
+            price_chg_24 = df["close_price"].pct_change(24, fill_method=None)
+            sent_chg_24 = df["sentiment_aggregate_score"].diff(24)
+            # Расхождение: цена растёт, sentiment падает (или наоборот)
+            df["sentiment_price_divergence_24h"] = (
+                ((price_chg_24 > 0) & (sent_chg_24 < 0))
+                | ((price_chg_24 < 0) & (sent_chg_24 > 0))
+            ).astype(int)
+
+        # 5. Composite regime
+        if "sentiment_aggregate_score" in df.columns:
+            agg = df["sentiment_aggregate_score"]
+            divergence = df.get(
+                "sentiment_price_divergence_24h",
+                pd.Series(0, index=df.index),
+            )
+            df["sentiment_regime_bullish"] = (
+                (agg > 0.30) & (divergence == 0)
+            ).astype(int)
+            df["sentiment_regime_bearish"] = (
+                (agg < -0.30) & (divergence == 0)
+            ).astype(int)
+
+        return df
+
     def create_interaction_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
 
@@ -589,6 +1332,21 @@ class FeatureEngineer:
         df = self.create_normalized_features(df)
         logger.info("✅ Созданы нормализованные признаки")
         
+        df = self.create_onchain_features(df)
+        logger.info("✅ Созданы on-chain признаки")
+
+        df = self.create_cross_asset_features(df)
+        logger.info("✅ Созданы cross-asset признаки")
+
+        df = self.create_liquidation_features(df)
+        logger.info("✅ Созданы liquidation признаки")
+
+        df = self.create_orderbook_features(df)
+        logger.info("✅ Созданы orderbook признаки")
+
+        df = self.create_sentiment_features(df)
+        logger.info("✅ Созданы sentiment признаки")
+
         df = self.create_interaction_features(df)
         logger.info("✅ Созданы базовые взаимодействующие признаки")
         
