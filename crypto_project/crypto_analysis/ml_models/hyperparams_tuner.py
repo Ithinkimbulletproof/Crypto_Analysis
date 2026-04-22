@@ -73,15 +73,28 @@ def load_best_params(filename):
 
 def load_and_preprocess_data_by_currency():
     """
-    Загрузить данные для обучения по всем доступным валютам.
-    Список валют — объединение CRYPTOPAIRS и SIGNAL_PAIRS без повторов
-    (если пара есть в обеих переменных, учитывается один раз).
+    Загрузить данные для обучения по валютам сигнальной стратегии.
+
+    Источник списка валют — приоритет SIGNAL_PAIRS с fallback на CRYPTOPAIRS,
+    если SIGNAL_PAIRS пуст. Это даёт чистое разделение:
+      * CRYPTOPAIRS — что собирают коллекторы (все 21 пара, history не теряется)
+      * SIGNAL_PAIRS — на чём учим модели / торгуем сигналкой (на dev 3 — BTC/ETH/SOL)
+
+    Расширение обучения на все CRYPTOPAIRS = достаточно скопировать CRYPTOPAIRS
+    в SIGNAL_PAIRS в `.env` (предусмотрено после Фазы 6.0 paper trading).
     """
     data_by_currency = {}
 
     from django.conf import settings as django_settings
-    allowed_series = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
-    allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE) | django_settings.SIGNAL_PAIRS_UNDERSCORE
+
+    signal_series = set(django_settings.SIGNAL_PAIRS)
+    signal_underscore = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+    if signal_series:
+        allowed_series = signal_series
+        allowed_underscore = signal_underscore
+    else:
+        allowed_series = set(django_settings.CRYPTOPAIRS)
+        allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
     for filename in os.listdir(DATA_DIR):
         if filename.startswith("processed_data_") and filename.endswith(".csv"):
