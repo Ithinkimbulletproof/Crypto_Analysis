@@ -77,6 +77,20 @@ FRESHNESS_MIN = {
     "RetrainEvent":              None,
 }
 
+# Коллекторы, у которых известны легитимные причины пустого/редкого потока.
+# Их STALE/WARN не должен попадать в общий summary как проблема, но колонка
+# `Fresh` всё равно покажет реальный статус.
+TOLERATED_STALE = {
+    # Binance Futures WS блокирует наш IP (region restriction). Bybit liquidations
+    # — primary источник, Binance даёт cross-exchange сигнал когда работает.
+    # Подтверждено пробой: даже btcusdt@aggTrade пуст за 15s (см. _ws_probe.py).
+    "BinanceLiquidationData",
+}
+
+# Поля, в которых timestamp указывает на БУДУЩИЙ момент (next funding /
+# next sentiment slot). Для них отрицательный Age — норма, не STALE.
+FUTURE_TS_FIELDS = {"funding_time"}
+
 # Таргеты на 07.07.2026 (см. раздел про прогресс в плане / чате).
 # Прочерк — таблица не целевая или зависит от волатильности / регистровых событий.
 TARGET_2026_07_07 = {
@@ -216,14 +230,20 @@ def main() -> int:
         else:
             age_min = None
 
+        # Если timestamp смотрит в будущее (next funding cycle и т.п.),
+        # это легитимно — коллектор предсказывает следующий слот.
+        # Для freshness считаем "только что записанным".
+        is_future_ts = ts in FUTURE_TS_FIELDS or (age_min is not None and age_min < 0)
+        age_for_check = max(age_min, 0) if age_min is not None else None
+
         limit = FRESHNESS_MIN.get(name, "skip")
         if limit == "skip" or limit is None or ts is None:
             freshness = "—"
-        elif age_min is None:
+        elif age_for_check is None:
             freshness = "EMPTY"
-        elif age_min <= limit:
+        elif age_for_check <= limit:
             freshness = "OK"
-        elif age_min <= limit * 2:
+        elif age_for_check <= limit * 2:
             freshness = "WARN"
         else:
             freshness = "STALE"
@@ -267,7 +287,14 @@ def main() -> int:
     for r in rows:
         last_s = (r["last"].strftime("%Y-%m-%d %H:%M")
                   if hasattr(r["last"], "strftime") else "-")
-        age_s = (f"{r['age_min']:.0f}m" if r["age_min"] is not None else "-")
+        # Отрицательный age = timestamp в будущем (next funding и т.п.)
+        # Показываем как "in Xm" вместо "-Xm" — никого не пугает.
+        if r["age_min"] is None:
+            age_s = "-"
+        elif r["age_min"] < -1:
+            age_s = f"in{abs(r['age_min']):.0f}m"
+        else:
+            age_s = f"{max(r['age_min'], 0):.0f}m"
         delta_s = (f"{r['delta']:+d}" if r["delta"] is not None else "-")
         target_s = (f"{r['target']:,}" if r["target"] else "—")
         print(
@@ -344,8 +371,13 @@ def main() -> int:
     print(f"  Дней до таргет-даты ({target_date}): {days_to_target}")
 
     lag_tables = [r["name"] for r in rows if r["on_track"] == "LAG"]
-    stale_tables = [r["name"] for r in rows if r["freshness"] in ("STALE", "WARN")]
+    stale_tables = [r["name"] for r in rows
+                    if r["freshness"] in ("STALE", "WARN")
+                    and r["name"] not in TOLERATED_STALE]
     empty_tables = [r["name"] for r in rows if r["freshness"] == "EMPTY"]
+    tolerated_seen = [r["name"] for r in rows
+                      if r["freshness"] in ("STALE", "WARN")
+                      and r["name"] in TOLERATED_STALE]
 
     if not (lag_tables or stale_tables or empty_tables):
         print("  Всё в норме: свежесть OK, прирост идёт по таргету.")
@@ -356,6 +388,14 @@ def main() -> int:
             print(f"  LAG (отстают от таргета): {lag_tables}")
         if empty_tables:
             print(f"  EMPTY: {empty_tables}")
+
+    if tolerated_seen:
+        print(f"  IGNORED STALE (известные ограничения): {tolerated_seen}")
+        if "BinanceLiquidationData" in tolerated_seen:
+            print("    BinanceLiquidationData: Binance Futures WS блокирует "
+                  "наш IP (region). Primary источник ликвидаций — Bybit, "
+                  "он пишет нормально. Проверить вручную: "
+                  "python _ws_probe.py")
 
     print()
     return 0

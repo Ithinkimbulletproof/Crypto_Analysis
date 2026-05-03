@@ -25,10 +25,13 @@ logger = logging.getLogger("news_collector")
 
 RSS_SOURCES = {
     "cointelegraph": "https://cointelegraph.com/rss",
-    "cryptoslate": "https://cryptoslate.com/feed/",
-    "decrypt": "https://decrypt.co/feed",
-    "bitcoinmag": "https://bitcoinmagazine.com/feed",
-    "theblock": "https://www.theblock.co/rss.xml",
+    "cryptoslate":   "https://cryptoslate.com/feed/",
+    "decrypt":       "https://decrypt.co/feed",
+    "bitcoinmag":    "https://bitcoinmagazine.com/feed",
+    # TheBlock убран: фид отдаёт 403 для нашего User-Agent / IP с 04.2026.
+    # Альтернативы — public RSS, free tier.
+    "newsbtc":       "https://www.newsbtc.com/feed/",
+    "cryptopotato":  "https://cryptopotato.com/feed/",
 }
 
 # Keywords matched case-insensitively (full names + unambiguous short tickers).

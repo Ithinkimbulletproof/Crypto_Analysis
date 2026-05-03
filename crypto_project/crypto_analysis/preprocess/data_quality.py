@@ -408,8 +408,25 @@ class DataQualityValidator:
 
     @staticmethod
     def persist_events(results: ValidationResult | Iterable[ValidationResult]) -> int:
+        """
+        Сохранить события в DataQualityEvent с дедупликацией.
+
+        Дедуп: считаем "тем же событием" совпадение по
+        (event_type, source_table, symbol, timestamp, severity).
+        На модели нет unique_together — нельзя ставить ретроспективно без
+        миграции (потенциально много дубликатов уже в БД), поэтому
+        дедупим в коде. Это решает кейс "запустил check_data_quality
+        дважды подряд → каждый outlier удвоился".
+
+        details намеренно НЕ участвует в ключе: один и тот же
+        outlier_volume бар может быть переоценён (recalculated z-score
+        чуть отличается из-за rolling window), но это всё ещё одно
+        и то же событие. Severity в ключе — на случай, когда повторный
+        прогон поднял severity с warning до critical (расширение окна).
+        """
         from crypto_analysis.models import DataQualityEvent
         from django.db import close_old_connections
+        from django.db.models import Q
 
         if isinstance(results, ValidationResult):
             results = [results]
@@ -423,8 +440,26 @@ class DataQualityValidator:
         if not all_events:
             return 0
 
-        objs = [
-            DataQualityEvent(
+        # Загружаем существующие ключи одним запросом по диапазону timestamp,
+        # чтобы не дёргать БД по N раз. Берём ±1 день вокруг событий.
+        ts_values = [e["timestamp"] for e in all_events]
+        ts_min, ts_max = min(ts_values), max(ts_values)
+        existing = set(
+            DataQualityEvent.objects
+            .filter(timestamp__gte=ts_min - timedelta(days=1),
+                    timestamp__lte=ts_max + timedelta(days=1))
+            .values_list("event_type", "source_table", "symbol",
+                         "timestamp", "severity")
+        )
+
+        new_objs: list = []
+        for e in all_events:
+            key = (e["event_type"], e["source_table"], e["symbol"],
+                   e["timestamp"], e["severity"])
+            if key in existing:
+                continue
+            existing.add(key)
+            new_objs.append(DataQualityEvent(
                 event_type   = e["event_type"],
                 severity     = e["severity"],
                 symbol       = e["symbol"],
@@ -432,11 +467,13 @@ class DataQualityValidator:
                 timestamp    = e["timestamp"],
                 details      = e["details"],
                 blocks_training = e["blocks_training"],
-            )
-            for e in all_events
-        ]
-        DataQualityEvent.objects.bulk_create(objs, ignore_conflicts=True)
-        return len(objs)
+            ))
+
+        if not new_objs:
+            return 0
+
+        DataQualityEvent.objects.bulk_create(new_objs, ignore_conflicts=True)
+        return len(new_objs)
 
 
 def compute_quality_score(
