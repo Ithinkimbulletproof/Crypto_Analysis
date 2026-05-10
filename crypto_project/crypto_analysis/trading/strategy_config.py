@@ -68,6 +68,50 @@ FUNDING_RATE_DEFAULT = 0.0001
 FUNDING_INTERVAL_HOURS = 8
 
 # =====================================================================
+# Funding Cycle Alignment — AVOIDANCE-only (Фаза 2.3)
+# =====================================================================
+# Правило: если ML-сигнал пришёл в окне -FUNDING_AVOIDANCE_WINDOW_MIN
+# минут до ближайшего 8h cutoff (00:00 / 08:00 / 16:00 UTC) И funding
+# на нашей стороне невыгодный (LONG при positive funding / SHORT при
+# negative) — откладываем вход до +FUNDING_AVOIDANCE_RESUME_DELAY_MIN
+# минут после cutoff. Это avoidance, не carry-trade.
+#
+# Источник истины: trading/funding_timer.py::FundingCycleManager.
+# =====================================================================
+FUNDING_AVOIDANCE_WINDOW_MIN = 15   # окно проверки funding sign перед cutoff
+FUNDING_AVOIDANCE_RESUME_DELAY_MIN = 1  # сдвиг входа после cutoff
+
+# =====================================================================
+# Funding Farming Lockout — НАВСЕГДА на VIP 0 (Фаза 2.3)
+# =====================================================================
+# При Bybit VIP 0 round-trip 0.075%+ делает любой "сбор" funding
+# заведомо отрицательным (см. блок в плане Фаза 2.3). Любая функция
+# с префиксом 'capture_funding' / 'farm_funding' / 'collect_funding'
+# ЗАПРЕЩЕНА в коде trading/*. Проверяется тестом
+# tests/test_no_funding_farming.py.
+#
+# Разблокировать ТОЛЬКО при VIP 3+ (≥$10M 30d volume) или native
+# maker-rebate, и только через ручной bump флага + git blame.
+# =====================================================================
+FUNDING_FARMING_ENABLED = False
+FUNDING_FARMING_MIN_VIP_TIER = 3
+
+# =====================================================================
+# Funding Carry Boost — выключен на VIP 0 (Фаза 2.2 / 2.3)
+# =====================================================================
+# Контролирует поведение `funding_adjuster.funding_confidence_modifier`:
+#   * False (default, VIP 0-safe): только penalty crowded-стороне
+#     (longs crowded → confidence LONG × 0.85). Противоположная
+#     сторона множитель НЕ получает (× 1.0). Это убирает скрытый
+#     funding-farming bias — boost SHORT при positive funding на VIP 0
+#     фактически толкает в минусовый carry-trade.
+#   * True (VIP 3+ или native maker rebate): symmetric boost
+#     противоположной стороне × 1.10 (real carry edge + squeeze fuel).
+# Включать одновременно с FUNDING_FARMING_ENABLED=True.
+# =====================================================================
+FUNDING_CARRY_BOOST_ENABLED = _env_bool("FUNDING_CARRY_BOOST_ENABLED", False)
+
+# =====================================================================
 # Размер позиции и портфельные ограничения
 # =====================================================================
 POSITION_SIZE_PCT = 0.08   # 8% баланса на ордер

@@ -833,6 +833,102 @@ class FeatureEngineer:
 
         return df
 
+    # ────────────────────────────────────────────────────────────────
+    # Фаза 2.2: Funding rate as ML signal + cost projection
+    # ────────────────────────────────────────────────────────────────
+    def create_funding_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Phase 2.2-specific funding features layered on top of базовых
+        (`funding_rate_abs`, `_ma8`, `_zscore` 8h, `_extreme_pos/neg`,
+        `funding_oi_interaction`, `funding_crowd_signal`), которые уже
+        создаются `create_derivatives_features`. Здесь добавляем:
+
+          * `funding_rate_direction` — sign ∈ {-1, 0, +1}
+          * `funding_rate_z_score_7d` — chunk-aware 168h rolling z-score
+            (правильная extreme-detection vs 8h zscore из базы)
+          * `funding_rate_streak` — signed consecutive same-direction
+            count, сбрасывается на sign-flip И на chunk_id boundary
+            (отключение ПК → не тащим streak через gap)
+          * `funding_expected_cost_24h` / `_36h` — projected cost
+            для 24h-горизонта и max-holding (36 баров) в decimal-pct.
+            Используется в `adjust_tp_for_funding` (Phase 2.2 part B).
+          * `funding_crowding_long` / `_short` — refined contrarian
+            flags при extreme funding (>+0.01% / <-0.01% per 8h)
+          * `funding_payment_imminent` — флаг hour ∈ {0, 8, 16} UTC
+            (Bybit funding cutoffs). Используется в Phase 2.3 для
+            avoidance-логики; здесь публикуем как фичу.
+          * `funding_signal_score` ∈ [-1, +1] — композитный contrarian
+            signal: extreme positive funding → score < 0 (longs
+            переполнены, short side getting fuel), extreme negative →
+            score > 0. Магнитуда tanh(|funding| * 200).
+
+        ❌ ЯВНО НЕ создаём `funding_carry_edge` — при VIP 0 carry-trade
+        бесполезен и заведомо отрицателен (см. Phase 2.3 decision).
+        Если когда-то VIP 3+ — добавим отдельно.
+
+        Если `funding_rate` отсутствует — no-op, backward-compat.
+        """
+        df = df.copy()
+        if df.empty or "funding_rate" not in df.columns:
+            return df
+
+        fr = df["funding_rate"]
+
+        # 1. Direction sign (-1, 0, +1) — отдельная фича для модели.
+        df["funding_rate_direction"] = np.sign(fr.fillna(0)).astype(int)
+
+        # 2. Proper 7d z-score (chunk-aware), вместо 8h из базы.
+        ma_7d = self._rolling_onchain(df, "funding_rate", 168, "mean")
+        std_7d = self._rolling_onchain(df, "funding_rate", 168, "std")
+        df["funding_rate_z_score_7d"] = (
+            (fr - ma_7d) / std_7d.replace(0, np.nan)
+        )
+
+        # 3. Streak (signed, resets on sign change + chunk + series boundary).
+        sign = np.sign(fr.fillna(0)).astype(int)
+        sign_change = (sign != sign.shift(1)).astype(int)
+        if "chunk_id" in df.columns:
+            chunk_change = (
+                df["chunk_id"] != df["chunk_id"].shift(1)
+            ).astype(int)
+            sign_change = (sign_change | chunk_change).astype(int)
+        if "series" in df.columns and df["series"].nunique() > 1:
+            series_change = (
+                df["series"] != df["series"].shift(1)
+            ).astype(int)
+            sign_change = (sign_change | series_change).astype(int)
+        group_id = sign_change.cumsum()
+        streak_abs = df.groupby(group_id).cumcount() + 1
+        df["funding_rate_streak"] = streak_abs.astype(int) * sign
+
+        # 4. Expected cost projections (decimal pct).
+        # funding_rate уже decimal (0.0001 = 0.01% per 8h cycle).
+        df["funding_expected_cost_24h"] = fr * (24.0 / 8.0)   # 3 платежа
+        df["funding_expected_cost_36h"] = fr * (36.0 / 8.0)   # 4.5 платежа
+
+        # 5. Refined contrarian crowding flags (extreme = >0.01% per 8h).
+        df["funding_crowding_long"] = (fr > 0.0001).astype(int)
+        df["funding_crowding_short"] = (fr < -0.0001).astype(int)
+
+        # 6. Payment-imminent flag (Bybit cutoffs at 00/08/16 UTC).
+        if "date" in df.columns:
+            try:
+                hour = pd.to_datetime(df["date"], utc=True).dt.hour
+                df["funding_payment_imminent"] = (
+                    hour.isin([0, 8, 16])
+                ).astype(int)
+            except Exception:
+                pass
+
+        # 7. Composite contrarian-aware signal score ∈ [-1, +1].
+        # Положительный funding = longs платят shorts → score < 0
+        # (long-сигналы ослаблены, short-сигналы усилены).
+        df["funding_signal_score"] = (
+            -np.tanh(fr.fillna(0) * 200)
+        ).clip(-1.0, 1.0)
+
+        return df
+
     def create_liquidation_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         if df.empty:
@@ -1304,6 +1400,9 @@ class FeatureEngineer:
 
         df = self.create_derivatives_features(df)
         logger.info("✅ Созданы деривативные признаки (funding, OI, L/S)")
+
+        df = self.create_funding_features(df)
+        logger.info("✅ Созданы funding-as-signal признаки (Фаза 2.2)")
 
         df = self.create_technical_indicators(df)
         logger.info("✅ Созданы технические индикаторы")
