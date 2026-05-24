@@ -63,6 +63,43 @@ SLIPPAGE_CALIBRATION_PATH = os.getenv("SLIPPAGE_CALIBRATION_PATH", "").strip()
 # =====================================================================
 BACKTEST_FUNDING_COST_ENABLED = _env_bool("BACKTEST_FUNDING_COST_ENABLED", False)
 
+# =====================================================================
+# Fractional Differentiation (Фаза 3.0)
+# =====================================================================
+# FFD (Fixed-Width Window Fractional Differentiation, AFML Ch. 5)
+# применяется к non-stationary колонкам перед обучением, чтобы сохранить
+# long-term memory и одновременно пройти ADF-тест на стационарность.
+#
+# ENABLE_FRACTIONAL_DIFF=0 → no-op (полный backward-compat с моделями,
+# обученными до Фазы 3.0).
+#
+# FRACDIFF_ORDERS_PATH — путь к JSON с per-(series, feature) оптимальными
+# d. Заполняется отдельным fit-шагом (Фаза 3.6 bulk-tune). При отсутствии
+# файла или записи используется FRACDIFF_DEFAULT_D.
+#
+# Применяется chunk-aware: окна не пересекают границы chunk_id (важно для
+# non-24/7 окружения, см. preprocess/dataset_stitching.py).
+# =====================================================================
+ENABLE_FRACTIONAL_DIFF = _env_bool("ENABLE_FRACTIONAL_DIFF", True)
+FRACDIFF_ORDERS_PATH = os.getenv(
+    "FRACDIFF_ORDERS_PATH", "hyperparams/fracdiff_orders.json",
+).strip()
+try:
+    FRACDIFF_DEFAULT_D = float(os.getenv("FRACDIFF_DEFAULT_D", "0.4"))
+except (TypeError, ValueError):
+    FRACDIFF_DEFAULT_D = 0.4
+
+# =====================================================================
+# Alternative Bar Sampling (Фаза 3.0)
+# =====================================================================
+# Включает walk-forward A/B harness для time-bars vs dollar-bars vs
+# time-bars+fracdiff (см. management/commands/compare_bar_sampling.py).
+# Сам live-pipeline по умолчанию остаётся на time-bars; alt-bars
+# становятся production-ветвью только после положительного A/B
+# результата на BTC/ETH/SOL.
+# =====================================================================
+ENABLE_ALT_BARS_COMPARE = _env_bool("ENABLE_ALT_BARS_COMPARE", False)
+
 # --- Funding (Perpetual) ---
 FUNDING_RATE_DEFAULT = 0.0001
 FUNDING_INTERVAL_HOURS = 8

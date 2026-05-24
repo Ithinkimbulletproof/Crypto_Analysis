@@ -1361,6 +1361,63 @@ class FeatureEngineer:
 
         return df
 
+    def create_fracdiff_features(
+        self,
+        df: pd.DataFrame,
+        features: Optional[list[str]] = None,
+        orders_path: Optional[str] = None,
+        default_d: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """
+        Phase 3.0 — Fractional Differentiation (FFD, AFML Ch. 5).
+
+        Для каждой non-stationary колонки добавляет ``fracdiff_<col>``,
+        сохраняющую long-term memory но проходящую ADF-тест. Не мутирует
+        исходные колонки. По умолчанию обрабатывает канонический список
+        из :data:`fractional_diff.DEFAULT_FRACDIFF_FEATURES`.
+
+        Управление через окружение / strategy_config:
+            * ``ENABLE_FRACTIONAL_DIFF=0`` → no-op (backward-compat).
+            * ``FRACDIFF_ORDERS_PATH`` → JSON с per-feature
+              сохранёнными d (заполняется в Фазе 3.6 bulk-tune).
+            * ``FRACDIFF_DEFAULT_D`` → fallback d при отсутствии
+              сохранённой записи (default 0.4 из AFML).
+
+        Chunk-aware: groupby по (series, chunk_id), окна не пересекают
+        границы — критично для нашего non-24/7 окружения.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.fractional_diff import (
+            DEFAULT_D as _FRAC_DEFAULT_D,
+            DEFAULT_FRACDIFF_FEATURES as _DEFAULT_FEATS,
+            apply_fracdiff_to_df,
+        )
+
+        if df.empty:
+            return df
+
+        if _os.getenv("ENABLE_FRACTIONAL_DIFF", "1") in ("0", "false", "False"):
+            return df
+
+        feats = list(features) if features else list(_DEFAULT_FEATS)
+        feats = [f for f in feats if f in df.columns]
+        if not feats:
+            return df
+
+        orders_p = orders_path or _os.getenv("FRACDIFF_ORDERS_PATH", "").strip() or None
+        try:
+            d_default = (
+                default_d
+                if default_d is not None
+                else float(_os.getenv("FRACDIFF_DEFAULT_D", _FRAC_DEFAULT_D))
+            )
+        except (TypeError, ValueError):
+            d_default = _FRAC_DEFAULT_D
+
+        return apply_fracdiff_to_df(
+            df, features=feats, orders_path=orders_p, default_d=d_default,
+        )
+
     def create_interaction_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
 
@@ -1445,6 +1502,9 @@ class FeatureEngineer:
 
         df = self.create_sentiment_features(df)
         logger.info("✅ Созданы sentiment признаки")
+
+        df = self.create_fracdiff_features(df)
+        logger.info("✅ Созданы fractional-diff признаки (Фаза 3.0)")
 
         df = self.create_interaction_features(df)
         logger.info("✅ Созданы базовые взаимодействующие признаки")
