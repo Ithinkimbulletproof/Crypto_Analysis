@@ -79,7 +79,7 @@ class Command(BaseCommand):
             nonlocal running
             self.stdout.write(self.style.WARNING("\nОстановка…"))
             running = False
-            sys.exit(0)
+            # sys.exit(0)  # Убрано, чтобы цикл завершался штатно и не рвал bulk_create
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)

@@ -192,11 +192,75 @@ python manage.py live_monitor --no-prepare
 - SL/TP на бирже; адаптация уровней по истории; при достижении TP возможен **trailing** (см. `TRAILING_*` и `EXCHANGE_KEEP_TP_WITH_TRAILING` в `strategy_config`).
 - **Деградация моделей** — пауза торговли и уведомления; после выкладки новых файлов в `models/` и перезапуска — возобновление.
 
-### Автозапуск в Windows
+### Автозапуск и фоновые коллекторы в Windows (без `cmd`-окон)
 
-Используется связка:
-- `run_predictions.bat` — запускает `collect_liquidations` (фоном) и `live_monitor`;
-- `run_hidden.vbs` — скрытый запуск `.bat` при старте системы.
+Текущая схема запуска (как сделано сейчас):
+
+1. Планировщик задач (`Task Scheduler`) на вход в систему запускает:
+   - `wscript.exe "C:\Program Files\PyProjects\Crypto_Analysis\crypto_project\run_hidden.vbs"`
+2. `run_hidden.vbs` запускает `run_predictions.bat` в скрытом режиме (`windowstyle = 0`).
+3. `run_predictions.bat` стартует `pythonw.exe _launcher.py` (без консоли).
+4. `_launcher.py` поднимает набор watchdog-процессов с `CREATE_NO_WINDOW` и `stdout/stderr -> DEVNULL`.
+5. `_watchdog.py` циклически перезапускает `manage.py`-команды при падении (экспоненциальный backoff), логируя в `logs/*.watchdog.log`.
+
+В итоге при запуске и работе нет видимых `cmd`/PowerShell окон.
+
+#### Что именно запускается через `_launcher.py`
+
+- `collect_liquidations`
+- `collect_binance_liquidations`
+- `collect_orderbook`
+- `collect_trades`
+- `collect_extra_derivatives --loop --interval 15`
+- `collect_cross_asset --loop --interval 30`
+- `collect_sentiment --loop --interval 30`
+- `collect_news --loop --interval 15`
+- `collect_onchain --loop --fast 10 --slow 60`
+- `collect_funding_rates --loop --interval 30`
+- `collect_google_trends --loop --interval-hours 6`
+- `collect_cg_volume --loop --interval-hours 6`
+- `collect_coinmetrics --loop --interval-hours 6`
+- `collect_defillama_history --loop --interval-hours 24`
+- `collect_github_activity --loop --interval-hours 12`
+- `collect_coingecko_history --loop --interval-hours 12`
+- `live_monitor`
+
+#### Как настроить 1:1 на новой Windows-машине
+
+Из `PowerShell` **от имени администратора**:
+
+```powershell
+cd "C:\Program Files\PyProjects\Crypto_Analysis\crypto_project"
+.\setup_autostart.bat
+```
+
+Это создаёт задачу `CryptoAnalysis_Autostart` с триггером `On logon` и действием `wscript.exe ...\run_hidden.vbs`.
+
+#### Чтобы ПК не уходил в сон
+
+Текущая конфигурация: таймаут сна `AC=0` и `DC=0` (никогда).
+
+Задать так же:
+
+```powershell
+powercfg /change standby-timeout-ac 0
+powercfg /change standby-timeout-dc 0
+```
+
+Проверить:
+
+```powershell
+powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE
+```
+
+В выводе должны быть текущие значения `0x00000000` для сети и батареи.
+
+#### Управление
+
+- Остановить все фоновые процессы:
+  - `stop_all.bat`
+- Логи watchdog:
+  - `crypto_project/logs/*.watchdog.log`
 
 ### Закрытие grid перед остановкой сервера
 

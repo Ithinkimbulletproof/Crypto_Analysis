@@ -538,12 +538,42 @@ def get_best_params(
         logging.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
         return mean_loss
 
+    # Поддержка SQLite storage для инкрементального накопления (Фаза 3.0.5)
+    # FEATURE_FREEZE_VERSION управляет версионированием. Если фичи меняются кардинально
+    # или меняется таргет — увеличиваем версию, чтобы начать новую студию.
+    FEATURE_FREEZE_VERSION = "2026.04.17"
+    storage_url = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
+    study_name = f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
+
     study = optuna.create_study(
+        study_name=study_name,
+        storage=storage_url,
         direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=42),
+        sampler=optuna.samplers.TPESampler(seed=42, multivariate=True, group=True),
         pruner=optuna.pruners.MedianPruner(),
+        load_if_exists=True,
     )
-    study.optimize(objective, n_trials=n_iter)
+    
+    # Если мы уже достигли нужного количества триалов в этой студии,
+    # можно сразу вернуть лучшие параметры без запуска новых.
+    # Это полезно для --shallow запусков в будущем.
+    completed_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    if len(completed_trials) >= n_iter and not force_retune:
+        logging.info(f"✅ В студии {study_name} уже {len(completed_trials)} завершённых испытаний (цель: {n_iter}).")
+        best_params = study.best_params
+        save_best_params(best_params, params_file)
+        return best_params
+
+    # Определяем, сколько триалов осталось докрутить
+    n_trials_to_run = max(0, n_iter - len(completed_trials))
+    if force_retune:
+        n_trials_to_run = n_iter
+        
+    if n_trials_to_run > 0:
+        logging.info(f"⏳ Оптимизация {study_name}: запуск {n_trials_to_run} новых испытаний...")
+        study.optimize(objective, n_trials=n_trials_to_run)
+    else:
+        logging.info(f"✅ Оптимизация {study_name} не требуется, целевое кол-во испытаний достигнуто.")
 
     best_params = study.best_params
     save_best_params(best_params, params_file)
