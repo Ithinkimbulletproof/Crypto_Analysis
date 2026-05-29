@@ -335,16 +335,20 @@ def train_all_models(
         ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
         ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
         MAX_HOLDING_PERIODS,
-        TRAILING_ACTIVATION, TRAILING_LOCK_RATIO,
+        TRAILING_LOCK_RATIO,
         TRAILING_LOCK_150, TRAILING_LOCK_200,
         DEFAULT_SLIPPAGE, TAKER_FEE, MAKER_FEE,
+        sl_multipliers_for, tp_multipliers_for,
+        trailing_activation_for, horizon_hours_for,
     )
 
-    horizon_hours = 1 if horizon == "1h" else 24
+    # Per-horizon параметры (Фаза 3.2). Для 24h резолверы возвращают legacy-значения.
+    horizon_hours = horizon_hours_for(horizon)
     max_holding = MAX_HOLDING_PERIODS.get(horizon, 36)
     target_strength = "very_strong"
-    sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(target_strength, 3.0)
-    tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(target_strength, 2.0)
+    sl_mult = sl_multipliers_for(horizon).get(target_strength, 3.0)
+    tp_mult = tp_multipliers_for(horizon).get(target_strength, 2.0)
+    trailing_activation = trailing_activation_for(horizon)
 
     close = df_unified_with_target["close_price"].values
     high = df_unified_with_target["high_price"].values
@@ -404,7 +408,7 @@ def train_all_models(
                         progress = (extreme - entry_price) / entry_price / tp_pct
                     else:
                         progress = (entry_price - extreme) / entry_price / tp_pct
-                    if progress >= TRAILING_ACTIVATION:
+                    if progress >= trailing_activation:
                         if progress >= 2.0:
                             lock = TRAILING_LOCK_200
                         elif progress >= 1.5:
@@ -425,7 +429,7 @@ def train_all_models(
                 if not trailing_active and c_high >= tp_price:
                     trailing_active = True
                     progress = (c_high - entry_price) / entry_price / tp_pct if tp_pct > 0 else 0
-                    if progress >= TRAILING_ACTIVATION:
+                    if progress >= trailing_activation:
                         lock = TRAILING_LOCK_RATIO
                         if progress >= 2.0:
                             lock = TRAILING_LOCK_200
@@ -440,7 +444,7 @@ def train_all_models(
                 if not trailing_active and c_low <= tp_price:
                     trailing_active = True
                     progress = (entry_price - c_low) / entry_price / tp_pct if tp_pct > 0 else 0
-                    if progress >= TRAILING_ACTIVATION:
+                    if progress >= trailing_activation:
                         lock = TRAILING_LOCK_RATIO
                         if progress >= 2.0:
                             lock = TRAILING_LOCK_200

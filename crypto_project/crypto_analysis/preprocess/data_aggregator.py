@@ -314,7 +314,7 @@ def build_unified_dataframe(as_of_date=None):
             df_merged.loc[crypto_mask, "_btc_close"].replace(0, np.nan)
         )
         df_merged["pair_btc_ratio_change_24h"] = (
-            df_merged.groupby("series")["pair_btc_ratio"].pct_change(24)
+            df_merged.groupby("series")["pair_btc_ratio"].pct_change(24, fill_method=None)
         )
 
         btc_mask = df_merged["series"] == main_symbol

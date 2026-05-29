@@ -170,10 +170,18 @@ MAX_SIDE_EXPOSURE_SHARE = min(0.95, max(0.50, MAX_SIDE_EXPOSURE_SHARE))
 DEFAULT_LOOKBACK = 48
 
 MAX_HOLDING_PERIODS: dict[str, int] = {
+    "4h": 12,     # ≤ 12 баров (1h) ≈ 48h — быстрый фидбек, меньше funding (Фаза 3.2)
     "24h": 36,
+    "7d": 168,    # 7 × 24 — swing (Фаза 3.2)
 }
 
-HORIZONS = ["24h"]
+# Полный набор горизонтов (Фаза 3.2 Multi-Horizon).
+# Активируется флагом MULTI_HORIZON_ENABLED. По умолчанию система работает на
+# одном 24h-горизонте (production-стабильность, минимальный blast radius).
+# Bulk-tune (Фаза 3.6) включает все три горизонта одним прогоном.
+ALL_HORIZONS = ["4h", "24h", "7d"]
+MULTI_HORIZON_ENABLED = _env_bool("MULTI_HORIZON_ENABLED", False)
+HORIZONS = list(ALL_HORIZONS) if MULTI_HORIZON_ENABLED else ["24h"]
 
 # =====================================================================
 # Фильтры сигналов
@@ -232,6 +240,69 @@ ADAPTIVE_SL_MIN = 0.005   # 0.5%
 ADAPTIVE_SL_MAX = 0.05    # 5%
 ADAPTIVE_TP_MIN = 0.003   # 0.3%
 ADAPTIVE_TP_MAX = 0.08    # 8%
+
+# =====================================================================
+# Per-horizon SL/TP/trailing/strength/leverage (Фаза 3.2 Multi-Horizon)
+#
+# 4h  — tighter SL/TP, ранний trailing (быстрый фидбек, меньше exposure).
+# 24h — текущие production-значения (backward-compat, byte-identical).
+# 7d  — wider SL/TP, только very_strong, плечо 1x (funding + overnight risk).
+# Резолверы ниже возвращают 24h-значения для неизвестных горизонтов.
+# =====================================================================
+ADAPTIVE_SL_MULTIPLIERS_BY_HORIZON: dict[str, dict[str, float]] = {
+    "4h":  {"weak": 1.0, "strong": 1.5, "very_strong": 2.0},
+    "24h": ADAPTIVE_SL_MULTIPLIERS,
+    "7d":  {"weak": 4.0, "strong": 5.0, "very_strong": 6.0},
+}
+ADAPTIVE_TP_MULTIPLIERS_BY_HORIZON: dict[str, dict[str, float]] = {
+    "4h":  {"weak": 0.8, "strong": 1.0, "very_strong": 1.5},
+    "24h": ADAPTIVE_TP_MULTIPLIERS,
+    "7d":  {"weak": 3.0, "strong": 4.0, "very_strong": 5.0},
+}
+
+TRAILING_ACTIVATION_BY_HORIZON: dict[str, float] = {
+    "4h": 0.8,
+    "24h": 1.0,   # = TRAILING_ACTIVATION (определяется ниже; литерал во избежание order-deps)
+    "7d": 1.0,
+}
+
+MIN_STRENGTH_BY_HORIZON: dict[str, tuple[str, ...]] = {
+    "4h":  ("strong", "very_strong"),
+    "24h": ("strong", "very_strong"),
+    "7d":  ("very_strong",),
+}
+
+MAX_LEVERAGE_BY_HORIZON: dict[str, int] = {
+    "4h": 2,
+    "24h": 2,
+    "7d": 1,
+}
+
+_HORIZON_HOURS: dict[str, int] = {"1h": 1, "4h": 4, "24h": 24, "7d": 168}
+
+
+def sl_multipliers_for(horizon: str) -> dict[str, float]:
+    return ADAPTIVE_SL_MULTIPLIERS_BY_HORIZON.get(horizon, ADAPTIVE_SL_MULTIPLIERS)
+
+
+def tp_multipliers_for(horizon: str) -> dict[str, float]:
+    return ADAPTIVE_TP_MULTIPLIERS_BY_HORIZON.get(horizon, ADAPTIVE_TP_MULTIPLIERS)
+
+
+def trailing_activation_for(horizon: str) -> float:
+    return TRAILING_ACTIVATION_BY_HORIZON.get(horizon, 1.0)
+
+
+def horizon_hours_for(horizon: str) -> int:
+    return _HORIZON_HOURS.get(horizon, 24)
+
+
+def min_strength_for(horizon: str) -> tuple[str, ...]:
+    return MIN_STRENGTH_BY_HORIZON.get(horizon, ("strong", "very_strong"))
+
+
+def max_leverage_for(horizon: str) -> int:
+    return MAX_LEVERAGE_BY_HORIZON.get(horizon, 2)
 
 # =====================================================================
 # Trailing Stop

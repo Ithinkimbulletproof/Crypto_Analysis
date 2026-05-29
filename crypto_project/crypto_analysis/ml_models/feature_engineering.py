@@ -3,6 +3,8 @@ import numpy as np
 import logging
 from typing import Optional
 
+from crypto_analysis.ml_models.mtf_features import add_mtf_features
+
 logger = logging.getLogger(__name__)
 
 class TechnicalIndicators:
@@ -398,6 +400,14 @@ class FeatureEngineer:
             df[f'volatility_{label}'] = vol_htf
 
         return df
+
+    def create_real_mtf_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Настоящие 4h/1d MTF-фичи из OHLC-ресемпла 1h (Фаза 3.1).
+
+        В отличие от create_multitimeframe_features (close-only proxy) использует
+        полную OHLC-агрегацию, chunk-aware и без look-ahead (см. mtf_features).
+        """
+        return add_mtf_features(df)
 
     def create_vwap_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """Volume Weighted Average Price and deviations."""
@@ -1466,6 +1476,9 @@ class FeatureEngineer:
 
         df = self.create_multitimeframe_features(df)
         logger.info("✅ Созданы мульти-таймфрейм признаки (4h, 1d)")
+
+        df = self.create_real_mtf_features(df)
+        logger.info("✅ Созданы real-MTF признаки (true 4h/1d OHLC + consensus, Фаза 3.1)")
 
         df = self.create_vwap_features(df)
         logger.info("✅ Созданы VWAP признаки")
