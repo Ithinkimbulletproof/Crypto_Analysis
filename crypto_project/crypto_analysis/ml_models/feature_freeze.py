@@ -1,0 +1,133 @@
+"""Feature Freeze Gate (Фаза 3.6).
+
+Замораживает состав фич перед дорогостоящим bulk-tune. Идея: имя Optuna-студии
+версионируется `FEATURE_FREEZE_VERSION`, а snapshot (отсортированный список колонок
++ SHA256) фиксируется в `hyperparams/features_snapshot_<version>.json`.
+
+Если набор колонок `engineer_features` изменился, а версия НЕ bump'нута —
+`assert_feature_freeze` падает с диффом (что добавилось/убавилось) и инструкцией:
+либо откатить изменение фич, либо bump'нуть `FEATURE_FREEZE_VERSION` (новая студия,
+накопленные trials старой версии при этом сохраняются как prior).
+
+Накопление trials в SQLite корректно ТОЛЬКО при неизменных (version + target).
+Меняешь состав фич без смены таргета — landscape гиперов почти не меняется,
+но snapshot защищает от случайного дрейфа (забыли/сломали блок фич).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# Bump при ОСОЗНАННОМ изменении состава фич или таргета.
+# То же значение зашито в имени Optuna-студии (hyperparams_tuner).
+FEATURE_FREEZE_VERSION = "2026.04.17"
+
+SNAPSHOT_DIR = Path("hyperparams")
+
+# Колонки, не являющиеся признаками (target / служебные / цены-таргеты).
+_NON_FEATURE_COLUMNS = {
+    "date", "target", "series", "news_hour", "chunk_id",
+    "trend_strength", "market_regime",
+    "close_price_1h", "close_price_24h",
+}
+
+
+class FeatureFreezeError(RuntimeError):
+    """Состав фич разошёлся со snapshot, а версия не bump'нута."""
+
+
+def reference_feature_columns(rows: int = 24 * 90) -> list[str]:
+    """Детерминированный список feature-колонок на эталонном входе.
+
+    Использует тот же синтетический unified-DF, что и audit_feature_coverage
+    (все source-колонки всех блоков), поэтому отражает ПОЛНУЮ схему фич.
+    """
+    from crypto_analysis.management.commands.audit_feature_coverage import (
+        build_audit_sample,
+    )
+    from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+
+    sample = build_audit_sample(n=rows)
+    out = FeatureEngineer().engineer_features(sample.copy())
+    return sorted(c for c in out.columns if c not in _NON_FEATURE_COLUMNS)
+
+
+def schema_hash(columns) -> str:
+    payload = "\n".join(sorted(columns))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def snapshot_path(version: str = FEATURE_FREEZE_VERSION) -> Path:
+    return SNAPSHOT_DIR / f"features_snapshot_{version}.json"
+
+
+def save_feature_snapshot(version: str = FEATURE_FREEZE_VERSION,
+                          rows: int = 24 * 90) -> dict:
+    cols = reference_feature_columns(rows=rows)
+    snap = {
+        "version": version,
+        "hash": schema_hash(cols),
+        "n_features": len(cols),
+        "columns": cols,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    snapshot_path(version).write_text(
+        json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    logger.info("Feature snapshot сохранён: %s (%d фич)", snapshot_path(version), len(cols))
+    return snap
+
+
+def load_feature_snapshot(version: str = FEATURE_FREEZE_VERSION) -> dict | None:
+    path = snapshot_path(version)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def assert_feature_freeze(version: str = FEATURE_FREEZE_VERSION,
+                          autocreate: bool = True,
+                          rows: int = 24 * 90) -> dict:
+    """Проверяет, что текущая схема фич совпадает со snapshot версии.
+
+    autocreate=True: если snapshot отсутствует — создаёт его (первый запуск freeze).
+    Несовпадение хэша → FeatureFreezeError с диффом и инструкцией.
+    """
+    current = reference_feature_columns(rows=rows)
+    current_hash = schema_hash(current)
+
+    snap = load_feature_snapshot(version)
+    if snap is None:
+        if autocreate:
+            logger.warning(
+                "Feature snapshot для версии %s отсутствует — создаю (первый freeze).",
+                version,
+            )
+            return save_feature_snapshot(version=version, rows=rows)
+        raise FeatureFreezeError(
+            f"Нет snapshot для версии {version}. Запусти save_feature_snapshot "
+            f"или manage.py freeze_features."
+        )
+
+    if snap["hash"] == current_hash:
+        return {"status": "ok", "version": version, "n_features": len(current)}
+
+    prev = set(snap.get("columns", []))
+    cur = set(current)
+    added = sorted(cur - prev)
+    removed = sorted(prev - cur)
+    raise FeatureFreezeError(
+        "Состав фич изменился, но FEATURE_FREEZE_VERSION не bump'нут.\n"
+        f"  версия: {version}\n"
+        f"  добавлено ({len(added)}): {added[:20]}{' …' if len(added) > 20 else ''}\n"
+        f"  убрано ({len(removed)}): {removed[:20]}{' …' if len(removed) > 20 else ''}\n"
+        "Действие: либо откати изменение фич, либо bump FEATURE_FREEZE_VERSION "
+        "(в ml_models/feature_freeze.py) и пересоздай snapshot — это начнёт новую "
+        "Optuna-студию, сохранив старые trials как prior."
+    )

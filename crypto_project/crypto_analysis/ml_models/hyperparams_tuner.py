@@ -539,9 +539,9 @@ def get_best_params(
         return mean_loss
 
     # Поддержка SQLite storage для инкрементального накопления (Фаза 3.0.5)
-    # FEATURE_FREEZE_VERSION управляет версионированием. Если фичи меняются кардинально
-    # или меняется таргет — увеличиваем версию, чтобы начать новую студию.
-    FEATURE_FREEZE_VERSION = "2026.04.17"
+    # FEATURE_FREEZE_VERSION — единый источник истины в ml_models/feature_freeze.py
+    # (Фаза 3.6). Bump версии → новая студия; меняется при смене состава фич/таргета.
+    from crypto_analysis.ml_models.feature_freeze import FEATURE_FREEZE_VERSION
     storage_url = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
     study_name = f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
 

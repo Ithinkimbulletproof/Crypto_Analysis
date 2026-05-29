@@ -13,14 +13,35 @@ import logging
 from django.core.management.base import BaseCommand
 from django.conf import settings
 
+import numpy as np
+
 from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
     get_best_params,
     get_param_grid,
 )
-from crypto_analysis.ml_models.tree_models import prepare_data_for_training
+from crypto_analysis.ml_models.train_models import train_all_models
 
 logger = logging.getLogger("bulk_tuner")
+
+
+def _prepare_xy(data: dict, currency: str, horizon: str):
+    """Строит (X_all, y_all) тем же пайплайном, что обучение (target + FE).
+
+    Использует train_all_models(prepare_only=True), чтобы тюнить на идентичной
+    матрице. X сводим к числовым колонкам с заполнением NaN — что и ждут деревья.
+    """
+    df_unified = data.get("unified")
+    df_processed = data.get("processed", df_unified)
+    if df_unified is None:
+        raise ValueError("Нет unified-данных для подготовки X/y")
+
+    _df_enhanced, X_all, y_all = train_all_models(
+        df_unified, df_processed, currency, horizon, prepare_only=True,
+    )
+    X_num = X_all.select_dtypes(include=[np.number]).copy()
+    X_num = X_num.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return X_num, y_all.astype(int)
 
 
 class Command(BaseCommand):
@@ -56,11 +77,26 @@ class Command(BaseCommand):
             default="24h",
             help="Горизонты через запятую (default: 24h)",
         )
+        parser.add_argument(
+            "--skip-audit",
+            action="store_true",
+            help="Пропустить feature-coverage pre-gate (Фаза 3.5.1). НЕ рекомендуется.",
+        )
+        parser.add_argument(
+            "--shallow",
+            action="store_true",
+            help="Shallow retune: 20 trials, 3 фолда (drift-alert, не полный bulk).",
+        )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Показать очередь (pairs × horizons × models) и выйти.",
+        )
 
     def handle(self, *args, **options):
         # Настройка логирования для Optuna
         logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-        
+
         raw_pairs = options["pairs"]
         if raw_pairs:
             pairs = [p.strip() for p in raw_pairs.split(",") if p.strip()]
@@ -69,12 +105,63 @@ class Command(BaseCommand):
 
         models = [m.strip() for m in options["models"].split(",")]
         horizons = [h.strip() for h in options["horizons"].split(",")]
-        
-        n_trials = 50 if options["warmup"] else options["trials"]
-        
+
+        if options["shallow"]:
+            n_trials, n_splits = 20, 3
+        else:
+            n_trials, n_splits = (50 if options["warmup"] else options["trials"]), 5
+
+        queue = [(p, h, m) for p in pairs for h in horizons for m in models]
+
+        # --dry-run: показать очередь и выйти (без данных, без gate)
+        if options["dry_run"]:
+            self.stdout.write(self.style.SUCCESS(
+                f"DRY-RUN: {len(queue)} studies (pairs={len(pairs)} × "
+                f"horizons={len(horizons)} × models={len(models)}), "
+                f"trials/study={n_trials}, folds={n_splits}"
+            ))
+            for p, h, m in queue:
+                self.stdout.write(f"  {p} | {h} | {m}")
+            return
+
+        # Pre-tune gate (Фаза 3.5.1): не запускаем многочасовой Optuna на
+        # неполной feature-matrix. CRITICAL покрытия → отказ стартовать.
+        if not options.get("skip_audit"):
+            from crypto_analysis.management.commands.audit_feature_coverage import run_audit
+            self.stdout.write("Pre-gate 1/2: audit_feature_coverage (Фаза 3.5.1)...")
+            audit = run_audit()
+            if audit["status"] == "CRITICAL":
+                self.stderr.write(self.style.ERROR(
+                    "CRITICAL: feature-coverage audit не пройден — bulk-tune отменён.\n"
+                    f"  missing_engineering: {audit['missing_engineering']}\n"
+                    f"  missing_transformer: {audit['missing_transformer']}\n"
+                    f"  schema_drift: {audit['schema_drift']}\n"
+                    "Исправьте разрывы или запустите с --skip-audit (на свой риск)."
+                ))
+                raise SystemExit(2)
+            self.stdout.write(self.style.SUCCESS(
+                f"Pre-gate 1/2 OK ({audit['status']}): {audit['mandatory_count']} mandatory-фич покрыты."
+            ))
+
+            # Pre-tune gate (Фаза 3.6): Feature Freeze snapshot. Drift схемы фич
+            # без bump версии → отказ (накопленные trials стали бы невалидны).
+            from crypto_analysis.ml_models.feature_freeze import (
+                FEATURE_FREEZE_VERSION,
+                FeatureFreezeError,
+                assert_feature_freeze,
+            )
+            self.stdout.write(f"Pre-gate 2/2: feature_freeze (v{FEATURE_FREEZE_VERSION})...")
+            try:
+                assert_feature_freeze()
+            except FeatureFreezeError as exc:
+                self.stderr.write(self.style.ERROR(f"FEATURE FREEZE: {exc}"))
+                raise SystemExit(3)
+            self.stdout.write(self.style.SUCCESS("Pre-gate 2/2 OK: схема фич совпадает со snapshot."))
+
         self.stdout.write(self.style.SUCCESS(
             f"Запуск bulk_tune_all. Пары: {len(pairs)}, Модели: {models}, "
-            f"Горизонты: {horizons}, Trials: {n_trials} (warmup={options['warmup']})"
+            f"Горизонты: {horizons}, Trials: {n_trials}, Folds: {n_splits} "
+            f"(warmup={options['warmup']}, shallow={options['shallow']})"
         ))
 
         # Создаём директорию для SQLite БД если её нет
@@ -93,17 +180,14 @@ class Command(BaseCommand):
             data = data_by_currency[currency_key]
             
             for horizon in horizons:
-                target_col = f"target_{horizon}"
                 self.stdout.write(f"\n--- Подготовка {pair} | {horizon} ---")
-                
+
                 try:
-                    X_train, X_test, y_train, y_test = prepare_data_for_training(
-                        data, target_col=target_col, horizon=horizon
-                    )
+                    X_train, y_train = _prepare_xy(data, pair, horizon)
                 except Exception as e:
                     self.stdout.write(self.style.ERROR(f"Ошибка подготовки {pair} {horizon}: {e}"))
                     continue
-                    
+
                 for model_type in models:
                     self.stdout.write(self.style.SUCCESS(
                         f"\n>>> Тюнинг {model_type} | {pair} | {horizon} <<<"
@@ -116,7 +200,7 @@ class Command(BaseCommand):
                             model_type=model_type,
                             currency=pair,
                             horizon=horizon,
-                            n_splits=5,
+                            n_splits=n_splits,
                             n_iter=n_trials,
                             param_grids=get_param_grid(model_type),
                             force_retune=False, # Всегда False, чтобы использовать SQLite

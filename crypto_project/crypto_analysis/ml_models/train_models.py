@@ -310,8 +310,16 @@ def train_catboost(X, y, currency, horizon, use_top_features=False, sample_weigh
     return model
 
 def train_all_models(
-    df_unified, df_processed, currency, horizon, ab_test_features=False, detailed_eval_logs=False
+    df_unified, df_processed, currency, horizon, ab_test_features=False,
+    detailed_eval_logs=False, prepare_only=False,
 ):
+    """Обучение полного стека моделей.
+
+    prepare_only=True — построить только обучающую матрицу (target + feature
+    engineering) и вернуть ``(df_enhanced, X_all, y_all)`` без обучения/тюнинга.
+    Используется bulk_tune_all (Фаза 3.6), чтобы тюнить гиперпараметры на той же
+    X/y, что и обучение, не дублируя target-логику.
+    """
     logger.info(f"🔥 Старт обучения всех моделей для {currency}, горизонт {horizon}...")
 
     safe_currency = currency.replace("/", "_").replace("\\", "_")
@@ -606,6 +614,10 @@ def train_all_models(
     y_all = df_enhanced["target"]
     X_all = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
     X_all.columns = X_all.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
+
+    if prepare_only:
+        logger.info("prepare_only=True → возвращаем (df_enhanced, X_all, y_all) без обучения.")
+        return df_enhanced, X_all, y_all
 
     # ---------- 3-level temporal split BEFORE feature selection (Phase 1.2) ----------
     # Схема: [ TRAIN ] [ PURGE ] [ STACKING ] [ PURGE ] [ VALIDATION ]

@@ -1261,6 +1261,7 @@ class FeatureEngineer:
         # Веса для aggregate — из Фазы 2.1d плана. Неизвестным источникам
         # даём дефолт 0.15, чтобы они вносили вклад, но не доминировали.
         DEFAULT_WEIGHTS = {
+            "finbert": 0.35,   # FinBERT NLP по headlines (Фаза 3.3) — высокое качество
             "news": 0.35,
             "lunarcrush": 0.25,
             "reddit": 0.20,
