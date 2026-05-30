@@ -1429,6 +1429,57 @@ class FeatureEngineer:
             df, features=feats, orders_path=orders_p, default_d=d_default,
         )
 
+    def create_wavelet_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Phase 3.5.2 — causal wavelet multi-resolution фичи.
+
+        Раскладывает trailing-окно лог-цены на energy по частотным полосам
+        (тренд / mid-scale / шум) + вейвлет-энтропию + отклонение от
+        денойзенного тренда. Look-ahead-safe (zero-pad справа, окно только из
+        прошлого) и chunk-aware. ``ENABLE_WAVELET_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.wavelet_features import add_wavelet_features
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_WAVELET_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_wavelet_features(df)
+
+    def create_signature_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Phase 3.5.3 — depth-2 path-signature фичи (площадь Леви).
+
+        Кодирует ФОРМУ траектории цены (кривизна, lead-lag цена↔объём) по
+        trailing-окну. Чистый numpy, без iisignature. Look-ahead-safe и
+        chunk-aware. ``ENABLE_SIGNATURE_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.signature_features import (
+            add_signature_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_SIGNATURE_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_signature_features(df)
+
+    def create_ou_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Phase 3.5.4 — Ornstein-Uhlenbeck mean-reversion / half-life фичи.
+
+        Rolling AR(1) даёт скорость возврата к среднему (θ), полупериод
+        (half_life), теоретический MR z-score и флаг трендового/взрывного
+        режима (φ≥1). Chunk-aware. ``ENABLE_OU_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.ou_features import add_ou_features
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_OU_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_ou_features(df)
+
     def create_interaction_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
 
@@ -1519,6 +1570,15 @@ class FeatureEngineer:
 
         df = self.create_fracdiff_features(df)
         logger.info("✅ Созданы fractional-diff признаки (Фаза 3.0)")
+
+        df = self.create_wavelet_features(df)
+        logger.info("✅ Созданы wavelet multi-resolution признаки (Фаза 3.5.2)")
+
+        df = self.create_signature_features(df)
+        logger.info("✅ Созданы path-signature признаки (Фаза 3.5.3)")
+
+        df = self.create_ou_features(df)
+        logger.info("✅ Созданы OU mean-reversion признаки (Фаза 3.5.4)")
 
         df = self.create_interaction_features(df)
         logger.info("✅ Созданы базовые взаимодействующие признаки")

@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 
 # Bump при ОСОЗНАННОМ изменении состава фич или таргета.
 # То же значение зашито в имени Optuna-студии (hyperparams_tuner).
-FEATURE_FREEZE_VERSION = "2026.04.17"
+# 2026.05.30 — финализация feature set: добавлены math-analysis блоки 3.5.2
+# (wavelet) / 3.5.3 (signatures) / 3.5.4 (OU). Первая полноценная заморозка
+# перед bulk-tune; прежний лейбл 2026.04.17 не использовался (студий/снапшота
+# не было).
+FEATURE_FREEZE_VERSION = "2026.05.30"
 
 SNAPSHOT_DIR = Path("hyperparams")
 

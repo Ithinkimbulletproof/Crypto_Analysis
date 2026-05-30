@@ -90,6 +90,25 @@ except (TypeError, ValueError):
     FRACDIFF_DEFAULT_D = 0.4
 
 # =====================================================================
+# Mathematical-analysis feature blocks (Фазы 3.5.2 / 3.5.3 / 3.5.4)
+# =====================================================================
+# Все три блока строятся от OHLC(V), look-ahead-safe (только trailing-окно)
+# и chunk-aware (не пересекают границы chunk_id). Флаг =0 → no-op блока
+# (backward-compat с моделями до соответствующей фазы).
+#
+# * ENABLE_WAVELET_FEATURES  (3.5.2) — causal wavelet multi-resolution
+#   (energy тренд/шум, вейвлет-энтропия, отклонение от денойза). Требует
+#   PyWavelets; при отсутствии библиотеки блок делает no-op с warning.
+# * ENABLE_SIGNATURE_FEATURES (3.5.3) — depth-2 path signatures (площадь
+#   Леви, кривизна, lead-lag цена↔объём). Чистый numpy.
+# * ENABLE_OU_FEATURES (3.5.4) — Ornstein-Uhlenbeck mean-reversion:
+#   φ / θ / half_life / MR z-score / trending-флаг. Rolling AR(1).
+# =====================================================================
+ENABLE_WAVELET_FEATURES = _env_bool("ENABLE_WAVELET_FEATURES", True)
+ENABLE_SIGNATURE_FEATURES = _env_bool("ENABLE_SIGNATURE_FEATURES", True)
+ENABLE_OU_FEATURES = _env_bool("ENABLE_OU_FEATURES", True)
+
+# =====================================================================
 # Alternative Bar Sampling (Фаза 3.0)
 # =====================================================================
 # Включает walk-forward A/B harness для time-bars vs dollar-bars vs

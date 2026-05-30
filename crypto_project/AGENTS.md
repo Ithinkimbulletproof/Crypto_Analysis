@@ -1,3 +1,8 @@
+---
+description: 
+alwaysApply: true
+---
+
 # Instructions for coding agents
 
 Правила для агента: без вложенных импортов; комментарии — по минимуму (см. ниже).

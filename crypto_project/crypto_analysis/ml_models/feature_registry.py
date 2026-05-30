@@ -68,9 +68,13 @@ BLOCK_SOURCE_COLUMNS: dict[str, list[str]] = {
         "cross_btc_dominance", "cross_eth_btc_ratio", "cross_vix_price",
         "fear_greed_index",
     ],
-    # mtf / fracdiff не требуют внешних source-колонок (работают от OHLC).
+    # mtf / fracdiff / wavelet / signature / ou не требуют внешних
+    # source-колонок (работают от OHLC(V)).
     "mtf": [],
     "fracdiff": [],
+    "wavelet": [],
+    "signature": [],
+    "ou": [],
 }
 
 
@@ -153,6 +157,25 @@ FEATURE_REGISTRY.update(_specs("fracdiff", "3.0", [
     "fracdiff_close_price", "fracdiff_high_price", "fracdiff_low_price",
     "fracdiff_volume",
 ], min_hist=24))
+
+# Phase 3.5.2 — causal wavelet multi-resolution (trend/noise energy, entropy)
+FEATURE_REGISTRY.update(_specs("wavelet", "3.5.2", [
+    "wav_lf_ratio", "wav_hf_ratio", "wav_energy_d2_ratio",
+    "wav_energy_d3_ratio", "wav_entropy", "wav_trend_dev",
+    "wav_trend_regime", "wav_noise_regime",
+], min_hist=64))
+
+# Phase 3.5.3 — depth-2 path signatures (Lévy area, curvature, lead-lag)
+FEATURE_REGISTRY.update(_specs("signature", "3.5.3", [
+    "sig_total_return", "sig_levy_price_time", "sig_levy_price_volume",
+    "sig_path_length", "sig_curvature_sign",
+], min_hist=24))
+
+# Phase 3.5.4 — Ornstein-Uhlenbeck mean-reversion / half-life
+FEATURE_REGISTRY.update(_specs("ou", "3.5.4", [
+    "ou_phi", "ou_theta", "ou_half_life", "ou_zscore",
+    "ou_equilibrium_dev", "ou_is_mean_reverting", "ou_is_trending",
+], min_hist=72))
 
 
 # ── Helpers ────────────────────────────────────────────────────────────

@@ -94,6 +94,15 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        # Windows-консоль (cp1251) падает на emoji в INFO-логах FeatureEngineer
+        # → logging печатает полный stacktrace на каждую строку. Переводим
+        # потоки в UTF-8, чтобы многочасовой bulk-tune не утонул в спаме.
+        import sys
+        for _stream in (sys.stdout, sys.stderr):
+            try:
+                _stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+            except Exception:
+                pass
         # Настройка логирования для Optuna
         logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
