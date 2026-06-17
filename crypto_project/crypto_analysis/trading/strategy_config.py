@@ -109,6 +109,84 @@ ENABLE_SIGNATURE_FEATURES = _env_bool("ENABLE_SIGNATURE_FEATURES", True)
 ENABLE_OU_FEATURES = _env_bool("ENABLE_OU_FEATURES", True)
 
 # =====================================================================
+# Range-based volatility (Фаза 3.5.5, дополнение 16.06.2026 — Группа B1)
+# =====================================================================
+# Garman-Klass / Rogers-Satchell / Parkinson из полного бара O/H/L/C —
+# в ~5-7× эффективнее close-to-close std. Look-ahead-safe + chunk-aware.
+# ENABLE_RANGE_VOL_FEATURES=0 → no-op (backward-compat).
+# =====================================================================
+ENABLE_RANGE_VOL_FEATURES = _env_bool("ENABLE_RANGE_VOL_FEATURES", True)
+
+# =====================================================================
+# Complexity features (Фаза 3.5.6, дополнение 16.06.2026 — Группа B4)
+# =====================================================================
+# Hurst (R/S) / fractal dimension / permutation & sample entropy из OHLC.
+# Hurst = долгая память (ортогонально OU = скорость возврата). Энтропия
+# доходностей = предсказуемость ряда. Look-ahead-safe + chunk-aware.
+# ENABLE_COMPLEXITY_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_COMPLEXITY_FEATURES = _env_bool("ENABLE_COMPLEXITY_FEATURES", True)
+
+# =====================================================================
+# On-chain valuation: SSR + NVT (Фаза 2.1e расширение, 16.06.2026 — Группа B3)
+# =====================================================================
+# SSR = BTC mcap / stablecoin supply (cross-asset + DefiLlama); NVT = mcap /
+# transfer value (CoinMetrics, no-op если TxTfrValAdjUSD пуст на free-tier).
+# Из уже собираемых данных, chunk-aware. ENABLE_ONCHAIN_VALUATION_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_ONCHAIN_VALUATION_FEATURES = _env_bool(
+    "ENABLE_ONCHAIN_VALUATION_FEATURES", True,
+)
+
+# =====================================================================
+# Coinbase Premium (Группа A3, 16.06.2026) — прокси спроса институционалов США
+# =====================================================================
+# Derivative-фичи поверх cb_premium_bps (get_coinbase_premium_df → unified).
+# Данные НЕ бэкфиллятся — коллектор collect_coinbase_premium копит с запуска.
+# ENABLE_COINBASE_PREMIUM_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_COINBASE_PREMIUM_FEATURES = _env_bool(
+    "ENABLE_COINBASE_PREMIUM_FEATURES", True,
+)
+
+# =====================================================================
+# Deribit options-implied (Группа A4/C2, 16.06.2026) — DVOL/skew/VRP, BTC/ETH
+# =====================================================================
+# VRP = DVOL (implied, forward) − realized vol. Источники dvol/skew_25d/
+# put_call_oi_ratio (get_deribit_options_df → unified). DVOL бэкфиллится,
+# skew/OI — live-only. ENABLE_DERIBIT_OPTIONS_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_DERIBIT_OPTIONS_FEATURES = _env_bool(
+    "ENABLE_DERIBIT_OPTIONS_FEATURES", True,
+)
+
+# =====================================================================
+# Order Flow Imbalance (Группа A1, 16.06.2026) — Cont–Kukanov
+# =====================================================================
+# Depth-OFI из ob_total_*_depth (сразу) + best-level Cont OFI из новых
+# best-size полей OrderbookSnapshot (после накопления, L2 не бэкфиллится).
+# ENABLE_OFI_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_OFI_FEATURES = _env_bool("ENABLE_OFI_FEATURES", True)
+
+# =====================================================================
+# Bitcoin miner/network (Группа C1, 16.06.2026) — Hash Ribbons / mempool
+# =====================================================================
+# Из miner_* (get_miner_df → unified, BTC-макро). hashrate/difficulty
+# бэкфиллятся, mempool/fees live-only. ENABLE_MINER_FEATURES=0 → no-op.
+# =====================================================================
+ENABLE_MINER_FEATURES = _env_bool("ENABLE_MINER_FEATURES", True)
+
+# =====================================================================
+# Perp basis / funding term structure (Группа B2, 16.06.2026)
+# =====================================================================
+# basis_annualized / funding_dispersion / spreads из FundingRatePrecise
+# (Bybit/Binance/OKX). Из уже собираемых данных. ENABLE_PERP_BASIS_FEATURES=0
+# → no-op.
+# =====================================================================
+ENABLE_PERP_BASIS_FEATURES = _env_bool("ENABLE_PERP_BASIS_FEATURES", True)
+
+# =====================================================================
 # Alternative Bar Sampling (Фаза 3.0)
 # =====================================================================
 # Включает walk-forward A/B harness для time-bars vs dollar-bars vs

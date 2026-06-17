@@ -355,11 +355,15 @@ def build_unified_dataframe(as_of_date=None):
             "anomaly_exchange_count": "anomaly_exchanges_cg",
         })
         df_cg["volume_wash_penalty"] = 1.0 / df_cg["wash_ratio"].clip(lower=1.0)
-        df_cg = df_cg.sort_values(["series", "date"])
+        # merge_asof(on="date", by="series") требует, чтобы ключ `date` был
+        # МОНОТОННЫМ ГЛОБАЛЬНО (а не внутри series). Сортировка по
+        # ["series","date"] ломает это → "left keys must be sorted".
+        # Сортируем по date (stable mergesort), by="series" pandas разруливает сам.
+        df_cg = df_cg.sort_values("date", kind="mergesort")
 
         if df_merged["date"].dt.tz is None:
             df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
-        df_merged = df_merged.sort_values(["series", "date"])
+        df_merged = df_merged.sort_values("date", kind="mergesort").reset_index(drop=True)
 
         wash_cols = [
             "wash_ratio", "volume_adjusted_usd", "volume_raw_usd_cg",

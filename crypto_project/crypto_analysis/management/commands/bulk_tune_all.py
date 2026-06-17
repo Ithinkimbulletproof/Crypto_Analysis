@@ -88,6 +88,14 @@ class Command(BaseCommand):
             help="Shallow retune: 20 trials, 3 фолда (drift-alert, не полный bulk).",
         )
         parser.add_argument(
+            "--force-retune",
+            action="store_true",
+            help="Игнорировать кэш best_params JSON и перетюнить с нуля. "
+                 "Нужно при смене feature-freeze: иначе get_best_params вернёт "
+                 "СТАРЫЙ кэш (с прошлого freeze) и Optuna не запустится. "
+                 "Optuna SQLite-студия всё равно резюмируется (load_if_exists).",
+        )
+        parser.add_argument(
             "--dry-run",
             action="store_true",
             help="Показать очередь (pairs × horizons × models) и выйти.",
@@ -212,7 +220,10 @@ class Command(BaseCommand):
                             n_splits=n_splits,
                             n_iter=n_trials,
                             param_grids=get_param_grid(model_type),
-                            force_retune=False, # Всегда False, чтобы использовать SQLite
+                            # default False → резюм через SQLite-студию; при
+                            # --force-retune игнорируем устаревший кэш
+                            # best_params (например, после bump freeze-версии).
+                            force_retune=options.get("force_retune", False),
                         )
                     except Exception as e:
                         self.stdout.write(self.style.ERROR(f"Ошибка тюнинга {model_type}: {e}"))

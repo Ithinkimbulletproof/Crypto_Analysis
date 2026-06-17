@@ -107,6 +107,8 @@ def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
         "total_bid_depth", "total_ask_depth",
         "depth_gradient",
         "max_single_bid", "max_single_ask",
+        # A1 (16.06.2026): best-level price+size для Cont OFI
+        "best_bid", "best_ask", "best_bid_size", "best_ask_size",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -139,6 +141,10 @@ def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
         "depth_gradient": "ob_depth_gradient",
         "max_single_bid": "ob_max_single_bid",
         "max_single_ask": "ob_max_single_ask",
+        "best_bid": "ob_best_bid_price",
+        "best_ask": "ob_best_ask_price",
+        "best_bid_size": "ob_best_bid_size",
+        "best_ask_size": "ob_best_ask_size",
     }
     df = df.rename(columns=rename)
     return df[["series", "date"] + list(rename.values())]
@@ -436,6 +442,144 @@ def get_onchain_df(as_of_date=None) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True, sort=False)
 
 
+def get_coinbase_premium_df(as_of_date=None) -> pd.DataFrame:
+    """CoinbasePremium (A3) → per-series [series, date, cb_premium_bps].
+
+    symbol уже в формате 'BTC/USDT' = series. Floor к часу + last per час
+    (premium собирается каждые ~15 мин, базовая сетка — часовая).
+    """
+    from crypto_analysis.models import CoinbasePremium
+
+    qs = _filter_as_of(CoinbasePremium.objects.all(), as_of_date).values(
+        "symbol", "timestamp", "premium_bps",
+    )
+    df = pd.DataFrame.from_records(qs)
+    if df.empty:
+        return pd.DataFrame()
+
+    df["date"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("h")
+    df["series"] = df["symbol"]
+    df = df.rename(columns={"premium_bps": "cb_premium_bps"})
+    df = (
+        df.sort_values("timestamp")
+        .groupby(["series", "date"], as_index=False)
+        .agg({"cb_premium_bps": "last"})
+    )
+    return df[["series", "date", "cb_premium_bps"]]
+
+
+def get_deribit_options_df(as_of_date=None) -> pd.DataFrame:
+    """DeribitOptionsData (A4) → per-series [series, date, dvol, skew_25d,
+    put_call_oi_ratio]. currency BTC/ETH → series 'BTC/USDT'/'ETH/USDT'.
+    Floor к часу + last per час."""
+    from crypto_analysis.models import DeribitOptionsData
+
+    qs = _filter_as_of(DeribitOptionsData.objects.all(), as_of_date).values(
+        "currency", "timestamp", "dvol", "skew_25d", "put_call_oi_ratio",
+    )
+    df = pd.DataFrame.from_records(qs)
+    if df.empty:
+        return pd.DataFrame()
+
+    df["date"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("h")
+    df["series"] = df["currency"].str.upper() + "/USDT"
+    df = (
+        df.sort_values("timestamp")
+        .groupby(["series", "date"], as_index=False)
+        .agg({"dvol": "last", "skew_25d": "last", "put_call_oi_ratio": "last"})
+    )
+    return df[["series", "date", "dvol", "skew_25d", "put_call_oi_ratio"]]
+
+
+def get_miner_df(as_of_date=None) -> pd.DataFrame:
+    """MinerData (C1) → GLOBAL [date, miner_hashrate, miner_difficulty,
+    miner_mempool_vbytes, miner_mempool_total_fee, miner_fee_fastest].
+    Без series → merge_global_asof (раздаётся всем парам)."""
+    from crypto_analysis.models import MinerData
+
+    qs = _filter_as_of(MinerData.objects.all(), as_of_date).values(
+        "timestamp", "hashrate", "difficulty",
+        "mempool_vbytes", "mempool_total_fee", "fee_fastest",
+    )
+    df = pd.DataFrame.from_records(qs)
+    if df.empty:
+        return pd.DataFrame()
+
+    df["date"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("h")
+    df = df.rename(columns={
+        "hashrate": "miner_hashrate",
+        "difficulty": "miner_difficulty",
+        "mempool_vbytes": "miner_mempool_vbytes",
+        "mempool_total_fee": "miner_mempool_total_fee",
+        "fee_fastest": "miner_fee_fastest",
+    })
+    df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last")
+    return df[[
+        "date", "miner_hashrate", "miner_difficulty",
+        "miner_mempool_vbytes", "miner_mempool_total_fee", "miner_fee_fastest",
+    ]]
+
+
+def _funding_symbol_to_series(sym) -> Optional[str]:
+    """Нормализация символа funding в series для ВСЕХ трёх бирж:
+    Bybit/Binance ``"BTCUSDT"`` и OKX ``"BTC-USDT-SWAP"`` / ``"BTC-USDT"``
+    → ``"BTC/USDT"``."""
+    if not isinstance(sym, str):
+        return None
+    s = sym.upper().strip()
+    if "-" in s:  # OKX-формат
+        parts = s.split("-")
+        if len(parts) >= 2 and parts[1] in ("USDT", "USDC", "USD"):
+            return f"{parts[0]}/{parts[1]}"
+        return None
+    return _perp_to_series(s)
+
+
+def get_funding_precise_df(as_of_date=None) -> pd.DataFrame:
+    """FundingRatePrecise (B2) → per-series cross-venue funding term structure.
+
+    [series, date, fp_funding_bybit/binance/okx, fp_mark_price (bybit),
+    fp_predicted_bybit]. Источник для perp-basis + funding dispersion (Фаза 2.2).
+    Нормализует символы всех трёх бирж (включая OKX dash-формат).
+    """
+    from crypto_analysis.models import FundingRatePrecise
+
+    qs = _filter_as_of(
+        FundingRatePrecise.objects.all(), as_of_date, field="funding_time",
+    ).values(
+        "exchange", "symbol", "funding_time",
+        "funding_rate", "predicted_rate", "mark_price_at_funding",
+    )
+    df = pd.DataFrame.from_records(qs)
+    if df.empty:
+        return pd.DataFrame()
+
+    df["series"] = df["symbol"].apply(_funding_symbol_to_series)
+    df = df.dropna(subset=["series"])
+    if df.empty:
+        return pd.DataFrame()
+
+    df["date"] = pd.to_datetime(df["funding_time"], utc=True).dt.floor("h")
+    df["exchange"] = df["exchange"].str.lower()
+
+    funding = df.pivot_table(
+        index=["series", "date"], columns="exchange",
+        values="funding_rate", aggfunc="last",
+    )
+    funding.columns = [f"fp_funding_{c}" for c in funding.columns]
+
+    bybit = (
+        df[df["exchange"] == "bybit"]
+        .sort_values("funding_time")
+        .groupby(["series", "date"])
+        .agg(fp_mark_price=("mark_price_at_funding", "last"),
+             fp_predicted_bybit=("predicted_rate", "last"))
+    )
+
+    out = funding.join(bybit, how="outer").reset_index()
+    return out
+
+
 # ───────────────────────────────────────────────────────────────
 # Merge pipeline
 # ───────────────────────────────────────────────────────────────
@@ -526,6 +670,10 @@ def add_integrated_features(
     include_news: bool = True,
     include_cross_asset: bool = True,
     include_onchain: bool = True,
+    include_coinbase: bool = True,
+    include_deribit: bool = True,
+    include_miner: bool = True,
+    include_funding_precise: bool = True,
     annotate_gaps: bool = True,
 ) -> pd.DataFrame:
     """
@@ -598,6 +746,30 @@ def add_integrated_features(
             tolerance=ONE_D, label="cross",
         )
 
+    if include_coinbase:
+        out = _merge_per_series_asof(
+            out, get_coinbase_premium_df(as_of_date),
+            tolerance=TWO_H, label="cbprem",
+        )
+
+    if include_deribit:
+        out = _merge_per_series_asof(
+            out, get_deribit_options_df(as_of_date),
+            tolerance=TWO_H, label="deribit",
+        )
+
+    if include_miner:
+        out = _merge_global_asof(
+            out, get_miner_df(as_of_date),
+            tolerance=SEVEN_D, label="miner",
+        )
+
+    if include_funding_precise:
+        out = _merge_per_series_asof(
+            out, get_funding_precise_df(as_of_date),
+            tolerance=pd.Timedelta(hours=9), label="fp",
+        )
+
     if include_onchain:
         onchain = get_onchain_df(as_of_date)
         if not onchain.empty:
@@ -630,5 +802,9 @@ __all__ = [
     "get_news_count_df",
     "get_cross_asset_df",
     "get_onchain_df",
+    "get_coinbase_premium_df",
+    "get_deribit_options_df",
+    "get_miner_df",
+    "get_funding_precise_df",
     "add_integrated_features",
 ]

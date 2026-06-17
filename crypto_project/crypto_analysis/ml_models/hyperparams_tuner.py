@@ -400,7 +400,75 @@ param_grids = {
         "bagging_temperature": (0, 5),
         "random_strength": (0, 5),
     },
+    # Фаза 3.4 — LogReg как diversity-модель. Shallow-grid (C log-scale +
+    # penalty); запускать с малым числом trials (saga дорог на 40k×400).
+    "logreg": {
+        "C": (1e-3, 1e2),
+        "penalty": ["l1", "l2"],
+    },
+    # Фаза 3.4 — LSTM (BiLSTM+attention) sequence-модель. Тюнится на скользящих
+    # окнах (make_sequences); GPU-дорого → запускать с малым --trials (20-30).
+    "lstm": {
+        "hidden_size": [64, 128, 256],
+        "num_layers": (1, 3),
+        "dropout": (0.1, 0.5),
+        "lr": (1e-4, 1e-2),
+        "attention_heads": [1, 2, 4],
+        "seq_len": [24, 48, 72],
+    },
 }
+
+# Tuning-эпохи LSTM держим малыми (полное обучение — в train pipeline);
+# здесь нужна лишь относительная сортировка гиперпараметров.
+LSTM_TUNE_EPOCHS = 25
+LSTM_TUNE_PATIENCE = 5
+
+
+def _expand_proba_to_3(proba: np.ndarray, classes) -> np.ndarray:
+    """Разворачивает predict_proba (по classes_ модели) в полные 3 колонки
+    [0,1,2] — на случай, если в фолде не все классы. Renormalise."""
+    classes = [int(c) for c in classes]
+    if proba.shape[1] == 3 and classes == [0, 1, 2]:
+        return proba
+    full = np.full((proba.shape[0], 3), 1e-9, dtype=float)
+    for j, c in enumerate(classes):
+        if 0 <= c <= 2:
+            full[:, c] = proba[:, j]
+    return full / full.sum(axis=1, keepdims=True)
+
+
+def _lstm_fold_loss(X_train_fold, y_train_fold, X_val_fold, y_val_fold, params):
+    """Один LSTM-фолд: scale → make_sequences → fit → log_loss. Возвращает inf
+    если фолд короче seq_len (не хватает окон)."""
+    from sklearn.preprocessing import StandardScaler
+    from crypto_analysis.ml_models.lstm_model import LSTMClassifier
+
+    seq_len = int(params["seq_len"])
+    sc = StandardScaler().fit(X_train_fold.to_numpy(dtype=float))
+    xtr2d = sc.transform(X_train_fold.to_numpy(dtype=float)).astype(np.float32)
+    xva2d = sc.transform(X_val_fold.to_numpy(dtype=float)).astype(np.float32)
+
+    xtr = LSTMClassifier.make_sequences(xtr2d, seq_len)
+    xva = LSTMClassifier.make_sequences(xva2d, seq_len)
+    if len(xtr) < 10 or len(xva) < 5:
+        return float("inf")
+    ytr = y_train_fold.to_numpy()[seq_len - 1:]
+    yva = y_val_fold.to_numpy()[seq_len - 1:]
+
+    clf = LSTMClassifier(
+        n_classes=3,
+        hidden_size=int(params["hidden_size"]),
+        num_layers=int(params["num_layers"]),
+        dropout=float(params["dropout"]),
+        attention_heads=int(params["attention_heads"]),
+        lr=float(params["lr"]),
+        max_epochs=LSTM_TUNE_EPOCHS,
+        patience=LSTM_TUNE_PATIENCE,
+        seed=42,
+    )
+    clf.fit(xtr, ytr)
+    proba = _expand_proba_to_3(clf.predict_proba(xva), clf.classes_)
+    return log_loss(yva, proba, labels=[0, 1, 2])
 
 
 def get_param_grid(model_type):
@@ -435,6 +503,20 @@ def get_best_params(
 
     X_objective, y_objective = X_train, y_train
 
+    # Нормализация грида: bulk_tune_all передаёт грид ОДНОЙ модели
+    # (get_param_grid(model_type) → {param: spec}); другие вызовы могут дать
+    # полный словарь {model_type: grid} или None. Сводим к grid_for_model.
+    if param_grids is None:
+        grid_for_model = get_param_grid(model_type)
+    elif (
+        isinstance(param_grids, dict)
+        and model_type in param_grids
+        and isinstance(param_grids[model_type], dict)
+    ):
+        grid_for_model = param_grids[model_type]
+    else:
+        grid_for_model = param_grids
+
     def objective(trial):
         logging.info(f"--- 🚀 Начало испытания Optuna #{trial.number} ---")
         params = {}
@@ -445,8 +527,21 @@ def get_best_params(
                 else trial.suggest_int(key, value[0], value[1])
                 if isinstance(value[0], int)
                 else trial.suggest_float(key, value[0], value[1])
-                for key, value in param_grids[model_type].items()
+                for key, value in grid_for_model.items()
             }
+        elif model_type == "logreg":
+            params["C"] = trial.suggest_float(
+                "C", grid_for_model["C"][0], grid_for_model["C"][1], log=True)
+            params["penalty"] = trial.suggest_categorical(
+                "penalty", grid_for_model["penalty"])
+        elif model_type == "lstm":
+            g = grid_for_model
+            params["hidden_size"] = trial.suggest_categorical("hidden_size", g["hidden_size"])
+            params["num_layers"] = trial.suggest_int("num_layers", g["num_layers"][0], g["num_layers"][1])
+            params["dropout"] = trial.suggest_float("dropout", g["dropout"][0], g["dropout"][1])
+            params["lr"] = trial.suggest_float("lr", g["lr"][0], g["lr"][1], log=True)
+            params["attention_heads"] = trial.suggest_categorical("attention_heads", g["attention_heads"])
+            params["seq_len"] = trial.suggest_categorical("seq_len", g["seq_len"])
 
         params['random_state'] = 42
 
@@ -517,13 +612,16 @@ def get_best_params(
                 X_val_fold = X_val_fold[X_train_fold.columns]
 
             logging.info(f"  - Фолд {i+1}/{n_splits}: Обучение модели...")
-            model = train_model_on_fold(
-                X_train_fold, y_train_fold, model_type=model_type.split("_")[0], params=params
-            )
-            
-            y_pred_proba = model.predict_proba(X_val_fold)
-
-            loss = log_loss(y_val_fold, y_pred_proba, labels=[0, 1, 2])
+            if model_type == "lstm":
+                loss = _lstm_fold_loss(
+                    X_train_fold, y_train_fold, X_val_fold, y_val_fold, params
+                )
+            else:
+                model = train_model_on_fold(
+                    X_train_fold, y_train_fold, model_type=model_type.split("_")[0], params=params
+                )
+                y_pred_proba = model.predict_proba(X_val_fold)
+                loss = log_loss(y_val_fold, y_pred_proba, labels=[0, 1, 2])
             logging.info(f"  - Фолд {i+1}/{n_splits}: Loss = {loss:.4f}")
             loss_scores.append(loss)
             trial.report(loss, i)
@@ -531,7 +629,8 @@ def get_best_params(
                 logging.info(f"  - Испытание #{trial.number} прервано (pruned).")
                 raise optuna.TrialPruned()
 
-            del model
+            if model_type != "lstm":
+                del model
             gc.collect()
 
         mean_loss = np.mean(loss_scores) if loss_scores else float("inf")

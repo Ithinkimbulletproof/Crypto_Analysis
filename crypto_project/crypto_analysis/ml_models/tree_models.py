@@ -153,6 +153,29 @@ def train_model_on_fold(X_train, y_train, model_type, params):
             cpu_params.pop("devices", None)
             model = CatBoostClassifier(**cpu_params, verbose=0)
             model.fit(X_train, y_train)
+    elif model_type == "logreg":
+        # Логистическая регрессия — лёгкая diversity-модель (Фаза 3.4).
+        # Scaler обязателен (масштаб фич разный); saga поддерживает l1/l2 и
+        # multinomial. predict_proba — как у деревьев. tol=1e-3 ускоряет tuning.
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.pipeline import Pipeline
+
+        lr_kwargs = {
+            "C": float(params.get("C", 1.0)),
+            "penalty": params.get("penalty", "l2"),
+            "solver": "saga",
+            "max_iter": int(params.get("max_iter", 1000)),
+            "tol": 1e-3,
+            "class_weight": "balanced",
+            "random_state": int(params.get("random_state", 42)),
+            "n_jobs": -1,
+        }
+        model = Pipeline([
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(**lr_kwargs)),
+        ])
+        model.fit(X_train, y_train)
     else:
         raise ValueError(f"Неподдерживаемый тип модели: {model_type}")
 

@@ -30,6 +30,11 @@ PROCESSES = [
     ["collect_defillama_history", "--loop", "--interval-hours", "24"],
     ["collect_github_activity", "--loop", "--interval-hours", "12"],
     ["collect_coingecko_history", "--loop", "--interval-hours", "12"],
+    # Группа A (16.06.2026) — коллекторы, данные которых НЕ бэкфиллятся
+    ["collect_coinbase_premium", "--loop", "--interval", "15"],
+    ["collect_deribit_options", "--loop", "--interval", "30"],
+    # Группа C1 — BTC miner/network (бэкфиллится, медленная метрика)
+    ["collect_miner", "--loop", "--interval-hours", "6"],
     ["live_monitor"],  # Теперь live_monitor тоже запускается скрыто через watchdog
 ]
 

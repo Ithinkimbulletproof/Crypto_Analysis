@@ -68,13 +68,45 @@ BLOCK_SOURCE_COLUMNS: dict[str, list[str]] = {
         "cross_btc_dominance", "cross_eth_btc_ratio", "cross_vix_price",
         "fear_greed_index",
     ],
-    # mtf / fracdiff / wavelet / signature / ou не требуют внешних
-    # source-колонок (работают от OHLC(V)).
+    # B3 (16.06.2026): SSR из cross-asset mcap + DefiLlama стейблов; NVT из
+    # CoinMetrics mcap + transfer value (последний может быть пуст на free-tier).
+    "onchain_valuation": [
+        "cross_total_crypto_mcap", "cross_btc_dominance",
+        "onchain_stablecoin_mcap_total_usd",
+        "onchain_CapMrktCurUSD", "onchain_TxTfrValAdjUSD",
+    ],
+    # A3 (16.06.2026): Coinbase premium (source — get_coinbase_premium_df).
+    "coinbase_premium": ["cb_premium_bps"],
+    # A4/C2 (16.06.2026): Deribit options-implied (source — get_deribit_options_df).
+    "deribit_options": ["dvol", "skew_25d", "put_call_oi_ratio"],
+    # A1 (16.06.2026): OFI. Depth-уровень из уже собираемых total-depth;
+    # best-уровень — из новых best-size полей (data-pending).
+    "orderbook_ofi": [
+        "ob_total_bid_depth", "ob_total_ask_depth",
+        "ob_best_bid_price", "ob_best_bid_size",
+        "ob_best_ask_price", "ob_best_ask_size",
+    ],
+    # C1 (16.06.2026): miner/network (GLOBAL). hashrate/difficulty mandatory,
+    # mempool/fees optional (live-only).
+    "miner": [
+        "miner_hashrate", "miner_difficulty",
+        "miner_mempool_vbytes", "miner_fee_fastest",
+    ],
+    # B2 (16.06.2026): perp basis / funding term structure (source —
+    # get_funding_precise_df). basis/dispersion mandatory, spreads optional.
+    "perp_basis": [
+        "fp_funding_bybit", "fp_funding_binance", "fp_funding_okx",
+        "fp_mark_price", "fp_predicted_bybit",
+    ],
+    # mtf / fracdiff / wavelet / signature / ou / range_vol / complexity
+    # не требуют внешних source-колонок (работают от OHLC(V)).
     "mtf": [],
     "fracdiff": [],
     "wavelet": [],
     "signature": [],
     "ou": [],
+    "range_vol": [],
+    "complexity": [],
 }
 
 
@@ -176,6 +208,80 @@ FEATURE_REGISTRY.update(_specs("ou", "3.5.4", [
     "ou_phi", "ou_theta", "ou_half_life", "ou_zscore",
     "ou_equilibrium_dev", "ou_is_mean_reverting", "ou_is_trending",
 ], min_hist=72))
+
+# Phase 3.5.5 — range-based volatility (Garman-Klass / Rogers-Satchell / Parkinson)
+FEATURE_REGISTRY.update(_specs("range_vol", "3.5.5", [
+    "rv_parkinson", "rv_garman_klass", "rv_rogers_satchell",
+    "rv_gk_to_close_ratio", "rv_vol_of_vol",
+], min_hist=24))
+
+# Phase 3.5.6 — complexity / long-memory (Hurst / Higuchi FD / permutation entropy)
+FEATURE_REGISTRY.update(_specs("complexity", "3.5.6", [
+    "hurst_rs", "higuchi_fd", "perm_entropy", "hurst_regime",
+], min_hist=128))
+
+# B3 (16.06.2026) — on-chain valuation. SSR обязателен (входы подтверждены);
+# NVT необязателен (TxTfrValAdjUSD может быть Pro-gated/пустым на free-tier).
+FEATURE_REGISTRY.update(_specs("onchain_valuation", "2.1e-B3", [
+    "ssr", "ssr_zscore", "ssr_change_7d",
+], min_hist=720))
+for _nvt_feat in ("nvt", "nvt_signal", "nvt_zscore"):
+    FEATURE_REGISTRY[_nvt_feat] = FeatureSpec(
+        name=_nvt_feat, block="onchain_valuation", phase="2.1e-B3",
+        mandatory=False, min_history_hours=720,
+    )
+
+# A3 (16.06.2026) — Coinbase Premium derivatives. Источник cb_premium_bps
+# НЕ бэкфиллится → на реальных данных появится после старта коллектора;
+# audit проверяет ПРОВОДКУ на синтетике (cb_premium_bps в build_audit_sample).
+FEATURE_REGISTRY.update(_specs("coinbase_premium", "2.1c-A3", [
+    "cb_premium_ma_4h", "cb_premium_ma_24h", "cb_premium_zscore",
+    "cb_premium_streak", "cb_premium_sign_flip",
+], min_hist=168))
+
+# A4/C2 (16.06.2026) — Deribit options-implied. dvol бэкфиллится, skew/OI
+# live-only → на реальных данных появятся после старта коллектора (BTC/ETH).
+# audit проверяет проводку на синтетике (dvol/skew/pc в build_audit_sample).
+FEATURE_REGISTRY.update(_specs("deribit_options", "2.1f-A4", [
+    "dvol_zscore", "dvol_change_24h", "vrp",
+    "skew_25d_zscore", "pc_oi_ratio_zscore",
+], min_hist=168))
+
+# A1 (16.06.2026) — OFI. Depth-уровень mandatory (источники уже собираются);
+# best-level non-mandatory (новые best-size поля копятся с правки коллектора).
+FEATURE_REGISTRY.update(_specs("orderbook_ofi", "2.1b-A1", [
+    "ofi_depth", "ofi_depth_norm", "ofi_depth_zscore",
+    "ofi_depth_ma_6h", "ofi_sign_persistence",
+], min_hist=24))
+for _ofi_best in ("ofi_best", "ofi_best_zscore"):
+    FEATURE_REGISTRY[_ofi_best] = FeatureSpec(
+        name=_ofi_best, block="orderbook_ofi", phase="2.1b-A1",
+        mandatory=False, min_history_hours=24,
+    )
+
+# C1 (16.06.2026) — miner/network. Hash Ribbons + difficulty mandatory
+# (бэкфиллятся); mempool/fee — optional (live-only).
+FEATURE_REGISTRY.update(_specs("miner", "2.1e-C1", [
+    "hash_ribbon_ratio", "miner_capitulation", "miner_difficulty_change",
+], min_hist=1440))
+for _miner_opt in ("mempool_congestion", "miner_fee_pressure"):
+    FEATURE_REGISTRY[_miner_opt] = FeatureSpec(
+        name=_miner_opt, block="miner", phase="2.1e-C1",
+        mandatory=False, min_history_hours=168,
+    )
+
+# B2 (16.06.2026) — perp basis / funding term structure. basis/dispersion
+# mandatory (есть bybit funding); spreads/surprise/mark-basis optional
+# (зависят от binance/okx/predicted/mark, могут отсутствовать построчно).
+FEATURE_REGISTRY.update(_specs("perp_basis", "2.2-B2", [
+    "basis_annualized", "basis_annualized_zscore", "funding_dispersion",
+], min_hist=168))
+for _pb_opt in ("funding_spread_bin_by", "funding_predicted_surprise",
+                "perp_mark_basis"):
+    FEATURE_REGISTRY[_pb_opt] = FeatureSpec(
+        name=_pb_opt, block="perp_basis", phase="2.2-B2",
+        mandatory=False, min_history_hours=168,
+    )
 
 
 # ── Helpers ────────────────────────────────────────────────────────────

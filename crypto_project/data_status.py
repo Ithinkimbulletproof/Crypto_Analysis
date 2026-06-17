@@ -65,6 +65,10 @@ FRESHNESS_MIN = {
     "DollarBar":                  120,
     "TakerBuySellData":           120,
     "EstimatedLiquidationLevel":  120,
+    # Группа A/C (17.06.2026): новые коллекторы
+    "CoinbasePremium":             30,   # collect_coinbase_premium loop 15m
+    "DeribitOptionsData":          60,   # collect_deribit_options loop 30m
+    "MinerData":               60 * 8,   # collect_miner loop 6h (+ backfill)
     "ModelHealth":                 30,
     "PerformanceSnapshot":         30,
     "IndicatorData":              120,
@@ -114,6 +118,22 @@ TARGET_2026_07_07 = {
     "NewsHeadline":                  3_500,
     "CrossAssetData":                1_700,
     "DollarBar":                    20_000,
+    # Группа A/C (17.06.2026): live-старт 2026-06-17, таргет к 17 июля (~30 дней
+    # на 13ч/день non-24/7). CoinbasePremium — чистейший gauge зрелости live-only
+    # фич (без backfill: 18 пар × ~15м). Deribit/Miner включают backfill → их %
+    # высокий сразу; ориентир зрелости skew/OFI — по CoinbasePremium.
+    "CoinbasePremium":              20_000,
+    "DeribitOptionsData":            3_800,
+    "MinerData":                     1_200,
+}
+
+# Дата старта live-накопления (для корректного % прогресса и Track).
+# Реал-тайм стартовал 2026-04-07; коллекторы Группы A/C — с 2026-06-17.
+DEFAULT_COLLECTION_START = date(2026, 4, 7)
+COLLECTION_START = {
+    "CoinbasePremium":    date(2026, 6, 17),
+    "DeribitOptionsData": date(2026, 6, 17),
+    "MinerData":          date(2026, 6, 17),
 }
 
 TS_CANDIDATES = [
@@ -127,7 +147,10 @@ EXPECTED_COLLECTORS = {
     "collect_sentiment", "collect_news", "collect_onchain",
     "collect_funding_rates", "collect_google_trends", "collect_cg_volume",
     "collect_coinmetrics", "collect_defillama_history",
-    "collect_github_activity", "collect_coingecko_history", "live_monitor",
+    "collect_github_activity", "collect_coingecko_history",
+    # Группа A/C (17.06.2026)
+    "collect_coinbase_premium", "collect_deribit_options", "collect_miner",
+    "live_monitor",
 }
 
 
@@ -252,7 +275,9 @@ def main() -> int:
         if target:
             pct = n_total / target * 100
             progress = f"{pct:5.1f}%"
-            on_track = "OK" if pct >= _expected_progress_pct(today, target_date) else "LAG"
+            coll_start = COLLECTION_START.get(name, DEFAULT_COLLECTION_START)
+            on_track = ("OK" if pct >= _expected_progress_pct(today, target_date, coll_start)
+                        else "LAG")
         else:
             progress = "—"
             on_track = "—"
@@ -401,13 +426,14 @@ def main() -> int:
     return 0
 
 
-def _expected_progress_pct(today: date, target_date: date) -> float:
+def _expected_progress_pct(today: date, target_date: date,
+                           start: date = DEFAULT_COLLECTION_START) -> float:
     """
-    Сколько % таргета должно быть накоплено к сегодняшнему дню,
-    если линейно идти от 2026-04-07 (старт реал-тайма) до target_date.
+    Сколько % таргета должно быть накоплено к сегодняшнему дню при линейном
+    накоплении от ``start`` (по умолчанию 2026-04-07 — старт реал-тайма; для
+    коллекторов Группы A/C — 2026-06-17, см. COLLECTION_START) до target_date.
     Backfilled-таблицы всегда будут over 100% — это ОК.
     """
-    start = date(2026, 4, 7)
     total_days = max((target_date - start).days, 1)
     elapsed = max((today - start).days, 0)
     return min(elapsed / total_days * 100, 100.0)

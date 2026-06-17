@@ -29,7 +29,11 @@ logger = logging.getLogger(__name__)
 # (wavelet) / 3.5.3 (signatures) / 3.5.4 (OU). Первая полноценная заморозка
 # перед bulk-tune; прежний лейбл 2026.04.17 не использовался (студий/снапшота
 # не было).
-FEATURE_FREEZE_VERSION = "2026.05.30"
+# 2026.06.17 — research-дополнение (Группы A/B/C): +76 колонок — B1 range-vol,
+# B4 complexity (Hurst/Higuchi/entropy), B3 SSR/NVT, B2 perp-basis/funding-
+# dispersion, A3 Coinbase premium, A4/C2 Deribit DVOL/skew/VRP, A1 OFI,
+# C1 miner/Hash-Ribbons. Снапшот пересоздан freeze_features --force.
+FEATURE_FREEZE_VERSION = "2026.06.17"
 
 SNAPSHOT_DIR = Path("hyperparams")
 

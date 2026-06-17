@@ -75,6 +75,36 @@ def build_audit_sample(n: int = 24 * 120, seed: int = 42) -> pd.DataFrame:
         "cross_eth_btc_ratio": rng.uniform(0.04, 0.07, n),
         "cross_vix_price": rng.uniform(10, 30, n),
         "fear_greed_index": rng.uniform(10, 90, n),
+        # B3 (16.06.2026) — on-chain valuation source columns
+        "cross_total_crypto_mcap": rng.uniform(1.8e12, 2.2e12, n),
+        "onchain_stablecoin_mcap_total_usd": rng.uniform(1.4e11, 1.6e11, n),
+        "onchain_CapMrktCurUSD": rng.uniform(0.9e12, 1.1e12, n),
+        "onchain_TxTfrValAdjUSD": rng.uniform(4e9, 6e9, n),
+        # A3 (16.06.2026) — Coinbase premium source column
+        "cb_premium_bps": rng.normal(0.0, 8.0, n),
+        # A4/C2 (16.06.2026) — Deribit options-implied source columns
+        "dvol": rng.uniform(40, 80, n),
+        "skew_25d": rng.normal(2.0, 3.0, n),
+        "put_call_oi_ratio": rng.uniform(0.5, 1.8, n),
+        # A1 (16.06.2026) — OFI source columns (depth + best-level)
+        "ob_total_bid_depth": rng.uniform(5e5, 2e6, n),
+        "ob_total_ask_depth": rng.uniform(5e5, 2e6, n),
+        "ob_best_bid_price": close - rng.uniform(0.01, 0.1, n),
+        "ob_best_bid_size": rng.uniform(1e4, 1e5, n),
+        "ob_best_ask_price": close + rng.uniform(0.01, 0.1, n),
+        "ob_best_ask_size": rng.uniform(1e4, 1e5, n),
+        # C1 (16.06.2026) — miner/network source columns (GLOBAL BTC)
+        "miner_hashrate": 6e20 + np.cumsum(rng.normal(0, 1e18, n)),
+        "miner_difficulty": 8e13 + np.cumsum(rng.normal(0, 1e11, n)),
+        "miner_mempool_vbytes": rng.uniform(2e6, 2e8, n),
+        "miner_mempool_total_fee": rng.uniform(0.5, 50.0, n),
+        "miner_fee_fastest": rng.uniform(5, 200, n),
+        # B2 (16.06.2026) — perp basis / funding term structure source columns
+        "fp_funding_bybit": rng.normal(0.0001, 0.0003, n),
+        "fp_funding_binance": rng.normal(0.0001, 0.0003, n),
+        "fp_funding_okx": rng.normal(0.0001, 0.0003, n),
+        "fp_mark_price": close + rng.normal(0, 0.05, n),
+        "fp_predicted_bybit": rng.normal(0.0001, 0.0003, n),
     })
     return df
 

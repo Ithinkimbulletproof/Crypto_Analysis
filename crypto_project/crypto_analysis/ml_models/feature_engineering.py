@@ -1480,6 +1480,154 @@ class FeatureEngineer:
             return df
         return add_ou_features(df)
 
+    def create_range_vol_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Phase 3.5.5 — range-based оценки волатильности (GK/RS/Parkinson).
+
+        Используют весь бар O/H/L/C → в ~5-7× эффективнее close-to-close std.
+        Look-ahead-safe (per-bar оценка + trailing rolling) и chunk-aware.
+        ``ENABLE_RANGE_VOL_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.range_vol_features import (
+            add_range_vol_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_RANGE_VOL_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_range_vol_features(df)
+
+    def create_complexity_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Phase 3.5.6 — complexity / long-memory фичи.
+
+        Hurst (R/S) — персистентность (ортогонально OU = скорости возврата);
+        Higuchi fractal dimension — изломанность траектории; permutation entropy
+        — предсказуемость ряда доходностей. Look-ahead-safe (trailing-окно) и
+        chunk-aware. ``ENABLE_COMPLEXITY_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.complexity_features import (
+            add_complexity_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_COMPLEXITY_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_complexity_features(df)
+
+    def create_onchain_valuation_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа B3 — SSR + NVT/NVT-Signal поверх уже собираемых данных.
+
+        SSR = BTC mcap (cross-asset) / stablecoin supply (DefiLlama); NVT =
+        mcap / on-chain transfer value (CoinMetrics, defensive — no-op если
+        TxTfrValAdjUSD пуст на free-tier). Chunk-aware z-score.
+        ``ENABLE_ONCHAIN_VALUATION_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.onchain_valuation_features import (
+            add_onchain_valuation_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_ONCHAIN_VALUATION_FEATURES", "1") in (
+            "0", "false", "False",
+        ):
+            return df
+        return add_onchain_valuation_features(df)
+
+    def create_coinbase_premium_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа A3 — Coinbase Premium derivative-фичи поверх cb_premium_bps.
+
+        Прокси спроса институционалов США. Chunk-aware z-score/streak. No-op
+        если cb_premium_bps нет (коллектор ещё копит).
+        ``ENABLE_COINBASE_PREMIUM_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.coinbase_premium_features import (
+            add_coinbase_premium_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_COINBASE_PREMIUM_FEATURES", "1") in (
+            "0", "false", "False",
+        ):
+            return df
+        return add_coinbase_premium_features(df)
+
+    def create_deribit_options_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа A4/C2 — Deribit options-implied фичи (DVOL/skew/VRP).
+
+        VRP = implied (DVOL) − realized vol; forward-looking risk pricing.
+        BTC/ETH только (SOL → NaN). Chunk-aware z-score. No-op если нет
+        implied-колонок. ``ENABLE_DERIBIT_OPTIONS_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.deribit_options_features import (
+            add_deribit_options_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_DERIBIT_OPTIONS_FEATURES", "1") in (
+            "0", "false", "False",
+        ):
+            return df
+        return add_deribit_options_features(df)
+
+    def create_ofi_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа A1 — Order Flow Imbalance (Cont–Kukanov).
+
+        Depth-OFI (из ob_total_*_depth, сразу) + best-level Cont OFI (из
+        новых best-size полей, после накопления). ПОТОК vs УРОВЕНЬ —
+        ортогонально ob_pressure_score. ``ENABLE_OFI_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.ofi_features import add_ofi_features
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_OFI_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_ofi_features(df)
+
+    def create_miner_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа C1 — Bitcoin miner/network фичи (Hash Ribbons, difficulty,
+        mempool). BTC-макро (раздаётся всем парам). Chunk-aware. No-op если
+        нет miner_*. ``ENABLE_MINER_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.miner_features import add_miner_features
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_MINER_FEATURES", "1") in ("0", "false", "False"):
+            return df
+        return add_miner_features(df)
+
+    def create_perp_basis_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Группа B2 — perp basis + cross-venue funding term structure.
+
+        basis_annualized / funding_dispersion / spreads из FundingRatePrecise
+        (Bybit/Binance/OKX). Chunk-aware z-score. No-op если нет fp_*.
+        ``ENABLE_PERP_BASIS_FEATURES=0`` → no-op.
+        """
+        import os as _os
+        from crypto_analysis.ml_models.perp_basis_features import (
+            add_perp_basis_features,
+        )
+
+        if df.empty:
+            return df
+        if _os.getenv("ENABLE_PERP_BASIS_FEATURES", "1") in (
+            "0", "false", "False",
+        ):
+            return df
+        return add_perp_basis_features(df)
+
     def create_interaction_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
 
@@ -1559,6 +1707,24 @@ class FeatureEngineer:
         df = self.create_cross_asset_features(df)
         logger.info("✅ Созданы cross-asset признаки")
 
+        df = self.create_onchain_valuation_features(df)
+        logger.info("✅ Созданы on-chain valuation признаки (SSR/NVT, Группа B3)")
+
+        df = self.create_coinbase_premium_features(df)
+        logger.info("✅ Созданы Coinbase premium признаки (Группа A3)")
+
+        df = self.create_deribit_options_features(df)
+        logger.info("✅ Созданы Deribit options-implied признаки (DVOL/skew/VRP, A4)")
+
+        df = self.create_ofi_features(df)
+        logger.info("✅ Созданы OFI признаки (Cont–Kukanov, Группа A1)")
+
+        df = self.create_miner_features(df)
+        logger.info("✅ Созданы miner/network признаки (Hash Ribbons, Группа C1)")
+
+        df = self.create_perp_basis_features(df)
+        logger.info("✅ Созданы perp-basis / funding term structure признаки (Группа B2)")
+
         df = self.create_liquidation_features(df)
         logger.info("✅ Созданы liquidation признаки")
 
@@ -1579,6 +1745,12 @@ class FeatureEngineer:
 
         df = self.create_ou_features(df)
         logger.info("✅ Созданы OU mean-reversion признаки (Фаза 3.5.4)")
+
+        df = self.create_range_vol_features(df)
+        logger.info("✅ Созданы range-based vol признаки (GK/RS/Parkinson, Фаза 3.5.5)")
+
+        df = self.create_complexity_features(df)
+        logger.info("✅ Созданы complexity признаки (Hurst/Higuchi/perm-entropy, Фаза 3.5.6)")
 
         df = self.create_interaction_features(df)
         logger.info("✅ Созданы базовые взаимодействующие признаки")

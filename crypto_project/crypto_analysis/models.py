@@ -368,6 +368,13 @@ class OrderbookSnapshot(models.Model):
     best_ask = models.FloatField()
     spread_bps = models.FloatField(help_text="Spread in basis points")
 
+    # A1 (16.06.2026): best-level size для Cont-Kukanov OFI (L2-дельты не
+    # бэкфиллятся). Nullable — старые снимки их не имеют.
+    best_bid_size = models.FloatField(null=True, blank=True,
+                                      help_text="Size at best bid (USD)")
+    best_ask_size = models.FloatField(null=True, blank=True,
+                                      help_text="Size at best ask (USD)")
+
     # Imbalance signals (самые предиктивные, IC 0.05-0.065)
     imbalance_top1 = models.FloatField(help_text="(bid1-ask1)/(bid1+ask1)")
     imbalance_top5 = models.FloatField(help_text="Same across top 5 levels")
@@ -1215,3 +1222,103 @@ class RetrainEvent(models.Model):
         return (f"Retrain {self.currency} {self.horizon} "
                 f"[{self.trigger}→{self.action}] {dur} "
                 f"@ {self.started_at:%Y-%m-%d %H:%M}")
+
+
+class CoinbasePremium(models.Model):
+    """
+    Coinbase Premium Index (Группа A3, 16.06.2026) — прокси спроса
+    институционалов США. premium_bps = (Coinbase USD price − offshore USDT
+    price) / offshore × 10000. Считается self-computed через ccxt (Coinbase
+    public fetch_ticker, без ключа) минус уже собираемая offshore-цена.
+
+    ПОЧЕМУ ЖИВОЕ НАКОПЛЕНИЕ КРИТИЧНО: premium — point-in-time величина,
+    не бэкфиллится (исторический спред Coinbase↔offshore по тикам не
+    восстановить). Поэтому копим с момента запуска коллектора.
+    """
+    symbol = models.CharField(max_length=20, db_index=True,
+                              help_text="BTC/USDT, ETH/USDT, SOL/USDT")
+    timestamp = models.DateTimeField(db_index=True)
+
+    coinbase_price = models.FloatField(null=True, blank=True,
+                                       help_text="Coinbase USD spot price")
+    offshore_price = models.FloatField(null=True, blank=True,
+                                       help_text="Bybit/Binance USDT price")
+    premium_bps = models.FloatField(null=True, blank=True,
+                                    help_text="(cb − offshore)/offshore × 1e4")
+
+    class Meta:
+        unique_together = ("symbol", "timestamp")
+        indexes = [
+            models.Index(fields=["symbol", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        p = f"{self.premium_bps:.1f}bps" if self.premium_bps is not None else "—"
+        return f"CBprem {self.symbol} {self.timestamp:%Y-%m-%d %H:%M} = {p}"
+
+
+class DeribitOptionsData(models.Model):
+    """
+    Deribit options-implied (Группа A4/C2, 16.06.2026) — публичный API, без ключа.
+    Только BTC/ETH (SOL опционов на Deribit нет).
+
+    * dvol — DVOL implied-vol индекс (30d annualized vol, %). БЭКФИЛЛИТСЯ до 2021
+      (public/get_volatility_index_data).
+    * skew_25d — 25-delta risk reversal proxy (OTM put IV − OTM call IV, vol pts),
+      ближняя экспирация. LIVE-only (book summary).
+    * put_call_oi_ratio — Σ put OI / Σ call OI (ближняя экспирация). LIVE-only.
+
+    Forward-looking risk pricing — ортогонально backward-realized vol (ATR/wavelet).
+    """
+    currency = models.CharField(max_length=10, db_index=True, help_text="BTC | ETH")
+    timestamp = models.DateTimeField(db_index=True)
+
+    dvol = models.FloatField(null=True, blank=True,
+                             help_text="DVOL implied vol index (annualized %)")
+    skew_25d = models.FloatField(null=True, blank=True,
+                                 help_text="25d risk reversal proxy (put IV − call IV)")
+    put_call_oi_ratio = models.FloatField(null=True, blank=True,
+                                          help_text="Σ put OI / Σ call OI (near expiry)")
+
+    class Meta:
+        unique_together = ("currency", "timestamp")
+        indexes = [
+            models.Index(fields=["currency", "timestamp"]),
+            models.Index(fields=["timestamp"]),
+        ]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        d = f"DVOL={self.dvol:.1f}" if self.dvol is not None else "no DVOL"
+        return f"Deribit {self.currency} {self.timestamp:%Y-%m-%d %H:%M} {d}"
+
+
+class MinerData(models.Model):
+    """
+    Bitcoin miner / network economics (Группа C1, 16.06.2026) — mempool.space +
+    blockchain.info, бесплатно, без ключа. GLOBAL BTC-метрика (раздаётся всем
+    парам как макро-фон).
+
+    hashrate/difficulty БЭКФИЛЛЯТСЯ (история на годы); mempool/fees — live-only
+    (медленные daily-метрики, gaps от non-24/7 не критичны).
+    """
+    timestamp = models.DateTimeField(unique=True, db_index=True)
+
+    hashrate = models.FloatField(null=True, blank=True, help_text="Network hashrate (H/s)")
+    difficulty = models.FloatField(null=True, blank=True)
+    mempool_vbytes = models.FloatField(null=True, blank=True,
+                                       help_text="Mempool size (vbytes)")
+    mempool_total_fee = models.FloatField(null=True, blank=True,
+                                          help_text="Pending fees (BTC)")
+    fee_fastest = models.FloatField(null=True, blank=True,
+                                    help_text="Recommended fastest fee (sat/vB)")
+
+    class Meta:
+        indexes = [models.Index(fields=["timestamp"])]
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        h = f"{self.hashrate:.2e}H/s" if self.hashrate else "no hashrate"
+        return f"Miner {self.timestamp:%Y-%m-%d %H:%M} {h}"

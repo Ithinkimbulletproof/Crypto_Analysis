@@ -121,6 +121,9 @@ def _compute_features(book: _BookState, mid: float) -> dict | None:
         "mid_price": round(mid, 8),
         "best_bid": best_bid_p,
         "best_ask": best_ask_p,
+        # A1 (16.06.2026): best-level size (USD) для Cont-Kukanov OFI.
+        "best_bid_size": round(best_bid_p * best_bid_s, 2),
+        "best_ask_size": round(best_ask_p * best_ask_s, 2),
         "spread_bps": round(spread_bps, 4),
         "imbalance_top1": round(imb1, 6),
         "imbalance_top5": round(imb5, 6),
