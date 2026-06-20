@@ -1651,112 +1651,112 @@ class FeatureEngineer:
         return df
     
     def engineer_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        logger.info("🔧 Начинаем Feature Engineering...")
+        logger.debug("🔧 Начинаем Feature Engineering...")
         
         df = self.create_price_features(df)
-        logger.info("✅ Созданы ценовые признаки")
+        logger.debug("✅ Созданы ценовые признаки")
         
         df = self.create_moving_averages(df)
-        logger.info("✅ Созданы скользящие средние")
+        logger.debug("✅ Созданы скользящие средние")
         
         df = self.create_volatility_features(df)
-        logger.info("✅ Созданы признаки волатильности")
+        logger.debug("✅ Созданы признаки волатильности")
         
         df = self.create_volume_features(df)
-        logger.info("✅ Созданы признаки объема (OBV, CVD и др.)")
+        logger.debug("✅ Созданы признаки объема (OBV, CVD и др.)")
 
         df = self.create_derivatives_features(df)
-        logger.info("✅ Созданы деривативные признаки (funding, OI, L/S)")
+        logger.debug("✅ Созданы деривативные признаки (funding, OI, L/S)")
 
         df = self.create_funding_features(df)
-        logger.info("✅ Созданы funding-as-signal признаки (Фаза 2.2)")
+        logger.debug("✅ Созданы funding-as-signal признаки (Фаза 2.2)")
 
         df = self.create_technical_indicators(df)
-        logger.info("✅ Созданы технические индикаторы")
+        logger.debug("✅ Созданы технические индикаторы")
 
         df = self.create_multitimeframe_features(df)
-        logger.info("✅ Созданы мульти-таймфрейм признаки (4h, 1d)")
+        logger.debug("✅ Созданы мульти-таймфрейм признаки (4h, 1d)")
 
         df = self.create_real_mtf_features(df)
-        logger.info("✅ Созданы real-MTF признаки (true 4h/1d OHLC + consensus, Фаза 3.1)")
+        logger.debug("✅ Созданы real-MTF признаки (true 4h/1d OHLC + consensus, Фаза 3.1)")
 
         df = self.create_vwap_features(df)
-        logger.info("✅ Созданы VWAP признаки")
+        logger.debug("✅ Созданы VWAP признаки")
 
         df = self.create_mfi_features(df)
-        logger.info("✅ Созданы MFI признаки")
+        logger.debug("✅ Созданы MFI признаки")
 
         df = self.create_candlestick_features(df)
-        logger.info("✅ Созданы свечные паттерны")
+        logger.debug("✅ Созданы свечные паттерны")
         
         df = self.create_regime_features(df)
-        logger.info("✅ Созданы режимные признаки")
+        logger.debug("✅ Созданы режимные признаки")
         
         df = self.create_temporal_patterns(df)
-        logger.info("✅ Созданы временные паттерны")
+        logger.debug("✅ Созданы временные паттерны")
         
         df = self.create_momentum_features(df)
-        logger.info("✅ Созданы моментные признаки")
+        logger.debug("✅ Созданы моментные признаки")
         
         df = self.create_normalized_features(df)
-        logger.info("✅ Созданы нормализованные признаки")
+        logger.debug("✅ Созданы нормализованные признаки")
         
         df = self.create_onchain_features(df)
-        logger.info("✅ Созданы on-chain признаки")
+        logger.debug("✅ Созданы on-chain признаки")
 
         df = self.create_cross_asset_features(df)
-        logger.info("✅ Созданы cross-asset признаки")
+        logger.debug("✅ Созданы cross-asset признаки")
 
         df = self.create_onchain_valuation_features(df)
-        logger.info("✅ Созданы on-chain valuation признаки (SSR/NVT, Группа B3)")
+        logger.debug("✅ Созданы on-chain valuation признаки (SSR/NVT, Группа B3)")
 
         df = self.create_coinbase_premium_features(df)
-        logger.info("✅ Созданы Coinbase premium признаки (Группа A3)")
+        logger.debug("✅ Созданы Coinbase premium признаки (Группа A3)")
 
         df = self.create_deribit_options_features(df)
-        logger.info("✅ Созданы Deribit options-implied признаки (DVOL/skew/VRP, A4)")
+        logger.debug("✅ Созданы Deribit options-implied признаки (DVOL/skew/VRP, A4)")
 
         df = self.create_ofi_features(df)
-        logger.info("✅ Созданы OFI признаки (Cont–Kukanov, Группа A1)")
+        logger.debug("✅ Созданы OFI признаки (Cont–Kukanov, Группа A1)")
 
         df = self.create_miner_features(df)
-        logger.info("✅ Созданы miner/network признаки (Hash Ribbons, Группа C1)")
+        logger.debug("✅ Созданы miner/network признаки (Hash Ribbons, Группа C1)")
 
         df = self.create_perp_basis_features(df)
-        logger.info("✅ Созданы perp-basis / funding term structure признаки (Группа B2)")
+        logger.debug("✅ Созданы perp-basis / funding term structure признаки (Группа B2)")
 
         df = self.create_liquidation_features(df)
-        logger.info("✅ Созданы liquidation признаки")
+        logger.debug("✅ Созданы liquidation признаки")
 
         df = self.create_orderbook_features(df)
-        logger.info("✅ Созданы orderbook признаки")
+        logger.debug("✅ Созданы orderbook признаки")
 
         df = self.create_sentiment_features(df)
-        logger.info("✅ Созданы sentiment признаки")
+        logger.debug("✅ Созданы sentiment признаки")
 
         df = self.create_fracdiff_features(df)
-        logger.info("✅ Созданы fractional-diff признаки (Фаза 3.0)")
+        logger.debug("✅ Созданы fractional-diff признаки (Фаза 3.0)")
 
         df = self.create_wavelet_features(df)
-        logger.info("✅ Созданы wavelet multi-resolution признаки (Фаза 3.5.2)")
+        logger.debug("✅ Созданы wavelet multi-resolution признаки (Фаза 3.5.2)")
 
         df = self.create_signature_features(df)
-        logger.info("✅ Созданы path-signature признаки (Фаза 3.5.3)")
+        logger.debug("✅ Созданы path-signature признаки (Фаза 3.5.3)")
 
         df = self.create_ou_features(df)
-        logger.info("✅ Созданы OU mean-reversion признаки (Фаза 3.5.4)")
+        logger.debug("✅ Созданы OU mean-reversion признаки (Фаза 3.5.4)")
 
         df = self.create_range_vol_features(df)
-        logger.info("✅ Созданы range-based vol признаки (GK/RS/Parkinson, Фаза 3.5.5)")
+        logger.debug("✅ Созданы range-based vol признаки (GK/RS/Parkinson, Фаза 3.5.5)")
 
         df = self.create_complexity_features(df)
-        logger.info("✅ Созданы complexity признаки (Hurst/Higuchi/perm-entropy, Фаза 3.5.6)")
+        logger.debug("✅ Созданы complexity признаки (Hurst/Higuchi/perm-entropy, Фаза 3.5.6)")
 
         df = self.create_interaction_features(df)
-        logger.info("✅ Созданы базовые взаимодействующие признаки")
+        logger.debug("✅ Созданы базовые взаимодействующие признаки")
         
         df = self.create_advanced_interactions(df)
-        logger.info("✅ Созданы продвинутые взаимодействующие признаки")
+        logger.debug("✅ Созданы продвинутые взаимодействующие признаки")
 
         df = df.replace([np.inf, -np.inf], np.nan)
 

@@ -35,7 +35,13 @@ PROCESSES = [
     ["collect_deribit_options", "--loop", "--interval", "30"],
     # Группа C1 — BTC miner/network (бэкфиллится, медленная метрика)
     ["collect_miner", "--loop", "--interval-hours", "6"],
-    ["live_monitor"],  # Теперь live_monitor тоже запускается скрыто через watchdog
+    # live_monitor ОТКЛЮЧЁН до Фазы 6.0 (paper trading). Причины: live-сигналы
+    # выключены (SIGNAL_ENABLED_LIVE=0), а на старте он падает с Bybit ErrCode
+    # 10010 "Unmatched IP" (ключ привязан к другому IP) → watchdog крутил его в
+    # крэш-луп каждые 5 мин (+ переставал обновлять ModelHealth/PerformanceSnapshot).
+    # Сейчас просто копим данные. Вернуть к 6.0: раскомментировать строку ниже
+    # + поправить IP-whitelist ключа (или прописать BYBIT_API_KEY_2 с текущим IP).
+    # ["live_monitor"],
 ]
 
 def main():

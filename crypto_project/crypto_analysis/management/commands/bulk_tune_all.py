@@ -52,7 +52,8 @@ class Command(BaseCommand):
             "--pairs",
             type=str,
             default="",
-            help="Пары через запятую. По умолчанию — SIGNAL_PAIRS",
+            help="Пары через запятую. По умолчанию — ВСЕ (CRYPTOPAIRS, 21): полный "
+                 "список не теряется. Тюнить пачками: --pairs BTC/USDT,ETH/USDT,SOL/USDT",
         )
         parser.add_argument(
             "--warmup",
@@ -68,14 +69,19 @@ class Command(BaseCommand):
         parser.add_argument(
             "--models",
             type=str,
-            default="xgb,lgb,catboost",
-            help="Модели через запятую (default: xgb,lgb,catboost)",
+            default="xgb,lgb,catboost,logreg,lstm",
+            help="Модели через запятую (default: ВСЕ 5 — xgb,lgb,catboost,logreg,lstm). "
+                 "База без флагов тюнит полный ансамбль; сузить можно явным --models.",
         )
         parser.add_argument(
             "--horizons",
             type=str,
-            default="24h",
-            help="Горизонты через запятую (default: 24h)",
+            default="4h,24h,7d",
+            help="Горизонты через запятую (default: 4h,24h,7d — все горизонты). "
+                 "Дефолт включает 7d, поэтому базовая команда без флагов "
+                 "покрывает полный набор; флаг указывать не нужно. NB: если всё же "
+                 "передаёте вручную в PowerShell — берите в кавычки "
+                 "(--horizons \"4h,24h,7d\"), иначе 7d парсится как decimal 7.",
         )
         parser.add_argument(
             "--skip-audit",
@@ -118,7 +124,10 @@ class Command(BaseCommand):
         if raw_pairs:
             pairs = [p.strip() for p in raw_pairs.split(",") if p.strip()]
         else:
-            pairs = list(getattr(settings, "SIGNAL_PAIRS", ["BTC/USDT", "ETH/USDT", "SOL/USDT"]))
+            # Дефолт = весь универсум (CRYPTOPAIRS), чтобы «без флагов = всё» и
+            # общий список не терялся. На практике тюним пачками через --pairs.
+            pairs = list(getattr(settings, "CRYPTOPAIRS",
+                                 ["BTC/USDT", "ETH/USDT", "SOL/USDT"]))
 
         models = [m.strip() for m in options["models"].split(",")]
         horizons = [h.strip() for h in options["horizons"].split(",")]
@@ -185,7 +194,9 @@ class Command(BaseCommand):
         os.makedirs("hyperparams", exist_ok=True)
 
         self.stdout.write("Загрузка данных...")
-        data_by_currency = load_and_preprocess_data_by_currency()
+        # Грузим ровно запрошенный батч пар (а не жёстко SIGNAL_PAIRS), чтобы
+        # тюнить любую пару из общего универсума пачками.
+        data_by_currency = load_and_preprocess_data_by_currency(pairs=pairs)
         
         for pair in pairs:
             safe_pair = pair.replace("/", "_")

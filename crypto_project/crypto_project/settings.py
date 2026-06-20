@@ -101,12 +101,18 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 
+# Per-process лог-файл: каждый процесс (коллектор/команда/live_monitor) пишет в
+# logs/<команда>.log. Один писатель на файл ⇒ rename-ротация работает на Windows
+# и сразу видно, чем занят и не падает ли конкретный инструмент. См. log_handlers.
+from crypto_project.log_handlers import process_log_name  # noqa: E402
+PROC_LOG_NAME = process_log_name()
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
         'verbose': {
-            'format': '{levelname} {asctime} {module} {message}',
+            'format': '{levelname} {asctime} {name} {message}',
             'style': '{',
         },
         'simple': {
@@ -120,15 +126,15 @@ LOGGING = {
             'formatter': 'verbose',
         },
         'file': {
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': str(LOG_DIR / 'crypto_analysis.log'),
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
+            'filename': str(LOG_DIR / f'{PROC_LOG_NAME}.log'),
             'maxBytes': 10 * 1024 * 1024,
             'backupCount': 5,
             'formatter': 'verbose',
             'encoding': 'utf-8',
         },
         'file_monitor': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'live_monitor.log'),
             'maxBytes': 10 * 1024 * 1024,
             'backupCount': 5,
@@ -136,7 +142,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_liquidation': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_liquidation.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -144,7 +150,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_orderbook': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_orderbook.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -152,7 +158,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_derivatives': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_derivatives.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -160,7 +166,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_crossasset': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_crossasset.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -168,7 +174,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_sentiment': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_sentiment.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -176,7 +182,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_news': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_news.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -184,7 +190,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_trades': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_trades.log'),
             'maxBytes': 10 * 1024 * 1024,
             'backupCount': 5,
@@ -192,7 +198,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_onchain': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_onchain.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -200,7 +206,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_funding': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_funding.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -208,7 +214,7 @@ LOGGING = {
             'encoding': 'utf-8',
         },
         'file_gtrends': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
             'filename': str(LOG_DIR / 'collector_gtrends.log'),
             'maxBytes': 5 * 1024 * 1024,
             'backupCount': 3,
@@ -223,9 +229,16 @@ LOGGING = {
     'loggers': {
         'django': {
             'handlers': ['console', 'file'],
-            'level': 'INFO',
+            'level': 'WARNING',
             'propagate': False,
         },
+        # Сторонние шумные логгеры: режем INFO/DEBUG, чтобы не топить per-tool
+        # файлы (наследуют root-хендлеры через propagate).
+        'urllib3': {'level': 'WARNING'},
+        'websocket': {'level': 'ERROR'},
+        'optuna': {'level': 'WARNING'},
+        'ccxt': {'level': 'WARNING'},
+        'matplotlib': {'level': 'WARNING'},
         'crypto_analysis': {
             'handlers': ['console', 'file'],
             'level': 'INFO',

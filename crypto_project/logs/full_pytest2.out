@@ -1,0 +1,24 @@
+........................................................................ [  8%]
+........................................................................ [ 17%]
+........................................................................ [ 26%]
+........................................................................ [ 35%]
+........................................................................ [ 44%]
+........................................................................ [ 52%]
+........................................................................ [ 61%]
+........................................................................ [ 70%]
+........................................................................ [ 79%]
+........................................................................ [ 88%]
+........................................................................ [ 96%]
+.........................                                                [100%]
+============================== warnings summary ===============================
+tests/test_logreg_tuning.py::TestGetBestParamsSmoke::test_logreg_end_to_end
+  C:\Program Files\PyProjects\Crypto_Analysis\.venv\Lib\site-packages\optuna\_experimental.py:32: ExperimentalWarning: Argument ``multivariate`` is an experimental feature. The interface can change in the future.
+    warnings.warn(
+
+tests/test_logreg_tuning.py::TestGetBestParamsSmoke::test_logreg_end_to_end
+  C:\Program Files\PyProjects\Crypto_Analysis\.venv\Lib\site-packages\optuna\_experimental.py:32: ExperimentalWarning: Argument ``group`` is an experimental feature. The interface can change in the future.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+817 passed, 2 warnings in 51.06s
+PYTEST_EXIT=0 Fri Jun 19 21:09:38 RTZ 2026

@@ -22,10 +22,16 @@ _pair_map_cache = None  # {offshore_sym 'BTC/USDT': coinbase_sym 'BTC/USD'}
 def _exchanges():
     global _coinbase, _bybit
     import ccxt
+    # Явный timeout + rate-limit: без него подвисший сокет (TLS/DNS stall) на
+    # fetch_ticker может заморозить весь while-True цикл на ЧАСЫ (cb_premium НЕ
+    # бэкфиллится → безвозвратно потерянные данные, а это датчик зрелости 3.6).
+    # 15s → fetch гарантированно отвалится, snapshot поймает исключение, цикл
+    # продолжится со следующего интервала. (17.06.2026: цикл завис именно так.)
+    _opts = {"timeout": 15000, "enableRateLimit": True}
     if _coinbase is None:
-        _coinbase = ccxt.coinbase()
+        _coinbase = ccxt.coinbase(_opts)
     if _bybit is None:
-        _bybit = ccxt.bybit()
+        _bybit = ccxt.bybit(_opts)
     return _coinbase, _bybit
 
 

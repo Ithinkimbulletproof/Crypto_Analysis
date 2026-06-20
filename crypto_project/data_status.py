@@ -91,6 +91,12 @@ TOLERATED_STALE = {
     "BinanceLiquidationData",
 }
 
+# Таблицы, которые наполняет prepare_data (run_complete_data_fetch) ПАЧКОЙ, а не
+# непрерывным коллектором. Их «свежесть» = «когда последний раз гонялся
+# prepare_data», поэтому STALE между запусками — НОРМА, не авария. Биржа отдаёт
+# историю свечей, так что июльский prepare_data дотянет их до текущего момента.
+BATCH_FETCHED = {"MarketData", "IndicatorData", "DerivativesData"}
+
 # Поля, в которых timestamp указывает на БУДУЩИЙ момент (next funding /
 # next sentiment slot). Для них отрицательный Age — норма, не STALE.
 FUTURE_TS_FIELDS = {"funding_time"}
@@ -260,7 +266,9 @@ def main() -> int:
         age_for_check = max(age_min, 0) if age_min is not None else None
 
         limit = FRESHNESS_MIN.get(name, "skip")
-        if limit == "skip" or limit is None or ts is None:
+        if name in BATCH_FETCHED:
+            freshness = "BATCH"      # наполняется prepare_data, не коллектором — STALE тут норма
+        elif limit == "skip" or limit is None or ts is None:
             freshness = "—"
         elif age_for_check is None:
             freshness = "EMPTY"
@@ -329,10 +337,15 @@ def main() -> int:
         )
 
     # --- 3. Coverage --------------------------------------------------------
-    _h("3. COVERAGE: 21 пара в MarketData за последние 2 дня")
+    _h("3. COVERAGE: 21 пара в MarketData (на момент последней выборки prepare_data)")
     try:
         from crypto_analysis.models import MarketData
-        cutoff = now - timedelta(days=2)
+        # MarketData — batch (prepare_data), не непрерывный коллектор. Меряем
+        # покрытие относительно ПОСЛЕДНЕЙ свечи в БД, а не "сейчас−2д" — иначе
+        # между запусками prepare_data покрытие ложно падает в 0.
+        latest_md = MarketData.objects.aggregate(mx=Max("date"))["mx"]
+        ref = latest_md or now
+        cutoff = ref - timedelta(days=2)
         pairs = list(getattr(settings, "CRYPTOPAIRS", []))
         present = set(
             MarketData.objects.filter(date__gte=cutoff)
@@ -341,7 +354,8 @@ def main() -> int:
         )
         missing = [p for p in pairs if p not in present]
         ok = len(set(pairs) & present)
-        print(f"  Expected: {len(pairs)}  |  Present last 2d: {ok}")
+        ref_s = ref.strftime("%Y-%m-%d %H:%M") if hasattr(ref, "strftime") else "-"
+        print(f"  Expected: {len(pairs)}  |  Present (≤2д от {ref_s}): {ok}")
         if missing:
             print(f"  MISSING last 2d: {missing}")
         else:

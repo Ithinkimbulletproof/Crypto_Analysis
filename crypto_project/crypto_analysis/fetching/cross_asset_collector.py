@@ -50,7 +50,7 @@ def _fetch_eth_btc_ratio() -> float | None:
     """ETH/BTC ratio via CCXT (Bybit, public, no auth)."""
     try:
         import ccxt
-        exchange = ccxt.bybit()
+        exchange = ccxt.bybit({"timeout": 15000, "enableRateLimit": True})
         ticker = exchange.fetch_ticker("ETH/BTC")
         return round(ticker["last"], 8) if ticker.get("last") else None
     except Exception as e:
@@ -89,7 +89,7 @@ def _backfill_eth_btc(since: datetime, until: datetime) -> dict[str, float]:
     result = {}
     try:
         import ccxt
-        exchange = ccxt.bybit()
+        exchange = ccxt.bybit({"timeout": 15000, "enableRateLimit": True})
         since_ms = int(since.timestamp() * 1000)
         candles = exchange.fetch_ohlcv("ETH/BTC", timeframe="1h", since=since_ms, limit=720)
         for c in candles:

@@ -74,8 +74,12 @@ class Command(BaseCommand):
         strict: bool = opts["strict"]
         dump_diff: bool = opts["dump_diff"]
 
+        # Без флагов = максимальный охват: прогнать ВСЕ валюты (эквивалент --all).
         if not currency and not run_all:
-            raise CommandError("Укажите --currency или --all")
+            run_all = True
+            self.stdout.write(
+                "Ни --currency, ни --all не заданы → режим --all (все unified_data_*.csv)."
+            )
 
         targets: list[str] = []
         if run_all:

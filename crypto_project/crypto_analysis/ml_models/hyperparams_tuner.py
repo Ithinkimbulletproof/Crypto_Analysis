@@ -71,7 +71,7 @@ def load_best_params(filename):
         return json.load(f)
 
 
-def load_and_preprocess_data_by_currency():
+def load_and_preprocess_data_by_currency(pairs=None):
     """
     Загрузить данные для обучения по валютам сигнальной стратегии.
 
@@ -87,14 +87,21 @@ def load_and_preprocess_data_by_currency():
 
     from django.conf import settings as django_settings
 
-    signal_series = set(django_settings.SIGNAL_PAIRS)
-    signal_underscore = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
-    if signal_series:
-        allowed_series = signal_series
-        allowed_underscore = signal_underscore
+    if pairs:
+        # Явный список (например, батч bulk_tune --pairs BTC/USDT,ETH/USDT): грузим
+        # ровно его. Снимает гейт на SIGNAL_PAIRS, чтобы можно было тюнить любую
+        # пару из общего универсума (CRYPTOPAIRS) пачками, не теряя список.
+        allowed_series = set(str(p) for p in pairs)
+        allowed_underscore = set(str(p).replace("/", "_") for p in pairs)
     else:
-        allowed_series = set(django_settings.CRYPTOPAIRS)
-        allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
+        signal_series = set(django_settings.SIGNAL_PAIRS)
+        signal_underscore = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+        if signal_series:
+            allowed_series = signal_series
+            allowed_underscore = signal_underscore
+        else:
+            allowed_series = set(django_settings.CRYPTOPAIRS)
+            allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
     for filename in os.listdir(DATA_DIR):
         if filename.startswith("processed_data_") and filename.endswith(".csv"):
