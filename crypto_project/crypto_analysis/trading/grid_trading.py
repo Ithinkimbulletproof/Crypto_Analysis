@@ -17,6 +17,7 @@ Grid Trading — спотовый грид для боковика (HMM state 0)
 
 import json
 import logging
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -81,6 +82,124 @@ GRID_IDEAL_ATR_PRICE_PCT = 0.02    # ATR/price при котором step_mult =
 # Per-currency overrides: {"BTC_USDT": {"order_size_usd": 3.0, "max_fills": 4, "max_adx": 25}}
 GRID_CURRENCY_CONFIG: dict[str, dict] = {}
 
+# =====================================================================
+# G0.4 — Fee-floor guard
+# Спот round-trip ≈ GRID_FEE_PER_FILL (maker buy + maker sell). Шаг сетки
+# должен покрывать комиссии + минимальный чистый edge, иначе каждый круг в
+# минус. Узкие сетки раздвигаются до прибыльного шага (не отключаются).
+# =====================================================================
+GRID_FEE_FLOOR_ENABLED = True
+GRID_MIN_NET_EDGE = 0.0005          # доп. чистый edge сверх round-trip-fee (0.05%)
+
+# =====================================================================
+# G0.5 — Shadow режим-фичи (OU half-life / Hurst), ТОЛЬКО ЛОГ
+# Считаем на хвосте df и логируем, что решил бы augment-гейт. Поведение
+# грида НЕ меняем (пороги подберёт харнесс в G1). Окно Hurst=128 — нижняя
+# граница надёжности, поэтому опираемся и на hurst_regime, не только сырое H.
+# =====================================================================
+GRID_SHADOW_REGIME_ENABLED = True
+GRID_SHADOW_TAIL_BARS = 400         # хвост для расчёта (покрывает окно Hurst=128 + warm-up)
+GRID_SHADOW_HALF_LIFE_LO = 2.0      # торгуемый коридор half-life (бары) — нижняя
+GRID_SHADOW_HALF_LIFE_HI = 48.0     # верхняя
+GRID_SHADOW_HURST_MR_MAX = 0.45     # H < порог → mean-reverting (анти-персистентный)
+
+
+# =====================================================================
+# G0.1 — GridParams: единая инжектируемая точка параметров для тюнера (G0.3)
+# Дефолты == модульные константы ⇒ поведение БЕЗ params не меняется.
+# =====================================================================
+@dataclass(frozen=True)
+class GridParams:
+    """Тюнящиеся параметры грида. Дефолты повторяют модульные константы."""
+    order_size_usd: float = GRID_ORDER_SIZE_USD
+    num_levels: int = GRID_NUM_LEVELS
+    max_fills: int = GRID_MAX_OPEN_FILLS
+    bb_window: int = GRID_BB_WINDOW
+    min_range_pct: float = GRID_MIN_RANGE_PCT
+    atr_window: int = GRID_ATR_WINDOW
+    min_step_atr_mult: float = GRID_MIN_STEP_ATR_MULT
+    stale_hours: int = GRID_STALE_HOURS
+    recenter_bb_mult: float = GRID_RECENTER_BB_MULT
+    max_adx: float = GRID_MAX_ADX
+    size_scale_min: float = GRID_SIZE_SCALE_MIN
+    size_scale_max: float = GRID_SIZE_SCALE_MAX
+    fills_scale_min: int = GRID_FILLS_SCALE_MIN
+    fills_scale_max: int = GRID_FILLS_SCALE_MAX
+    ideal_bb_width_pct: float = GRID_IDEAL_BB_WIDTH_PCT
+    ideal_atr_price_pct: float = GRID_IDEAL_ATR_PRICE_PCT
+    block_strong_signal: bool = GRID_BLOCK_STRONG_SIGNAL
+    # G0.4 fee-floor (в params, чтобы тюнер мог подбирать)
+    fee_per_fill: float = GRID_FEE_PER_FILL
+    min_net_edge: float = GRID_MIN_NET_EDGE
+
+
+DEFAULT_GRID_PARAMS = GridParams()
+
+
+def apply_fee_floor(
+    grid_step: float, reference_price: float, params: "GridParams" = DEFAULT_GRID_PARAMS
+) -> float:
+    """G0.4: гарантирует, что round-trip шага покрывает комиссии + min edge.
+
+    Возвращает не меньший шаг (раздвигает узкие сетки до прибыльного шага).
+    No-op при выключенном флаге / некорректной цене.
+    """
+    if not GRID_FEE_FLOOR_ENABLED or reference_price <= 0:
+        return grid_step
+    min_step = reference_price * (params.fee_per_fill + params.min_net_edge)
+    return max(grid_step, min_step)
+
+
+def _shadow_f(val) -> float | None:
+    """Безопасно привести значение фичи к float или None (для лога shadow)."""
+    try:
+        if val is None or pd.isna(val):
+            return None
+        return round(float(val), 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_shadow_regime(df: pd.DataFrame) -> dict | None:
+    """G0.5: посчитать OU half-life + Hurst на хвосте df и вернуть, что решил бы
+    augment-гейт. ЛОГ-ОНЛИ — грид не меняет. None при ошибке/нехватке данных."""
+    try:
+        from crypto_analysis.ml_models.ou_features import add_ou_features
+        from crypto_analysis.ml_models.complexity_features import add_complexity_features
+    except Exception as e:  # pragma: no cover - зависит от окружения
+        logger.debug(f"[GRID-SHADOW] импорт фич не удался: {e}")
+        return None
+    try:
+        tail = df.tail(GRID_SHADOW_TAIL_BARS).copy()
+        if len(tail) < 30 or "close_price" not in tail.columns:
+            return None
+        tail = add_ou_features(tail)
+        tail = add_complexity_features(tail)
+        last = tail.iloc[-1]
+        hl = last.get("ou_half_life")
+        is_mr = last.get("ou_is_mean_reverting")
+        hurst = last.get("hurst_rs")
+        hurst_regime = last.get("hurst_regime")
+
+        hl_ok = (
+            hl is not None and not pd.isna(hl)
+            and GRID_SHADOW_HALF_LIFE_LO <= float(hl) <= GRID_SHADOW_HALF_LIFE_HI
+        )
+        mr_ok = bool(is_mr) if (is_mr is not None and not pd.isna(is_mr)) else False
+        hurst_ok = (
+            hurst is not None and not pd.isna(hurst) and float(hurst) < GRID_SHADOW_HURST_MR_MAX
+        )
+        return {
+            "ou_half_life": _shadow_f(hl),
+            "ou_is_mean_reverting": _shadow_f(is_mr),
+            "hurst_rs": _shadow_f(hurst),
+            "hurst_regime": _shadow_f(hurst_regime),
+            "augment_would_allow": bool(hl_ok and mr_ok and hurst_ok),
+        }
+    except Exception as e:
+        logger.debug(f"[GRID-SHADOW] расчёт не удался: {e}")
+        return None
+
 
 def compute_grid_params(
     bb_width_pct: float,
@@ -90,6 +209,7 @@ def compute_grid_params(
     ml_signal: str = "HOLD",
     ml_signal_strength: str = "weak",
     currency: str = "",
+    params: "GridParams | None" = None,
 ) -> dict:
     """
     ML-enhanced grid parameter calculator.
@@ -108,11 +228,12 @@ def compute_grid_params(
     Returns:
         active, order_size_usd, max_fills, step_mult, block_reason
     """
+    p = params if params is not None else DEFAULT_GRID_PARAMS
     cur_cfg = GRID_CURRENCY_CONFIG.get(currency, {})
-    base_size = cur_cfg.get("order_size_usd", GRID_ORDER_SIZE_USD)
-    base_fills = cur_cfg.get("max_fills", GRID_MAX_OPEN_FILLS)
-    min_bb = cur_cfg.get("min_bb_pct", GRID_MIN_RANGE_PCT)
-    max_adx = cur_cfg.get("max_adx", GRID_MAX_ADX)
+    base_size = cur_cfg.get("order_size_usd", p.order_size_usd)
+    base_fills = cur_cfg.get("max_fills", p.max_fills)
+    min_bb = cur_cfg.get("min_bb_pct", p.min_range_pct)
+    max_adx = cur_cfg.get("max_adx", p.max_adx)
 
     result = {
         "active": False,
@@ -135,7 +256,7 @@ def compute_grid_params(
         return result
 
     if (
-        GRID_BLOCK_STRONG_SIGNAL
+        p.block_strong_signal
         and ml_signal in ("LONG", "SHORT")
         and ml_signal_strength in ("strong", "very_strong")
     ):
@@ -146,21 +267,21 @@ def compute_grid_params(
     result["active"] = True
 
     # Order size ∝ BB width (шире канал → больше ордер)
-    bb_ratio = bb_width_pct / GRID_IDEAL_BB_WIDTH_PCT
-    size_mult = max(GRID_SIZE_SCALE_MIN, min(GRID_SIZE_SCALE_MAX, bb_ratio))
+    bb_ratio = bb_width_pct / p.ideal_bb_width_pct
+    size_mult = max(p.size_scale_min, min(p.size_scale_max, bb_ratio))
     result["order_size_usd"] = round(base_size * size_mult, 2)
 
     # Max fills ∝ (1 - ADX) (чем меньше ADX → тем увереннее боковик → больше fills)
     if adx_value is not None and adx_value > 0:
         adx_factor = max(0.0, min(1.0, 1.0 - (adx_value - 10) / 20))
-        fills_range = GRID_FILLS_SCALE_MAX - GRID_FILLS_SCALE_MIN
-        result["max_fills"] = int(GRID_FILLS_SCALE_MIN + fills_range * adx_factor)
+        fills_range = p.fills_scale_max - p.fills_scale_min
+        result["max_fills"] = int(p.fills_scale_min + fills_range * adx_factor)
     else:
         result["max_fills"] = base_fills
 
     # Step mult ∝ ATR/price (высокая vol → шире шаг, избегаем whipsaws)
     if atr_pct > 0:
-        atr_ratio = atr_pct / GRID_IDEAL_ATR_PRICE_PCT
+        atr_ratio = atr_pct / p.ideal_atr_price_pct
         result["step_mult"] = max(0.8, min(1.5, atr_ratio))
 
     return result
@@ -339,6 +460,7 @@ def run_grid_cycle(
     df: pd.DataFrame,
     open_currencies: set[str],
     max_new_grid_usdt: float | None = None,
+    params: "GridParams | None" = None,
 ) -> dict:
     """
     Один цикл грид-торговли для одной монеты.
@@ -361,6 +483,8 @@ def run_grid_cycle(
 
     Returns: {"action": "opened"|"managed"|"skipped"|"closed", "details": str, "reserved_usd": float}
     """
+    p = params if params is not None else DEFAULT_GRID_PARAMS
+
     if currency in open_currencies:
         return {"action": "skipped", "details": "есть направленная позиция", "reserved_usd": 0.0}
 
@@ -398,7 +522,21 @@ def run_grid_cycle(
         adx_value=adx_value,
         hmm_state=hmm_state,
         currency=currency,
+        params=p,
     )
+
+    # --- G0.5 SHADOW: логируем, что решил бы augment-гейт (поведение НЕ меняем) ---
+    if GRID_SHADOW_REGIME_ENABLED:
+        shadow = _compute_shadow_regime(df)
+        if shadow is not None:
+            disagree = shadow["augment_would_allow"] != bool(gp["active"])
+            msg = (
+                f"[GRID-SHADOW] {currency}: augment_allow={shadow['augment_would_allow']} "
+                f"vs actual_active={bool(gp['active'])} | hl={shadow['ou_half_life']} "
+                f"mr={shadow['ou_is_mean_reverting']} hurst={shadow['hurst_rs']} "
+                f"hregime={shadow['hurst_regime']}"
+            )
+            (logger.info if disagree else logger.debug)(msg)
 
     # --- Существующая сетка: ВСЕГДА управляем (проверяем fills, ставим sell),
     #     даже если фильтры сейчас не пускают открытие новой сетки.
@@ -419,7 +557,7 @@ def run_grid_cycle(
             if not spot_info:
                 logger.info(f"[GRID] {currency}: блок ({reason}), сетка есть, но нет spot info")
                 return {"action": "skipped", "details": f"блок: {reason}", "reserved_usd": 0.0}
-            grid_step = existing_grid.get("grid_step", (bb_upper - bb_lower) / (GRID_NUM_LEVELS + 1))
+            grid_step = existing_grid.get("grid_step", (bb_upper - bb_lower) / (p.num_levels + 1))
             order_size_usd = existing_grid.get("order_size_usd", gp["order_size_usd"])
             logger.info(f"[GRID] {currency}: блок ({reason}), но управляем существующей сеткой")
             return _manage_existing_grid(
@@ -450,12 +588,13 @@ def run_grid_cycle(
         return {"action": "skipped", "details": f"qty < min для ${order_size_usd:.1f}", "reserved_usd": 0.0}
 
     # --- Grid step calculation (с адаптивным step_mult) ---
-    bb_step = (bb_upper - bb_lower) / (GRID_NUM_LEVELS + 1)
-    min_step = atr * GRID_MIN_STEP_ATR_MULT * step_mult if atr else bb_step
+    bb_step = (bb_upper - bb_lower) / (p.num_levels + 1)
+    min_step = atr * p.min_step_atr_mult * step_mult if atr else bb_step
     grid_step = max(bb_step, min_step)
+    grid_step = apply_fee_floor(grid_step, current_price, p)  # G0.4
 
     num_levels = max(2, int((bb_upper - bb_lower) / grid_step) - 1)
-    num_levels = min(num_levels, GRID_NUM_LEVELS)
+    num_levels = min(num_levels, p.num_levels)
     levels = [bb_lower + grid_step * (k + 1) for k in range(num_levels)]
     buy_levels = [lvl for lvl in levels if lvl < current_price]
 

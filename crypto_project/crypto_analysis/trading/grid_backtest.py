@@ -17,12 +17,9 @@ import numpy as np
 import pandas as pd
 
 from crypto_analysis.trading.grid_trading import (
-    GRID_BB_WINDOW,
-    GRID_ATR_WINDOW,
-    GRID_NUM_LEVELS,
-    GRID_ORDER_SIZE_USD,
-    GRID_MIN_STEP_ATR_MULT,
-    GRID_STALE_HOURS,
+    DEFAULT_GRID_PARAMS,
+    GridParams,
+    apply_fee_floor,
     compute_grid_params,
 )
 from crypto_analysis.trading.strategy_config import GRID_FEE_PER_FILL
@@ -43,6 +40,11 @@ class GridBacktestResult:
     fills_sum: int = 0
     stale_count: int = 0
     stale_loss: float = 0.0
+    # G0.2 — периодический ряд для Sharpe/Deflated-Sharpe/Calmar (тюнер G0.3).
+    # bar_returns[i] = чистый реализованный PnL на баре (start_index + i), net of fees.
+    # equity_curve[i] = кумулятивный реализованный PnL до этого бара включительно.
+    bar_returns: list[float] = field(default_factory=list)
+    equity_curve: list[float] = field(default_factory=list)
 
 
 def simulate_grid_on_history(
@@ -53,6 +55,7 @@ def simulate_grid_on_history(
     start_index: int = 0,
     signal_pairs: set[str] | None = None,
     collect_trades: bool = True,
+    params: "GridParams | None" = None,
 ) -> GridBacktestResult:
     """
     Прогнать grid-стратегию по историческим барам.
@@ -62,12 +65,13 @@ def simulate_grid_on_history(
       - Число уровней ограничено GRID_NUM_LEVELS
       - Stale policy: bought fill старше GRID_STALE_HOURS закрывается по текущей цене
     """
+    p = params if params is not None else DEFAULT_GRID_PARAMS
     result = GridBacktestResult()
 
     close_prices = history["close_price"]
-    bb_lower, bb_upper = compute_bb_series(close_prices, GRID_BB_WINDOW)
+    bb_lower, bb_upper = compute_bb_series(close_prices, p.bb_window)
     grid_atr = compute_atr_series(
-        history["high_price"], history["low_price"], close_prices, GRID_ATR_WINDOW
+        history["high_price"], history["low_price"], close_prices, p.atr_window
     )
 
     hmm_states = (
@@ -83,8 +87,10 @@ def simulate_grid_on_history(
     # fills: {level: {"filled": bool, "buy_price": float, "bought_bar": int}}
     grid_fills: dict[float, dict] = {}
     grid_step = 0.0
+    cum_pnl = 0.0
 
     for gi in range(start_index, len(history)):
+        bar_pnl = 0.0
         hmm_st = int(hmm_states.iloc[gi]) if gi < len(hmm_states) else -1
         bbl = bb_lower.iloc[gi] if gi < len(bb_lower) else np.nan
         bbu = bb_upper.iloc[gi] if gi < len(bb_upper) else np.nan
@@ -118,21 +124,23 @@ def simulate_grid_on_history(
             ml_signal=gi_signal,
             ml_signal_strength=gi_strength,
             currency=currency,
+            params=p,
         )
 
         if gp["active"]:
             result.bars_active += 1
             if not grid_active:
                 grid_active = True
-                bb_step = (bbu - bbl) / (GRID_NUM_LEVELS + 1)
+                bb_step = (bbu - bbl) / (p.num_levels + 1)
                 min_step = (
-                    c_atr * GRID_MIN_STEP_ATR_MULT * gp["step_mult"]
+                    c_atr * p.min_step_atr_mult * gp["step_mult"]
                     if not pd.isna(c_atr)
                     else bb_step
                 )
                 grid_step = max(bb_step, min_step)
+                grid_step = apply_fee_floor(grid_step, c_close, p)  # G0.4
                 actual_levels = max(2, int((bbu - bbl) / grid_step) - 1)
-                actual_levels = min(actual_levels, GRID_NUM_LEVELS)
+                actual_levels = min(actual_levels, p.num_levels)
                 all_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
                 grid_levels = [lvl for lvl in all_levels if lvl < c_close]
                 grid_fills = {
@@ -152,7 +160,7 @@ def simulate_grid_on_history(
                 if not grid_fills[lvl]["filled"]:
                     continue
                 bars_held = gi - grid_fills[lvl]["bought_bar"]
-                if bars_held >= GRID_STALE_HOURS:
+                if bars_held >= p.stale_hours:
                     buy_price = grid_fills[lvl]["buy_price"]
                     pnl = ((c_close - buy_price) / buy_price) * g_order_size
                     fee_cost = GRID_FEE_PER_FILL * g_order_size
@@ -161,6 +169,7 @@ def simulate_grid_on_history(
                     result.fee_total += fee_cost
                     result.stale_count += 1
                     result.stale_loss += pnl
+                    bar_pnl += pnl
                     if collect_trades:
                         result.trades.append({
                             "time": history["date"].iloc[gi],
@@ -189,6 +198,7 @@ def simulate_grid_on_history(
                     result.total_pnl += pnl
                     result.trade_count += 1
                     result.fee_total += fee_cost
+                    bar_pnl += pnl
                     if collect_trades:
                         result.trades.append({
                             "time": history["date"].iloc[gi],
@@ -204,5 +214,9 @@ def simulate_grid_on_history(
                 result.block_counts[br] += 1
             if grid_active:
                 grid_active = False
+
+        cum_pnl += bar_pnl
+        result.bar_returns.append(bar_pnl)
+        result.equity_curve.append(cum_pnl)
 
     return result
