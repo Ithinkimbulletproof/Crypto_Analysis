@@ -5,8 +5,10 @@ Django management command: bulk_tune_all
 и горизонтов. Поддерживает инкрементальное накопление (SQLite storage).
 
 Использование:
-    python manage.py bulk_tune_all --warmup
-    python manage.py bulk_tune_all --pairs BTC/USDT,ETH/USDT
+    python manage.py bulk_tune_all                       # база: SIGNAL_PAIRS (BTC/ETH/SOL) × 5 моделей × 3 горизонта, полный перебор
+    python manage.py bulk_tune_all --pairs BTC/USDT      # конкретная пара/пачка/альты
+    python manage.py bulk_tune_all --warmup --pairs BTC/USDT   # быстрый смоук пайплайна
+    python manage.py bulk_tune_all --use-cache           # пропустить Optuna, если есть кэш
 """
 import os
 import logging
@@ -52,8 +54,9 @@ class Command(BaseCommand):
             "--pairs",
             type=str,
             default="",
-            help="Пары через запятую. По умолчанию — ВСЕ (CRYPTOPAIRS, 21): полный "
-                 "список не теряется. Тюнить пачками: --pairs BTC/USDT,ETH/USDT,SOL/USDT",
+            help="Пары через запятую. По умолчанию — SIGNAL_PAIRS (обучаемые/"
+                 "торгуемые, BTC/ETH/SOL). Явный охват: --pairs BTC/USDT,ETH/USDT "
+                 "(пачка, альты, или все 21 для расширения post-6.0).",
         )
         parser.add_argument(
             "--warmup",
@@ -94,12 +97,18 @@ class Command(BaseCommand):
             help="Shallow retune: 20 trials, 3 фолда (drift-alert, не полный bulk).",
         )
         parser.add_argument(
+            "--use-cache",
+            action="store_true",
+            help="Использовать кэш best_params JSON (пропустить Optuna, если кэш "
+                 "есть). ПО УМОЛЧАНИЮ база = полный перебор (кэш игнорируется), "
+                 "т.к. устаревший кэш давал no-op. Optuna SQLite-студия всё равно "
+                 "резюмируется (load_if_exists).",
+        )
+        parser.add_argument(
             "--force-retune",
             action="store_true",
-            help="Игнорировать кэш best_params JSON и перетюнить с нуля. "
-                 "Нужно при смене feature-freeze: иначе get_best_params вернёт "
-                 "СТАРЫЙ кэш (с прошлого freeze) и Optuna не запустится. "
-                 "Optuna SQLite-студия всё равно резюмируется (load_if_exists).",
+            help="Deprecated: перебор с нуля теперь ДЕФОЛТ. Оставлен для "
+                 "совместимости (= базовому поведению).",
         )
         parser.add_argument(
             "--dry-run",
@@ -124,13 +133,18 @@ class Command(BaseCommand):
         if raw_pairs:
             pairs = [p.strip() for p in raw_pairs.split(",") if p.strip()]
         else:
-            # Дефолт = весь универсум (CRYPTOPAIRS), чтобы «без флагов = всё» и
-            # общий список не терялся. На практике тюним пачками через --pairs.
-            pairs = list(getattr(settings, "CRYPTOPAIRS",
+            # Дефолт = SIGNAL_PAIRS (реально обучаются/торгуются — BTC/ETH/SOL).
+            # Остальные CRYPTOPAIRS (21) лишь копят данные до расширения post-6.0;
+            # тюнить их сейчас = впустую. Явный охват (пачки/альты) — через --pairs.
+            pairs = list(getattr(settings, "SIGNAL_PAIRS",
                                  ["BTC/USDT", "ETH/USDT", "SOL/USDT"]))
 
         models = [m.strip() for m in options["models"].split(",")]
         horizons = [h.strip() for h in options["horizons"].split(",")]
+
+        # База без флагов = полный перебор (кэш игнорируется — устаревший кэш
+        # best_params давал no-op). --use-cache возвращает старое кэш-поведение.
+        force_retune = options["force_retune"] or (not options["use_cache"])
 
         if options["shallow"]:
             n_trials, n_splits = 20, 3
@@ -231,10 +245,9 @@ class Command(BaseCommand):
                             n_splits=n_splits,
                             n_iter=n_trials,
                             param_grids=get_param_grid(model_type),
-                            # default False → резюм через SQLite-студию; при
-                            # --force-retune игнорируем устаревший кэш
-                            # best_params (например, после bump freeze-версии).
-                            force_retune=options.get("force_retune", False),
+                            # База = полный перебор (см. force_retune выше);
+                            # --use-cache → пропустить Optuna при наличии кэша.
+                            force_retune=force_retune,
                         )
                     except Exception as e:
                         self.stdout.write(self.style.ERROR(f"Ошибка тюнинга {model_type}: {e}"))

@@ -45,6 +45,27 @@ SIGNAL_ENABLED_LIVE = _env_bool("SIGNAL_ENABLED_LIVE", False)   # сигналь
 GRID_ENABLED_LIVE = _env_bool("GRID_ENABLED_LIVE", True)        # grid trading (spot)
 
 # =====================================================================
+# Отсев нестационарных фич из модельного входа (перед bulk-tune / обучением).
+# Adversarial validation дал AUC=1.0 — монотонные УРОВНИ (эмиссия стейблов,
+# сложность/хешрейт, кумулятивные OBV/CVD, уровень цены/OI, сырая дата/час)
+# позволяют модели запоминать эпоху. Дроп применяется к X ПОСЛЕ engineer_features
+# (freeze/audit не затрагивает). Список — ml_models/nonstationary_features.py.
+# =0 → вернуть старое поведение (для A/B). См. check_adversarial_validation.
+# =====================================================================
+ENABLE_DROP_NONSTATIONARY = _env_bool("ENABLE_DROP_NONSTATIONARY", True)
+
+# =====================================================================
+# Экономический ValidationGate (промоут champion по деньгам, не только F1).
+# F1/precision ≠ PnL. Когда =1 — ValidationGate дополнительно требует
+# Deflated Sharpe / Profit Factor >= порога (проверка срабатывает, только
+# если метрики есть в wf_metrics; их поставляет отдельная врезка OOS-returns).
+# По умолчанию OFF → поведение авто-ретрейна не меняется (backward-compatible).
+# =====================================================================
+ENABLE_ECONOMIC_GATE = _env_bool("ENABLE_ECONOMIC_GATE", False)
+ECONOMIC_GATE_MIN_DSR = float(os.getenv("ECONOMIC_GATE_MIN_DSR", "0.90"))
+ECONOMIC_GATE_MIN_PROFIT_FACTOR = float(os.getenv("ECONOMIC_GATE_MIN_PROFIT_FACTOR", "1.0"))
+
+# =====================================================================
 # Realistic Slippage Model (Фаза 1.5)
 # Если REALISTIC_SLIPPAGE_ENABLED=1 — backtest и live_monitor используют
 # RealisticSlippageModel из trading/slippage_model.py (Talos TMI:

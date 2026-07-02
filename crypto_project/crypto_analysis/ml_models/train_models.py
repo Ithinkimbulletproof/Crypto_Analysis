@@ -13,8 +13,14 @@ from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from crypto_analysis.ml_models.tree_models import DataTransformer
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
-from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking, MultiLevelStacking
-from crypto_analysis.trading.strategy_config import MAX_HOLDING_PERIODS
+from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking
+from crypto_analysis.trading.strategy_config import (
+    MAX_HOLDING_PERIODS,
+    ENABLE_DROP_NONSTATIONARY,
+)
+from crypto_analysis.ml_models.nonstationary_features import (
+    nonstationary_feature_columns,
+)
 from crypto_analysis.ml_models.hmm_regime import (
     fit_hmm, predict_regime_features_bulk, save_hmm,
 )
@@ -615,6 +621,15 @@ def train_all_models(
     X_all = df_enhanced.drop(columns=["target", "date", "news_hour", "series", "close_price_1h", "close_price_24h", "trend_strength", "market_regime"], errors='ignore')
     X_all.columns = X_all.columns.str.replace(' ', '_', regex=False).str.replace('.', '_', regex=False)
 
+    if ENABLE_DROP_NONSTATIONARY:
+        ns_cols = nonstationary_feature_columns(X_all.columns)
+        if ns_cols:
+            X_all = X_all.drop(columns=ns_cols, errors="ignore")
+            logger.info(
+                "Отсев нестационарных фич: убрано %d монотонных уровней из X "
+                "(ENABLE_DROP_NONSTATIONARY=1).", len(ns_cols),
+            )
+
     if prepare_only:
         logger.info("prepare_only=True → возвращаем (df_enhanced, X_all, y_all) без обучения.")
         return df_enhanced, X_all, y_all
@@ -624,7 +639,7 @@ def train_all_models(
     #
     #   * TRAIN       — базовые модели (XGB/LGB/CAT) обучаются здесь.
     #   * STACKING    — base-модели делают predictions, meta-модель AdvancedStacking
-    #                    (и MultiLevelStacking) обучаются на этих preds + истинных y.
+    #                    обучается на этих preds + истинных y.
     #   * VALIDATION  — итоговая оценка: base+stacking никогда не видели эти bars.
     #
     # Между зонами выдерживается PURGE = MAX_HOLDING_PERIODS[horizon] баров —
@@ -844,10 +859,6 @@ def train_all_models(
     transformer_tree.fit(df_enhanced_train)
     transformer_tree.save(os.path.join(model_dir, f"transformer_tree_{safe_currency}_{horizon}.joblib"))
 
-    transformer_seq = DataTransformer(lookback=24, target_horizon=horizon, standardize=True)
-    transformer_seq.fit(df_processed)
-    transformer_seq.save(os.path.join(model_dir, f"transformer_seq_{safe_currency}_{horizon}.joblib"))
-
     logger.info("\n--- Обучение базовых моделей ---")
     xgb_model = train_xgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
     lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
@@ -903,7 +914,6 @@ def train_all_models(
 
     logger.info("\n--- Обучение продвинутого стекинга ---")
     stacking_model = None
-    multi_level_stacking = None
 
     if use_3level_split and len(np.unique(y_stacking_aligned)) > 1:
         # Inner temporal split внутри STACKING zone: первые 80% — fit, последние
@@ -928,9 +938,6 @@ def train_all_models(
             stacking_model = AdvancedStacking(purge_bars=purge_bars)
             stacking_model.fit(X_stacking_fit, y_stacking_aligned)
 
-        multi_level_stacking = MultiLevelStacking(purge_bars=purge_bars)
-        multi_level_stacking.fit(base_preds_stack_aligned, y_stacking_aligned)
-
         logger.info(
             f"✅ Продвинутый стекинг для {currency} ({horizon}) обучен на STACKING zone "
             f"(n={len(y_stacking_aligned)}), метрики будут считаться на VALIDATION zone "
@@ -944,8 +951,6 @@ def train_all_models(
         )
         stacking_model = AdvancedStacking(purge_bars=purge_bars)
         stacking_model.fit(X_stacking_eval, y_holdout_aligned)
-        multi_level_stacking = MultiLevelStacking(purge_bars=purge_bars)
-        multi_level_stacking.fit(base_preds_holdout_aligned, y_holdout_aligned)
     else:
         logger.warning(
             f"Невозможно обучить стекинг-модель для {currency} ({horizon}): "
@@ -959,8 +964,6 @@ def train_all_models(
 
     if stacking_model:
         save_model_with_metadata(stacking_model, f"stacking_{horizon}", safe_currency, {"unified": df_unified})
-    if multi_level_stacking:
-        save_model_with_metadata(multi_level_stacking, f"multi_stacking_{horizon}", safe_currency, {"unified": df_unified})
 
     logger.info(f"\n🎉 Обучение для {currency} на горизонте {horizon} завершено!")
 
@@ -1058,38 +1061,6 @@ def train_all_models(
             logger.info("Confusion Matrix for Advanced Stacking on holdout:")
             logger.info(confusion_matrix(y_holdout_aligned, stacking_preds))
 
-    if multi_level_stacking:
-        ml_stacking_preds = multi_level_stacking.predict(base_preds_holdout_aligned)
-        ml_stacking_proba = multi_level_stacking.predict_proba(base_preds_holdout_aligned)
-        f1_ml_stacking = f1_score(
-            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
-        )
-        precision_ml_stacking = precision_score(
-            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
-        )
-        recall_ml_stacking = recall_score(
-            y_holdout_aligned, ml_stacking_preds, average="weighted", zero_division=0
-        )
-        roc_auc_ml_stacking = roc_auc_score(y_holdout_aligned, ml_stacking_proba, multi_class='ovr', average='weighted', labels=classes)
-        model_name = f"MultiLevelStacking:{multi_level_stacking.level2_name}"
-        eval_rows.append(
-            {
-                "model": model_name,
-                "f1": float(f1_ml_stacking),
-                "precision": float(precision_ml_stacking),
-                "recall": float(recall_ml_stacking),
-                "roc_auc": float(roc_auc_ml_stacking),
-            }
-        )
-        if detailed_eval_logs:
-            logger.info(
-                f"Holdout Multi-Level Stacking (L1:{multi_level_stacking.level1_name}, "
-                f"L2:{multi_level_stacking.level2_name}) -> F1: {f1_ml_stacking:.4f}, "
-                f"Precision: {precision_ml_stacking:.4f}, Recall: {recall_ml_stacking:.4f}, "
-                f"ROC-AUC: {roc_auc_ml_stacking:.4f}"
-            )
-            logger.info("Confusion Matrix for Multi-Level Stacking on holdout:")
-            logger.info(confusion_matrix(y_holdout_aligned, ml_stacking_preds))
 
     if not eval_rows:
         return {

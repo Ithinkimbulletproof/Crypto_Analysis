@@ -372,6 +372,37 @@ class WalkForwardTrainer:
             logger.warning("CSCV computation failed: %s", e)
             metrics["cscv_overfit_probability"] = None
 
+        # --- OOS economic metrics (3c): PnL предсказанных сделок path-aware
+        #     симуляцией (Sharpe/PF/PSR). F1 ≠ PnL; кормит экономический
+        #     ValidationGate. Guarded — никогда не ломает WF.
+        try:
+            price_cols = ("close_price", "high_price", "low_price")
+            if all(c in X_all.columns for c in price_cols):
+                from crypto_analysis.ml_models.oof_returns import oof_economic_metrics
+                valid_positions = np.where(valid_mask)[0]
+                if self.oof_predictions.shape[1] == 9:  # 3 base × 3 classes → soft-vote
+                    ens_class = np.argmax(
+                        self.oof_predictions.reshape(-1, 3, 3).mean(axis=1), axis=1)
+                else:
+                    ens_class = np.argmax(self.oof_predictions[:, :3], axis=1)
+                econ = oof_economic_metrics(
+                    ens_class,
+                    X_all["close_price"].values,
+                    X_all["high_price"].values,
+                    X_all["low_price"].values,
+                    self.horizon, entry_positions=valid_positions,
+                )
+                metrics.update(econ)
+                logger.info(
+                    "  OOS economic: Sharpe=%.3f PF=%.3f PSR=%.3f trades=%d",
+                    econ["sharpe"], econ["profit_factor"],
+                    econ["deflated_sharpe"], econ["n_trades"],
+                )
+            else:
+                logger.info("  OOS economic metrics: пропущено (нет OHLC в X_all)")
+        except Exception as e:
+            logger.warning("OOS economic metrics failed: %s", e)
+
         metrics["folds"] = self.fold_results
         metrics["status"] = "ok"
 
@@ -578,6 +609,11 @@ class ValidationGate:
     2. Win rate proxy (LONG+SHORT precision) >= threshold
     3. CSCV overfit probability <= threshold
     4. No severe class collapse (each class predicted at least N times)
+    5. (опционально) экономические: DSR / Sharpe / Profit Factor >= порога.
+       Включаются, ТОЛЬКО если порог задан И метрика присутствует в wf_metrics
+       (иначе проверка пропускается — не блокирует при отсутствии данных). F1 ≠
+       PnL, поэтому промоут champion'а стоит гейтить и денежной метрикой (D2).
+       По умолчанию min_* = None → поведение гейта БЕЗ изменений (backward-compat).
     """
 
     def __init__(
@@ -586,11 +622,17 @@ class ValidationGate:
         min_wr_proxy: float = 0.40,
         max_cscv_overfit: float = 0.55,
         min_class_predictions: int = 10,
+        min_dsr: float | None = None,
+        min_sharpe: float | None = None,
+        min_profit_factor: float | None = None,
     ):
         self.min_f1 = min_f1
         self.min_wr_proxy = min_wr_proxy
         self.max_cscv_overfit = max_cscv_overfit
         self.min_class_predictions = min_class_predictions
+        self.min_dsr = min_dsr
+        self.min_sharpe = min_sharpe
+        self.min_profit_factor = min_profit_factor
 
     def evaluate(self, wf_metrics: dict) -> dict:
         """
@@ -622,6 +664,21 @@ class ValidationGate:
             if count < self.min_class_predictions:
                 reasons.append(f"{cls_name} count {count} < {self.min_class_predictions}")
 
+        # --- (5) Экономические проверки (аддитивно, только если порог задан
+        #         И метрика есть). F1/precision ≠ PnL: champion должен быть ещё
+        #         и денежно устойчив (Deflated Sharpe отсекает удачу перебора).
+        dsr = wf_metrics.get("deflated_sharpe")
+        if self.min_dsr is not None and dsr is not None and dsr < self.min_dsr:
+            reasons.append(f"DSR {dsr:.3f} < {self.min_dsr}")
+
+        sharpe = wf_metrics.get("sharpe")
+        if self.min_sharpe is not None and sharpe is not None and sharpe < self.min_sharpe:
+            reasons.append(f"Sharpe {sharpe:.3f} < {self.min_sharpe}")
+
+        pf = wf_metrics.get("profit_factor")
+        if self.min_profit_factor is not None and pf is not None and pf < self.min_profit_factor:
+            reasons.append(f"ProfitFactor {pf:.3f} < {self.min_profit_factor}")
+
         passed = len(reasons) == 0
         recommendation = "deploy" if passed else "reject"
 
@@ -636,6 +693,9 @@ class ValidationGate:
                 "f1": f1,
                 "wr_proxy": wr_proxy,
                 "cscv": cscv,
+                "dsr": dsr,
+                "sharpe": sharpe,
+                "profit_factor": pf,
             },
         }
 

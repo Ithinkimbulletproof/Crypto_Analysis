@@ -81,6 +81,31 @@ def deflated_sharpe_ratio(
     )
 
 
+def economic_summary(returns) -> dict:
+    """Экономические метрики из массива OOS-доходностей (на сделку/бар).
+
+    Возвращает {sharpe (per-bar), n_obs, profit_factor, skew, kurtosis}. DSR
+    здесь НЕ считается — ему нужны trial-Sharpes из Optuna-студии (см.
+    deflated_sharpe_ratio); gate проверяет уже готовый wf_metrics['deflated_sharpe'].
+    """
+    sr, n_obs, skew, kurt = sharpe_from_returns(returns)
+    r = np.asarray([x for x in returns if x is not None and np.isfinite(x)],
+                   dtype=float)
+    gains = float(r[r > 0].sum()) if r.size else 0.0
+    losses = float(-r[r < 0].sum()) if r.size else 0.0
+    if losses > 0:
+        pf = gains / losses
+    else:
+        pf = float("inf") if gains > 0 else float("nan")
+    return {
+        "sharpe": sr,
+        "n_obs": n_obs,
+        "profit_factor": pf,
+        "skew": skew,
+        "kurtosis": kurt,
+    }
+
+
 def sharpe_from_returns(returns) -> tuple[float, int, float, float]:
     """(sharpe per-bar, n_obs, skew, kurtosis) из массива доходностей."""
     r = np.asarray([x for x in returns if x is not None and np.isfinite(x)],

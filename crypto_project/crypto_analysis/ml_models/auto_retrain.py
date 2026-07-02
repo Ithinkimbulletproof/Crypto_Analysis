@@ -36,10 +36,7 @@ MODEL_FILES_PATTERN = [
     "catboost_{horizon}_{currency}_meta.json",
     "stacking_{horizon}_{currency}.pkl",
     "stacking_{horizon}_{currency}_meta.json",
-    "multi_stacking_{horizon}_{currency}.pkl",
-    "multi_stacking_{horizon}_{currency}_meta.json",
     "transformer_tree_{currency}_{horizon}.joblib",
-    "transformer_seq_{currency}_{horizon}.joblib",
 ]
 
 
@@ -248,7 +245,17 @@ class AutoRetrainer:
                     from crypto_analysis.ml_models.walk_forward import (
                         ValidationGate, save_wf_report,
                     )
-                    gate = ValidationGate()
+                    from crypto_analysis.trading.strategy_config import (
+                        ENABLE_ECONOMIC_GATE,
+                        ECONOMIC_GATE_MIN_DSR,
+                        ECONOMIC_GATE_MIN_PROFIT_FACTOR,
+                    )
+                    econ_kwargs = (
+                        dict(min_dsr=ECONOMIC_GATE_MIN_DSR,
+                             min_profit_factor=ECONOMIC_GATE_MIN_PROFIT_FACTOR)
+                        if ENABLE_ECONOMIC_GATE else {}
+                    )
+                    gate = ValidationGate(**econ_kwargs)
                     gate_result = gate.evaluate(wf_metrics)
                     result["gate"] = gate_result
 

@@ -39,7 +39,8 @@ django.setup()
 
 from django.apps import apps  # noqa: E402
 from django.conf import settings  # noqa: E402
-from django.db.models import Count, Max, Q  # noqa: E402
+from django.db.models import Count, Max, Min, Q  # noqa: E402
+from django.db.models.functions import TruncDate  # noqa: E402
 
 
 # ----------------------------------------------------------------------------
@@ -142,6 +143,48 @@ COLLECTION_START = {
     "MinerData":          date(2026, 6, 17),
 }
 
+# ----------------------------------------------------------------------------
+# LIVE-FEATURE MATURITY GATE (для решения "пора ли запускать bulk-tune")
+# ----------------------------------------------------------------------------
+# Только live-only source-колонки, которые НЕ бэкфиллятся и на старте пусты →
+# их производные фичи (z-score/streak) остаются инертным шумом, пока окна не
+# прогрелись. Проверяем именно ту стадию, что кормит июльский Optuna-перебор.
+#
+# ВНЕ гейта (бэкфиллятся, зрелы сразу): dvol (Deribit), miner hashrate/difficulty.
+# Матчинг пар — по базовому активу (startswith), т.к. форматы символов разные:
+# CoinbasePremium "BTC/USDT", OrderbookSnapshot "BTCUSDT", Deribit "BTC".
+#
+# zwindow_h / zmin_h — длиннейшее z-окно фичи и его min_periods (в часах = барах
+# при 1h-баре). Фича прогрета на последнем баре, когда в trailing-окне набралось
+# >= zmin_h непрерывных (с учётом forward-fill 2д) часов истории.
+_SIGNAL_BASES = [p.split("/")[0] for p in getattr(settings, "SIGNAL_PAIRS",
+                                                  ["BTC/USDT", "ETH/USDT", "SOL/USDT"])]
+
+LIVE_FEATURE_SOURCES = [
+    {"label": "cb_premium", "feature": "cb_premium_zscore 7d",
+     "model": "CoinbasePremium", "ts": "timestamp", "value": "premium_bps",
+     "pair_field": "symbol", "bases": _SIGNAL_BASES,
+     "zwindow_h": 168, "zmin_h": 56},
+    {"label": "deribit_skew", "feature": "skew_25d_zscore 7d",
+     "model": "DeribitOptionsData", "ts": "timestamp", "value": "skew_25d",
+     "pair_field": "currency", "bases": ["BTC", "ETH"],
+     "zwindow_h": 168, "zmin_h": 56},
+    {"label": "deribit_pc_oi", "feature": "pc_oi_ratio_zscore 7d",
+     "model": "DeribitOptionsData", "ts": "timestamp", "value": "put_call_oi_ratio",
+     "pair_field": "currency", "bases": ["BTC", "ETH"],
+     "zwindow_h": 168, "zmin_h": 56},
+    {"label": "ofi_best", "feature": "ofi_best_zscore 1d",
+     "model": "OrderbookSnapshot", "ts": "timestamp", "value": "best_bid_size",
+     "pair_field": "symbol", "bases": _SIGNAL_BASES,
+     "zwindow_h": 24, "zmin_h": 8},
+    {"label": "mempool", "feature": "mempool_congestion 7d",
+     "model": "MinerData", "ts": "timestamp", "value": "fee_fastest",
+     "pair_field": None, "bases": ["GLOBAL"],
+     "zwindow_h": 168, "zmin_h": 56},
+]
+
+FORWARD_FILL_HORIZON_H = 48  # forward_fill_with_max_gap(2д) в build_unified_dataframe
+
 TS_CANDIDATES = [
     "date", "timestamp", "funding_time", "started_at",
     "published_at", "appeared_at", "detected_at", "created_at",
@@ -191,6 +234,82 @@ def _count_python_processes() -> int:
         return int(out) if out.isdigit() else 0
     except Exception:
         return 0
+
+
+def _maturity_for_source(spec: dict, base: str, now: datetime) -> dict:
+    """Метрики зрелости одной live-source-колонки по одному базовому активу."""
+    from crypto_analysis import models as m
+
+    Model = getattr(m, spec["model"])
+    ts, value = spec["ts"], spec["value"]
+
+    qs = Model.objects.filter(**{f"{value}__isnull": False})
+    if spec["pair_field"] is not None:
+        qs = qs.filter(**{f"{spec['pair_field']}__startswith": base})
+
+    cov = {}
+    for w in (7, 14, 30):
+        wstart = now - timedelta(days=w)
+        days = (qs.filter(**{f"{ts}__gte": wstart})
+                .annotate(_d=TruncDate(ts)).values("_d").distinct().count())
+        # Скользящее W*24ч-окно задевает до W+1 календарных дат → кап на 100%.
+        cov[w] = min(100.0, days / w * 100.0)
+
+    zstart = now - timedelta(hours=spec["zwindow_h"])
+    agg = qs.filter(**{f"{ts}__gte": zstart}).aggregate(mn=Min(ts), mx=Max(ts))
+    first_z, last_z = _to_dt_utc(agg["mn"]), _to_dt_utc(agg["mx"])
+
+    if last_z is None:
+        return {"label": spec["label"], "feature": spec["feature"], "base": base,
+                "cov": cov, "depth_h": 0.0, "zmin_h": spec["zmin_h"],
+                "last_age_h": None, "warm": False}
+
+    last_age_h = (now - last_z).total_seconds() / 3600.0
+    recent = last_age_h <= FORWARD_FILL_HORIZON_H
+    depth_h = (last_z - first_z).total_seconds() / 3600.0 if first_z else 0.0
+    warm = recent and depth_h >= spec["zmin_h"]
+    return {"label": spec["label"], "feature": spec["feature"], "base": base,
+            "cov": cov, "depth_h": depth_h, "zmin_h": spec["zmin_h"],
+            "last_age_h": last_age_h, "warm": warm}
+
+
+def _print_maturity(now: datetime) -> list[str]:
+    """Секция зрелости live-фич. Возвращает список НЕзрелых (source:base)."""
+    _h("6. LIVE-FEATURE MATURITY (gate для bulk-tune: live-only колонки)")
+    print(f"  {'Source / feature':28s} {'Pair':6s} "
+          f"{'cov7':>6s} {'cov14':>6s} {'cov30':>6s} "
+          f"{'z-depth':>10s} {'last':>7s}  Warm")
+    print("-" * 84)
+
+    immature: list[str] = []
+    for spec in LIVE_FEATURE_SOURCES:
+        for base in spec["bases"]:
+            try:
+                r = _maturity_for_source(spec, base, now)
+            except Exception as e:
+                print(f"  {spec['label']:28s} {base:6s}  ERROR: {e}")
+                immature.append(f"{spec['label']}:{base}")
+                continue
+
+            depth_s = f"{r['depth_h']:.0f}/{r['zmin_h']}h"
+            last_s = ("-" if r["last_age_h"] is None
+                      else f"{r['last_age_h']:.0f}h")
+            warm_s = "OK" if r["warm"] else "NO"
+            print(f"  {r['feature']:28.28s} {base:6s} "
+                  f"{r['cov'][7]:5.0f}% {r['cov'][14]:5.0f}% {r['cov'][30]:5.0f}% "
+                  f"{depth_s:>10s} {last_s:>7s}  {warm_s}")
+            if not r["warm"]:
+                immature.append(f"{spec['label']}:{base}")
+
+    print()
+    if not immature:
+        print("  ЗРЕЛО: все live-only фичи прогреты → gate для полного bulk-tune ОТКРЫТ.")
+    else:
+        print(f"  НЕ ЗРЕЛО ({len(immature)}): {immature}")
+        print("  cov = % дней с данными за N дней; z-depth = набранных часов из "
+              "min_periods фичи; Warm=NO → z-score ещё инертный шум для тюнера.")
+    print("  (dvol / hashrate / difficulty бэкфиллятся → зрелы, в гейт не входят.)")
+    return immature
 
 
 # ----------------------------------------------------------------------------
@@ -405,9 +524,21 @@ def main() -> int:
         except Exception as e:
             print(f"  quality check failed: {e}")
 
-    # --- 6. Summary ---------------------------------------------------------
-    _h("6. SUMMARY")
+    # --- 6. Live-feature maturity gate --------------------------------------
+    try:
+        immature_features = _print_maturity(now)
+    except Exception as e:
+        print(f"  maturity check failed: {e}")
+        immature_features = None
+
+    # --- 7. Summary ---------------------------------------------------------
+    _h("7. SUMMARY")
     print(f"  Дней до таргет-даты ({target_date}): {days_to_target}")
+    if immature_features is not None:
+        if immature_features:
+            print(f"  Live-фичи НЕ зрелы: {immature_features}")
+        else:
+            print("  Live-фичи зрелы: gate для bulk-tune открыт.")
 
     lag_tables = [r["name"] for r in rows if r["on_track"] == "LAG"]
     stale_tables = [r["name"] for r in rows

@@ -775,13 +775,20 @@ def add_integrated_features(
         if not onchain.empty:
             # Global часть — series is NaN.
             mask_global = onchain["series"].isna() if "series" in onchain.columns else None
+            # get_onchain_df конкатит global- и per-symbol-части с ОБЪЕДИНЕНИЕМ
+            # колонок (метрики GLOBAL и per-symbol не пересекаются), поэтому в
+            # global-строках per-symbol-колонки = NaN и наоборот. Дропаем all-NaN
+            # в каждой части → global-мерж отдаёт только глобальные метрики,
+            # per-symbol только свои → нет дублей-суффиксов `_onchain_s` (пустышек).
             if mask_global is not None and mask_global.any():
-                global_part = onchain[mask_global].drop(columns=["series"])
+                global_part = (onchain[mask_global].drop(columns=["series"])
+                               .dropna(axis=1, how="all"))
                 out = _merge_global_asof(
                     out, global_part, tolerance=SEVEN_D, label="onchain_g",
                 )
             if mask_global is None or (~mask_global).any():
-                per_sym = onchain[~mask_global] if mask_global is not None else onchain
+                per_sym = (onchain[~mask_global] if mask_global is not None else onchain)
+                per_sym = per_sym.dropna(axis=1, how="all")
                 out = _merge_per_series_asof(
                     out, per_sym, tolerance=SEVEN_D, label="onchain_s",
                 )
