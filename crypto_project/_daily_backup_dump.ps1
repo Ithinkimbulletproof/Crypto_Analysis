@@ -219,7 +219,7 @@ if ($secondary) {
         Log "WARN: BACKUP_SECONDARY_DIR set but unreachable: $secondary"
     }
 } else {
-    Log 'INFO: BACKUP_SECONDARY_DIR not set - off-site copy skipped (set it to a Yandex.Disk folder for cloud copy)'
+    Log 'INFO: no BACKUP_SECONDARY_DIR (single target = BACKUP_DIR; off-site if BACKUP_DIR is a cloud-synced folder like Yandex.Disk)'
 }
 
 exit 0

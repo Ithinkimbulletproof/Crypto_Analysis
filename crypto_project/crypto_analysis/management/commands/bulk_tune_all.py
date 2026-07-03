@@ -5,10 +5,13 @@ Django management command: bulk_tune_all
 и горизонтов. Поддерживает инкрементальное накопление (SQLite storage).
 
 Использование:
-    python manage.py bulk_tune_all                       # база: SIGNAL_PAIRS (BTC/ETH/SOL) × 5 моделей × 3 горизонта, полный перебор
+    python manage.py bulk_tune_all                       # база: SIGNAL_PAIRS × 5 моделей × 3 горизонта, до 150 триалов/студию
     python manage.py bulk_tune_all --pairs BTC/USDT      # конкретная пара/пачка/альты
-    python manage.py bulk_tune_all --warmup --pairs BTC/USDT   # быстрый смоук пайплайна
+    python manage.py bulk_tune_all --warmup --pairs BTC/USDT   # прогрев: до 50 триалов/студию, потом стоп
     python manage.py bulk_tune_all --use-cache           # пропустить Optuna, если есть кэш
+
+Резюм по ТОТАЛУ триалов студии (pruned/fail в зачёт): warmup=50, полный=150,
+инкрементально докручивает. Прогрев после 50 — глушится (не залипает).
 """
 import os
 import logging
@@ -61,13 +64,16 @@ class Command(BaseCommand):
         parser.add_argument(
             "--warmup",
             action="store_true",
-            help="Warm-up режим: 50 триалов, без early-stop patience",
+            help="Прогрев: цель 50 триалов ВСЕГО на студию (с прунами в зачёт), "
+                 "потом глушится. Дальше полный добивает до 150.",
         )
         parser.add_argument(
             "--trials",
             type=int,
-            default=100,
-            help="Целевое количество испытаний (default: 100)",
+            default=150,
+            help="Целевое ЧИСЛО ТРИАЛОВ ВСЕГО на студию (default 150; warmup=50). "
+                 "Инкрементально: докручивает студию до этого числа (pruned/fail "
+                 "идут в зачёт). 50 warmup + 100 = 150.",
         )
         parser.add_argument(
             "--models",

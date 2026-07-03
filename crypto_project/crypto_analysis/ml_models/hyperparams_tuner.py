@@ -20,6 +20,9 @@ warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
 warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost")
 warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
+# TPESampler(multivariate=True, group=True) — фичи полезные (учёт корреляций
+# гиперпараметров), но помечены experimental → шумит на каждой студии. Глушим.
+warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
@@ -660,28 +663,27 @@ def get_best_params(
         load_if_exists=True,
     )
     
-    # Если мы уже достигли нужного количества триалов в этой студии,
-    # можно сразу вернуть лучшие параметры без запуска новых.
-    # Это полезно для --shallow запусков в будущем.
-    completed_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
-    if len(completed_trials) >= n_iter and not force_retune:
-        logging.info(f"✅ В студии {study_name} уже {len(completed_trials)} завершённых испытаний (цель: {n_iter}).")
-        best_params = study.best_params
-        save_best_params(best_params, params_file)
-        return best_params
-
-    # Определяем, сколько триалов осталось докрутить
-    n_trials_to_run = max(0, n_iter - len(completed_trials))
-    if force_retune:
-        n_trials_to_run = n_iter
-        
+    # Резюм по ТОТАЛУ триалов (все состояния — complete/pruned/fail, «с прунами»):
+    # студия SQLite = источник истины. n_iter = целевое ЧИСЛО ТРИАЛОВ ВСЕГО
+    # (warmup=50, полный=150). Прунинг идёт в бюджет → прогрев глушится ровно на
+    # n_iter попытках, а не гоняется за n_iter ЗАВЕРШЁННЫХ (иначе прунинг съедал
+    # бюджет и студия «залипала»). force_retune тут НЕ участвует — он только
+    # обходит устаревший JSON-кэш выше (строка ~504).
+    existing = len(study.trials)
+    n_trials_to_run = max(0, n_iter - existing)
     if n_trials_to_run > 0:
-        logging.info(f"⏳ Оптимизация {study_name}: запуск {n_trials_to_run} новых испытаний...")
+        logging.info(f"⏳ {study_name}: есть {existing} триалов, докручиваем "
+                     f"{n_trials_to_run} до {n_iter} (всего, с прунами)...")
         study.optimize(objective, n_trials=n_trials_to_run)
     else:
-        logging.info(f"✅ Оптимизация {study_name} не требуется, целевое кол-во испытаний достигнуто.")
+        logging.info(f"✅ {study_name}: уже {existing} ≥ {n_iter} триалов — пропуск.")
 
-    best_params = study.best_params
+    try:
+        best_params = study.best_params
+    except ValueError:
+        logging.warning(f"⚠️ {study_name}: нет завершённых триалов (все pruned/fail) — "
+                        f"дефолтные параметры.")
+        return {}
     save_best_params(best_params, params_file)
     logging.info(f"✅ Лучшие параметры для {model_name_full}: {best_params}")
     return best_params
