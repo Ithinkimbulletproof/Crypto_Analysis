@@ -95,7 +95,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--skip-audit",
             action="store_true",
-            help="Пропустить feature-coverage pre-gate (Фаза 3.5.1). НЕ рекомендуется.",
+            help="Пропустить feature-coverage pre-gate. НЕ рекомендуется.",
         )
         parser.add_argument(
             "--shallow",
@@ -170,11 +170,9 @@ class Command(BaseCommand):
                 self.stdout.write(f"  {p} | {h} | {m}")
             return
 
-        # Pre-tune gate (Фаза 3.5.1): не запускаем многочасовой Optuna на
-        # неполной feature-matrix. CRITICAL покрытия → отказ стартовать.
         if not options.get("skip_audit"):
             from crypto_analysis.management.commands.audit_feature_coverage import run_audit
-            self.stdout.write("Pre-gate 1/2: audit_feature_coverage (Фаза 3.5.1)...")
+            self.stdout.write("Pre-gate 1/2: audit_feature_coverage...")
             audit = run_audit()
             if audit["status"] == "CRITICAL":
                 self.stderr.write(self.style.ERROR(

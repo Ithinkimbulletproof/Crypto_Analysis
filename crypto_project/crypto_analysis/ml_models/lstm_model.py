@@ -141,20 +141,27 @@ class LSTMClassifier:
 
         optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
         criterion = nn.CrossEntropyLoss()
+        # bf16 autocast на GPU (Tensor Cores, ~1.5-2× без потери качества; bf16 —
+        # диапазон как fp32, GradScaler не нужен). На CPU enabled=False → no-op.
+        use_amp = self.device == "cuda"
 
         best_loss = float("inf")
         no_improve = 0
         self.model.train()
         for epoch in range(self.max_epochs):
+            # Копим loss на GPU (тензор) и синкаем ОДИН раз за эпоху, а не
+            # float(loss.item()) каждый батч (тот форсил GPU→CPU stall на батч).
             epoch_loss = 0.0
             for xb, yb in loader:
                 optimizer.zero_grad()
-                logits = self.model(xb)
-                loss = criterion(logits, yb)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                    enabled=use_amp):
+                    logits = self.model(xb)
+                    loss = criterion(logits, yb)
                 loss.backward()
                 optimizer.step()
-                epoch_loss += float(loss.item()) * len(xb)
-            epoch_loss /= len(dataset)
+                epoch_loss += loss.detach() * xb.size(0)
+            epoch_loss = float(epoch_loss) / len(dataset)
             if epoch_loss < best_loss - 1e-4:
                 best_loss = epoch_loss
                 no_improve = 0

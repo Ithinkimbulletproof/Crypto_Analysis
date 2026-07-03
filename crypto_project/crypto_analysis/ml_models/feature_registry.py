@@ -1,28 +1,3 @@
-"""Feature Registry — единый источник истины о фичах (Фаза 3.5.1).
-
-Зачем: перед дорогостоящим bulk-tune (Фаза 3.6) нужно железно убедиться, что
-каждый блок фич, добавленный в Фазах 2.1a–e / 2.2 / 2.3 / 3.0 / 3.1 / 3.3,
-реально доходит до обучающей матрицы и до live-пути.
-
-Архитектурная заметка (отличие от первоначального плана):
-  В коде НЕТ статических `TREE_FEATURES_TEMPLATE` / `LSTM_FEATURES_TEMPLATE`.
-  `DataTransformer.fit` динамически берёт ВСЕ числовые колонки, которые выдал
-  `FeatureEngineer.engineer_features`. Поэтому риск "забыли добавить в шаблон"
-  отсутствует. Реальные точки потерь:
-    1. Забыли вызвать `create_<block>_features` в `engineer_features()`.
-    2. Внешний блок (liq/ob/onchain/sentiment/cross/funding) не сработал, потому
-       что `build_unified_dataframe` не отдал его SOURCE-колонки.
-    3. Live-путь (`make_predictions`) не вызывает `engineer_features` (был фикс
-       Фазы 1.4 — проверяем, что не регрессировало).
-    4. Warm-up: длинное окно (7d/30d/90d) на коротком датасете → фича almost-NaN.
-
-Поэтому registry хранит для каждого блока: SOURCE-колонки (что должен отдать
-`build_unified_dataframe`, чтобы блок сработал) и MANDATORY производные фичи
-(что обязано появиться на выходе `engineer_features`).
-
-Правило для будущих фаз: добавил `create_*_features` → добавь сюда SOURCE и
-MANDATORY, прогони `manage.py audit_feature_coverage`.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass

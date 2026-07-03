@@ -1,14 +1,3 @@
-"""manage.py audit_feature_coverage — чекпоинт ПЕРЕД Feature Freeze (Фаза 3.5.1).
-
-Проверяет, что все mandatory-фичи из `feature_registry` реально:
-  A. создаются `FeatureEngineer.engineer_features` (с инжектом source-колонок);
-  B. переживают `DataTransformer.fit` (попадают в feature_cols_);
-  C. имеют стабильную схему (live-парити: набор колонок не зависит от длины окна);
-  D. не вырождаются в NaN на тренировочном окне (warm-up warn).
-
-Exit codes: 0 — OK, 1 — WARN, 2 — CRITICAL. `--strict` встраивается в pre-tune
-gate (bulk_tune_all): при CRITICAL Optuna не должна стартовать.
-"""
 from __future__ import annotations
 
 import json
@@ -29,12 +18,6 @@ EXIT_CRITICAL = 2
 
 
 def build_audit_sample(n: int = 24 * 120, seed: int = 42) -> pd.DataFrame:
-    """Синтетический unified-DataFrame со ВСЕМИ source-колонками всех блоков.
-
-    Эмулирует то, что `build_unified_dataframe` отдаёт при
-    ENABLE_INTEGRATED_FEATURES=True. Если блок здесь не получит source-колонок —
-    его фичи не создадутся, и аудит это поймает (как и в реальном пайплайне).
-    """
     rng = np.random.default_rng(seed)
     dates = pd.date_range("2024-01-01", periods=n, freq="h")
     close = np.maximum(100.0 + np.cumsum(rng.normal(0, 0.5, n)), 1.0)
@@ -182,7 +165,7 @@ def run_audit(n: int = 24 * 120, nan_warn_threshold: float = 0.20) -> dict:
 
 def render_markdown(result: dict) -> str:
     lines = [
-        "# Feature Coverage Audit (Фаза 3.5.1)",
+        "# Feature Coverage Audit",
         "",
         f"**Status: {result['status']}** (exit {result['exit_code']})",
         f"- Всего колонок на выходе engineer_features: {result['total_columns']}",
@@ -215,7 +198,7 @@ def render_markdown(result: dict) -> str:
 
 
 class Command(BaseCommand):
-    help = "Аудит покрытия фич перед Feature Freeze / bulk-tune (Фаза 3.5.1)."
+    help = "Аудит покрытия фич перед Feature Freeze / bulk-tune."
 
     def add_arguments(self, parser):
         parser.add_argument("--rows", type=int, default=24 * 120,

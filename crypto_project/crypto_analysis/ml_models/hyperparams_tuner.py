@@ -410,8 +410,11 @@ param_grids = {
         "bagging_temperature": (0, 5),
         "random_strength": (0, 5),
     },
-    # Фаза 3.4 — LogReg как diversity-модель. Shallow-grid (C log-scale +
-    # penalty); запускать с малым числом trials (saga дорог на 40k×400).
+    # Фаза 3.4 — LogReg как diversity-модель. Грид l1/l2 НЕ менять (Optuna не
+    # разрешает менять categorical-choices в существующей студии → падение
+    # "dynamic value space"). Скорость держим СОЛВЕРОМ в train_model_on_fold:
+    # l2→lbfgs (быстр), l1→liblinear+max_iter=300 (детерминирован, не молотит как
+    # saga на дублях raw+scaled). После дедупа фич (3.7) l1 станет ещё быстрее.
     "logreg": {
         "C": (1e-3, 1e2),
         "penalty": ["l1", "l2"],

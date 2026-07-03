@@ -37,7 +37,8 @@ class TestLogRegFold:
         assert p.shape == (len(X), 3)
         assert np.allclose(p.sum(axis=1), 1.0, atol=1e-6)
 
-    def test_l1_saga_works(self):
+    def test_l1_liblinear_works(self):
+        # l1 не в гриде, но модель его поддерживает (→ liblinear, быстрый для l1).
         X, y = _xy(seed=1)
         m = train_model_on_fold(X, y, "logreg", {"C": 0.5, "penalty": "l1"})
         assert m.predict_proba(X).shape == (len(X), 3)
@@ -47,6 +48,8 @@ class TestParamGrid:
     def test_logreg_grid(self):
         g = get_param_grid("logreg")
         assert "C" in g and "penalty" in g
+        # Грид l1/l2 не меняем (Optuna categorical в существующей студии). Скорость
+        # — солвером: l2→lbfgs, l1→liblinear (см. train_model_on_fold).
         assert set(g["penalty"]) == {"l1", "l2"}
 
 

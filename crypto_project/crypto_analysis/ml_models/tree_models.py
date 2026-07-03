@@ -154,27 +154,34 @@ def train_model_on_fold(X_train, y_train, model_type, params):
             model = CatBoostClassifier(**cpu_params, verbose=0)
             model.fit(X_train, y_train)
     elif model_type == "logreg":
-        # Логистическая регрессия — лёгкая diversity-модель (Фаза 3.4).
-        # Scaler обязателен (масштаб фич разный); saga поддерживает l1/l2 и
-        # multinomial. predict_proba — как у деревьев. tol=1e-3 ускоряет tuning.
+        # Логистическая регрессия — лёгкая diversity-модель (Фаза 3.4). Scaler
+        # обязателен (масштаб фич разный). predict_proba — как у деревьев.
+        # Быстрые солверы вместо saga (не сходился на реале → до max_iter, ~280с):
+        #   l2 → lbfgs (multinomial, quasi-Newton, устойчив к коллинеарности);
+        #   l1 → liblinear (coord descent, кратно быстрее saga на дублях raw+scaled).
+        # liblinear multiclass deprecated (error в sklearn 1.8) → явный OneVsRest
+        # (тот же результат, future-proof, n_jobs распараллеливает 3 бинарных фита).
         from sklearn.linear_model import LogisticRegression
         from sklearn.preprocessing import StandardScaler
         from sklearn.pipeline import Pipeline
+        from sklearn.multiclass import OneVsRestClassifier
 
-        lr_kwargs = {
+        penalty = params.get("penalty", "l2")
+        common = {
             "C": float(params.get("C", 1.0)),
-            "penalty": params.get("penalty", "l2"),
-            "solver": "saga",
-            "max_iter": int(params.get("max_iter", 1000)),
-            "tol": 1e-3,
+            "max_iter": int(params.get("max_iter", 300)),
+            "tol": 5e-3,
             "class_weight": "balanced",
             "random_state": int(params.get("random_state", 42)),
-            "n_jobs": -1,
         }
-        model = Pipeline([
-            ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(**lr_kwargs)),
-        ])
+        if penalty == "l1":
+            clf = OneVsRestClassifier(
+                LogisticRegression(penalty="l1", solver="liblinear", **common),
+                n_jobs=-1,
+            )
+        else:
+            clf = LogisticRegression(penalty="l2", solver="lbfgs", **common)
+        model = Pipeline([("scaler", StandardScaler()), ("clf", clf)])
         model.fit(X_train, y_train)
     else:
         raise ValueError(f"Неподдерживаемый тип модели: {model_type}")
