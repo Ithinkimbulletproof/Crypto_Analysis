@@ -35,6 +35,32 @@ DATA_DIR = "data_exports"
 
 feature_cache = {}
 
+OPTUNA_STORAGE_URL = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
+
+
+def build_study_name(currency, horizon, model_type):
+    """Единый формат имени Optuna-студии. Версия freeze в имени → смена состава
+    фич/таргета создаёт новую студию (см. get_best_params)."""
+    from crypto_analysis.ml_models.feature_freeze import FEATURE_FREEZE_VERSION
+    return f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
+
+
+def studies_complete(currency, horizon, model_types, n_trials):
+    """True, если ВСЕ студии пары×горизонта уже накопили >= n_trials триалов.
+    Дешёвая проверка по SQLite без загрузки данных: позволяет пропустить дорогой
+    Feature Engineering, когда тюнить нечего (нет незавершённых студий)."""
+    try:
+        counts = {
+            s.study_name: s.n_trials
+            for s in optuna.get_all_study_summaries(storage=OPTUNA_STORAGE_URL)
+        }
+    except Exception:
+        return False
+    return all(
+        counts.get(build_study_name(currency, horizon, m), 0) >= n_trials
+        for m in model_types
+    )
+
 
 def _json_safe(obj):
     try:
@@ -306,14 +332,7 @@ def save_model_with_metadata(
     safe_currency = currency.replace("/", "_").replace("\\", "_")
     model_name_full = f"{name}_{safe_currency}"
 
-    if model_type == "pytorch_forecasting":
-        model_path = os.path.join(MODEL_DIR, f"{model_name_full}.pt")
-        if hasattr(model, 'model') and model.model is not None:
-            torch.save(model.model.state_dict(), model_path)
-        else:
-            logger.error("Не удалось найти модель TFT внутри обертки для сохранения.")
-            return
-    elif model_type == "pytorch":
+    if model_type == "pytorch":
         model_path = os.path.join(MODEL_DIR, f"{model_name_full}.pkl")
         torch.save(model.state_dict(), model_path)
     else:
@@ -352,22 +371,6 @@ def save_model_with_metadata(
         arch_params = {}
 
         metadata["arch_params"] = arch_params
-    elif model_type == "pytorch_forecasting":
-        arch_params = {}
-        try:
-            arch_params['hidden_size'] = int(model.model.hparams.hidden_size)
-            arch_params['attention_head_size'] = int(model.model.hparams.attention_head_size)
-            arch_params['dropout'] = float(model.model.hparams.dropout)
-            arch_params['hidden_continuous_size'] = int(model.model.hparams.hidden_continuous_size)
-            arch_params['output_size'] = int(model.model.hparams.output_size)
-        except Exception:
-            pass
-        metadata["arch_params"] = arch_params
-        if hasattr(model, 'dataset_params') and model.dataset_params is not None:
-            try:
-                metadata["dataset_params"] = model.dataset_params
-            except Exception:
-                logger.warning("Не удалось сериализовать dataset_params для TFT.")
     meta_path = os.path.join(MODEL_DIR, f"{model_name_full}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(_json_safe(metadata), f, indent=4)
@@ -650,12 +653,11 @@ def get_best_params(
         logging.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
         return mean_loss
 
-    # Поддержка SQLite storage для инкрементального накопления (Фаза 3.0.5)
-    # FEATURE_FREEZE_VERSION — единый источник истины в ml_models/feature_freeze.py
-    # (Фаза 3.6). Bump версии → новая студия; меняется при смене состава фич/таргета.
-    from crypto_analysis.ml_models.feature_freeze import FEATURE_FREEZE_VERSION
-    storage_url = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
-    study_name = f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
+    # SQLite storage для инкрементального накопления (Фаза 3.0.5). Имя студии и
+    # URL — через build_study_name/OPTUNA_STORAGE_URL (единый формат в одном месте;
+    # версия freeze в имени → смена состава фич/таргета создаёт новую студию).
+    storage_url = OPTUNA_STORAGE_URL
+    study_name = build_study_name(currency, horizon, model_type)
 
     study = optuna.create_study(
         study_name=study_name,

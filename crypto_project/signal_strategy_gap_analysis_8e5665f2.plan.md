@@ -126,13 +126,13 @@ todos:
     content: "Группа C: ✅ C1 miner/Hash-Ribbons (miner collector mig 0017 + miner_features, mempool.space, бэкфилл 3г, tests 8). C2 DVOL — в A4."
     status: completed
   - id: addendum-d-methodology
-    content: "Группа D (методология): ✅ D2 Deflated Sharpe (deflated_sharpe.py, tests 12) — врезка в gate pending. PENDING: D1 AFML uniqueness-weights (желательно до bulk-tune), D3 conformal (за флагом), D4a MDA importance (→3.7). ОТКЛОНЕНЫ: CPCV, quantile-голова, trend-scan (низкий ROI)."
+    content: "Группа D (методология): ✅ D2 Deflated Sharpe (deflated_sharpe.py, tests 12) — врезка в ValidationGate + grid_tuner + OOF-ретрейн СДЕЛАНА (04.07.2026). PENDING: D1 AFML uniqueness-weights (желательно до bulk-tune), D3 conformal (за флагом), D4a MDA importance (→3.7). ОТКЛОНЕНЫ: CPCV, quantile-голова, trend-scan (низкий ROI)."
     status: pending
   - id: addendum-e-risk-exec
     content: "Группа E (риск/исполнение, фазы 4-6): E1 vol-targeting sizing (→4.3), E2 CVaR/CDaR (→4.4), E4 markout/adverse-selection (→5.1). E3 Almgren-Chriss — отклонён (малый размер VIP0)."
     status: pending
   - id: addendum-2026-06-17-bulktune-readiness
-    content: "[17.06.2026] Подготовка к 3.6 + scope (Вариант А). См. body «Дополнение 17.06». Исправлены 3 блокера перебора (param_grids KeyError; устаревший кэш → флаг --force-retune; merge_asof sort в build_unified_dataframe) + DVOL backfill 3г. Scope: добавлены Optuna LogReg (tests 4) + LSTM (tests 5); meta-secondary → 6.0. CSV пересозданы (308 кол.), pytest 807."
+    content: "[17.06.2026] Подготовка к 3.6 + scope (Вариант А). См. body «Дополнение 17.06». Исправлены 3 блокера перебора (param_grids KeyError; устаревший кэш → дефолт=полный перебор, --force-retune deprecated; merge_asof sort в build_unified_dataframe) + DVOL backfill 3г. Scope: добавлены Optuna LogReg (tests 4) + LSTM (tests 5); meta-secondary → 6.0. CSV пересозданы (308 кол.), pytest 807."
     status: pending
 isProject: false
 ---
@@ -188,7 +188,7 @@ venv: `C:\Program Files\PyProjects\Crypto_Analysis\.venv` (РОДИТЕЛЬСК�
 **Состояние (17.06.2026) — КОД ГОТОВ:**
 - GATE1 `audit_feature_coverage --strict` = OK (128 mandatory в 16 блоках).
 - GATE2 Feature Freeze = **2026.06.17**, snapshot `hyperparams/features_snapshot_2026.06.17.json` (410 фич). Оба gate enforced в `bulk_tune_all` (abort при провале).
-- `bulk_tune_all` поддерживает `--pairs/--models/--horizons/--trials/--warmup/--shallow/--force-retune`; Optuna SQLite-storage (резюм после выключения ПК); UTF-8.
+- `bulk_tune_all` поддерживает `--pairs/--models/--horizons/--trials/--warmup/--shallow/--use-cache`; база без флагов = полный перебор (кэш игнорируется), `--force-retune` — Deprecated (= дефолту); Optuna SQLite-storage (резюм после выключения ПК); UTF-8.
 - Модели в Optuna: **xgb, lgb, catboost, logreg, lstm** (logreg+lstm добавлены 17.06). Meta-secondary → 6.0 (ещё не в train_all_models). Stacking-meta авто-выбирается в advanced_stacking.
 - Scope dev: 5 моделей × 3 горизонта × 3 пары = **45 studies** (или 9 = trees×24h по умолчанию).
 
@@ -198,11 +198,11 @@ venv: `C:\Program Files\PyProjects\Crypto_Analysis\.venv` (РОДИТЕЛЬСК�
 ```
 # Разово перед длинным прогоном: остановить лаунчер → переименовать logs/crypto_analysis.log (лочится) → запустить лаунчер.
 # ПРОГРЕВ (валидация пайплайна, сейчас):
-manage.py bulk_tune_all --warmup --force-retune
+manage.py bulk_tune_all --warmup                  # база = полный перебор (кэш игнорируется)
 # ПОЛНЫЙ перебор (~17 июля):
 manage.py prepare_data                            # пересоздать CSV из живой БД (как management-команду, НЕ stdin!)
 manage.py audit_feature_coverage --strict         # GATE1 → OK
-manage.py bulk_tune_all --force-retune --models xgb,lgb,catboost,logreg,lstm --horizons 4h,24h,7d
+manage.py bulk_tune_all --models xgb,lgb,catboost,logreg,lstm --horizons 4h,24h,7d
 # РЕЗЮМ после выключения ПК: та же команда из той же папки (Optuna докрутит остаток). НЕ бампать FEATURE_FREEZE_VERSION посреди перебора.
 ```
 
@@ -239,7 +239,7 @@ SHAP baseline (с финальных tuned-моделей) + IC 30d + PSI (>0.2 
 - **6.1 Champion-Challenger** — shadow mode + auto-promote/rollback + performance gate. Финальный gate перед live.
 
 ### Группа D — методология (статус)
-- ✅ **D2 Deflated Sharpe** (`deflated_sharpe.py` + tests 12) — врезка в ValidationGate/bulk_tuner pending (нужны OOS returns).
+- ✅ **D2 Deflated Sharpe** (`deflated_sharpe.py` + tests 12) — врезка в ValidationGate + grid_tuner (bulk-tune) + OOF-ретрейн СДЕЛАНА (04.07.2026; OOS returns подаются из walk_forward/oof_returns).
 - **D1 AFML uniqueness/concurrency weights** (+ опц. sequential bootstrap) — желательно ДО bulk-tune: текущие sample_weights (class×time×regime×trend) не учитывают перекрытие меток (горизонт 24 бара). Модуль `sample_uniqueness.py` → домножить в train_models + meta_labeler, флаг `ENABLE_UNIQUENESS_WEIGHTS`. Проверка: WF A/B (Brier/calibration, CSCV, DSR).
 - **D3 conformal prediction** — за флагом, сначала log-only; в sizing после paper-валидации.
 - ❌ Отклонены: CPCV (purged-WF+CSCV+DSR хватает), quantile/distributional голова (conformal+vol-targeting дешевле), trend-scanning labels (низкий ROI).
@@ -259,7 +259,15 @@ SHAP baseline (с финальных tuned-моделей) + IC 30d + PSI (>0.2 
 | Transfer Entropy cross-asset | Слабый после FDR (~6.8% окон), редундантно | — |
 | J Whale wallet log (Blockchair) — Фаза 0 отложенный | Whale-alert сигналы шумные (публичные адреса ≠ намерение), ROI сомнителен при 3 парах; on-chain уже покрыт netflow/MVRV/NUPL/exchange-flows | кратный рост пар/капитала |
 | H Borrow/lending rates коллектор — Фаза 0 отложенный | Интересная часть (мульти-венью crowding-дивергенция) закрыта: Binance регион-блок, Bybit auth+IP-проблема; публично только OKX одновенью = тонкий сигнал; crowding уже частично покрыт funding+on-chain; коллектор недёшев (модель+миграция+launcher), ROI сомнителен на 3 парах | разблок региона (мульти-венью) / рост числа пар/капитала |
+| N-HiTS / N-BEATS (seq-форкастер) | Только forecasting-метрики, after-cost эджа в крипте нет (Puoti 2024 ≈ прогноз шума); регрессор vs triple-barrier; дублирует BiLSTM, не ест 400 фич | — |
+| PatchTST | Строгий WF-бенч (arXiv 2603.01820): gross Sharpe 0.86 < LSTM 1.32 ≈ AR(1), net не считали, turnover 623 → минус после комиссий; дублирует BiLSTM+attn | — |
+| iTransformer | Тот же бенч: последнее место из 16 (gross Sharpe 0.35 < AR(1)), авторы «не рекомендуют»; дублирует BiLSTM+attn | — |
+| Mamba / S4 (SSM) | CryptoMamba ≈ buy-and-hold в бычку без hold-бейзлайна; бенч Mamba 0.64/0.78 gross (слабейшие); CUDA-ядра ломаются на Windows/Blackwell sm_120; дублирует BiLSTM | — |
+| Foundation-TS (Kronos/Chronos-2/Moirai-2/TimesFM-2.5/TimeGPT) | Нет after-cost крипто-эджа: Kronos на 5-мин BTC = броуновское движение OOS, TimesFM 1.68 gross(акции)/0.26(крипта)<AR(1); TimesFM уже отвергнут на наших данных | выкинем BiLSTM → только feature-gen за purged-OOF+DSR гейтом |
+| TabPFN v2/2.5 | Трейдинг-бэктеста нет нигде (только credit/fraud AUC); декорреляция от деревьев реальна, но слот занят BiLSTM; ломается на concept-shift, потолок ~10k строк, iid vs purged-WF | выкинем BiLSTM (первым на пересмотр) |
 | Платные источники / funding farming / 24-7 сервер | См. «Чего НЕ предлагать» | прибыльный live / VIP 3+ |
+
+> **[04.07.2026] Альт-модели (6 семейств выше) — все отклонены (KILL).** Основание: lean web-ресёрч (6 агентов, adversarial gross-vs-net + leakage-проверка). Ни у одной нет задокументированного **after-cost** трейдинг-эджа в крипте — все «вины» это forecasting-метрики (MAE/RMSE/RankIC) или **gross** Sharpe без комиссий. #1–#5 — тот же seq/attention-класс, что действующий BiLSTM (конкурируют, не декоррелируют); TabPFN декоррелирует от деревьев, но слот занят BiLSTM и он ломается на нестационарности. Реальный ROI — в добивке построенного (мета-лейблинг в 6.0, D1 uniqueness-weights, июльский bulk-tune), не в новой модели. Ключевые источники: arXiv 2603.01820 (walk-forward risk-adj бенч), 2511.18578 (TSFM < CatBoost/LGB), 2508.02739 (Kronos), 2606.27100.
 
 ---
 
@@ -282,7 +290,7 @@ Web-research 2024-2026 + adversarial-сверка с кодом перед freez
 Коллекторы A/B/C запущены и копят (проверено live). Adversarial-аудит bulk-tune пути выявил и исправил блокеры, без которых перебор был бы фикцией:
 
 1. **`param_grids[model_type]` KeyError** в `get_best_params.objective` — bulk_tune_all передавал грид одной модели → нормализация `grid_for_model` (поддержка обоих форматов). Без фикса перебор падал бы на 1-м trial.
-2. **Устаревший апрельский кэш best_params** → `get_best_params` возвращал его ДО Optuna (no-op за секунды). Фикс: флаг `bulk_tune_all --force-retune` (SQLite-студия всё равно резюмируется). Альтернатива — заархивировать старые JSON.
+2. **Устаревший апрельский кэш best_params** → `get_best_params` возвращал его ДО Optuna (no-op за секунды). Фикс: полный перебор теперь ДЕФОЛТ (`force_retune = not use_cache`, кэш игнорируется); `--force-retune` оставлен Deprecated (= дефолту), `--use-cache` возвращает старое кэш-поведение; SQLite-студия всё равно резюмируется (load_if_exists).
 3. **`build_unified_dataframe` падал** (`merge_asof: left keys must be sorted`) — wash-volume merge сортировал по `[series,date]` вместо `date`; всплыло когда наполнилась CoinGeckoAdjustedVolume. Фикс: сортировка по `date` (mergesort). CSV пересозданы → **308 колонок** (все новые фичи доходят до тюнера).
 4. **DVOL backfill 42д→3г** (daily + continuation pagination, self-healing на старте коллектора).
 

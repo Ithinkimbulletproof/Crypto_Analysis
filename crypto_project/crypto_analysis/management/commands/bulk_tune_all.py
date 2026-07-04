@@ -24,6 +24,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     load_and_preprocess_data_by_currency,
     get_best_params,
     get_param_grid,
+    studies_complete,
 )
 from crypto_analysis.ml_models.train_models import train_all_models
 
@@ -226,6 +227,15 @@ class Command(BaseCommand):
             data = data_by_currency[currency_key]
             
             for horizon in horizons:
+                # Ранний пропуск: если все запрошенные модели пары×горизонта уже
+                # добиты до n_trials, тюнить нечего — не гоняем дорогой FE (~100с).
+                if studies_complete(pair, horizon, models, n_trials):
+                    self.stdout.write(self.style.WARNING(
+                        f"⏭️  {pair} | {horizon}: все {len(models)} студий уже ≥ "
+                        f"{n_trials} триалов — пропуск подготовки данных и тюнинга."
+                    ))
+                    continue
+
                 self.stdout.write(f"\n--- Подготовка {pair} | {horizon} ---")
 
                 try:

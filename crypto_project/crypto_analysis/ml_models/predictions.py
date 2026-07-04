@@ -149,7 +149,6 @@ def make_predictions(window, lookback=24, currency=None, loaded_models=None, loa
                 pred_proba = model_to_predict.predict_proba(last_row)[0]
                 base_preds.append(pred_proba)
 
-        # Prophet и TFT исключены
         n_base = sum(1 for n in base_model_names if n in models)
         if 'stacking' not in models or len(base_preds) != n_base:
             logging.error(f"Ошибка стэкинга для {currency} {horizon}: к-во предсказаний ({len(base_preds)}) не совпадает с к-вом базовых моделей ({n_base}).")

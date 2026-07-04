@@ -864,9 +864,6 @@ def train_all_models(
     lgb_model = train_lgb(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
     cat_model = train_catboost(X_train, y_train, safe_currency, horizon, sample_weight=sample_weights_final)
 
-    train_nn_models = False
-    tft_model = None
-
     logger.info("\n--- Подготовка данных для стекинга (Phase 1.2) ---")
 
     # 1) Base predictions на STACKING zone — идут в fit стэкинга.
@@ -1000,13 +997,8 @@ def train_all_models(
     eval_rows = []
 
     for name, model in models_to_evaluate.items():
-        if name == "TFT":
-            proba = tft_proba[:min_len]
-            preds = np.argmax(proba, axis=1)
-
-        else:
-            preds = model.predict(X_holdout_aligned_sklearn)
-            proba = model.predict_proba(X_holdout_aligned_sklearn)
+        preds = model.predict(X_holdout_aligned_sklearn)
+        proba = model.predict_proba(X_holdout_aligned_sklearn)
 
         f1 = f1_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
         precision = precision_score(y_holdout_aligned, preds, average="weighted", zero_division=0)
