@@ -5,12 +5,12 @@ Django management command: bulk_tune_all
 и горизонтов. Поддерживает инкрементальное накопление (SQLite storage).
 
 Использование:
-    python manage.py bulk_tune_all                       # база: SIGNAL_PAIRS × 5 моделей × 3 горизонта, до 150 триалов/студию
+    python manage.py bulk_tune_all                       # база: SIGNAL_PAIRS × 5 моделей × 3 горизонта, до 110 триалов/студию
     python manage.py bulk_tune_all --pairs BTC/USDT      # конкретная пара/пачка/альты
     python manage.py bulk_tune_all --warmup --pairs BTC/USDT   # прогрев: до 50 триалов/студию, потом стоп
     python manage.py bulk_tune_all --use-cache           # пропустить Optuna, если есть кэш
 
-Резюм по ТОТАЛУ триалов студии (pruned/fail в зачёт): warmup=50, полный=150,
+Резюм по ТОТАЛУ триалов студии (pruned/fail в зачёт): warmup=50, полный=110,
 инкрементально докручивает. Прогрев после 50 — глушится (не залипает).
 """
 import os
@@ -25,6 +25,7 @@ from crypto_analysis.ml_models.hyperparams_tuner import (
     get_best_params,
     get_param_grid,
     studies_complete,
+    EARLY_STOP_PATIENCE,
 )
 from crypto_analysis.ml_models.train_models import train_all_models
 
@@ -66,15 +67,15 @@ class Command(BaseCommand):
             "--warmup",
             action="store_true",
             help="Прогрев: цель 50 триалов ВСЕГО на студию (с прунами в зачёт), "
-                 "потом глушится. Дальше полный добивает до 150.",
+                 "потом глушится. Дальше полный добивает до 110.",
         )
         parser.add_argument(
             "--trials",
             type=int,
-            default=150,
-            help="Целевое ЧИСЛО ТРИАЛОВ ВСЕГО на студию (default 150; warmup=50). "
+            default=110,
+            help="Целевое ЧИСЛО ТРИАЛОВ ВСЕГО на студию (default 110; warmup=50). "
                  "Инкрементально: докручивает студию до этого числа (pruned/fail "
-                 "идут в зачёт). 50 warmup + 100 = 150.",
+                 "идут в зачёт). 50 warmup + 60 = 110. Меньше — через --trials.",
         )
         parser.add_argument(
             "--models",
@@ -102,6 +103,14 @@ class Command(BaseCommand):
             "--shallow",
             action="store_true",
             help="Shallow retune: 20 trials, 3 фолда (drift-alert, не полный bulk).",
+        )
+        parser.add_argument(
+            "--patience",
+            type=int,
+            default=EARLY_STOP_PATIENCE,
+            help="Early-stop: остановить студию после N триалов без улучшения "
+                 "лучшего результата и перейти к следующей модели (экономия на "
+                 "вышедших на плато). Резюм-безопасно. 0 = выключить early-stop.",
         )
         parser.add_argument(
             "--use-cache",
@@ -152,6 +161,7 @@ class Command(BaseCommand):
         # База без флагов = полный перебор (кэш игнорируется — устаревший кэш
         # best_params давал no-op). --use-cache возвращает старое кэш-поведение.
         force_retune = options["force_retune"] or (not options["use_cache"])
+        patience = options["patience"]
 
         if options["shallow"]:
             n_trials, n_splits = 20, 3
@@ -229,10 +239,10 @@ class Command(BaseCommand):
             for horizon in horizons:
                 # Ранний пропуск: если все запрошенные модели пары×горизонта уже
                 # добиты до n_trials, тюнить нечего — не гоняем дорогой FE (~100с).
-                if studies_complete(pair, horizon, models, n_trials):
+                if studies_complete(pair, horizon, models, n_trials, patience):
                     self.stdout.write(self.style.WARNING(
-                        f"⏭️  {pair} | {horizon}: все {len(models)} студий уже ≥ "
-                        f"{n_trials} триалов — пропуск подготовки данных и тюнинга."
+                        f"⏭️  {pair} | {horizon}: все {len(models)} студий готовы "
+                        f"(≥ {n_trials} триалов или плато) — пропуск данных и тюнинга."
                     ))
                     continue
 
@@ -262,6 +272,7 @@ class Command(BaseCommand):
                             # База = полный перебор (см. force_retune выше);
                             # --use-cache → пропустить Optuna при наличии кэша.
                             force_retune=force_retune,
+                            patience=patience,
                         )
                     except Exception as e:
                         self.stdout.write(self.style.ERROR(f"Ошибка тюнинга {model_type}: {e}"))

@@ -36,6 +36,7 @@ DATA_DIR = "data_exports"
 feature_cache = {}
 
 OPTUNA_STORAGE_URL = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
+EARLY_STOP_PATIENCE = 30
 
 
 def build_study_name(currency, horizon, model_type):
@@ -45,21 +46,52 @@ def build_study_name(currency, horizon, model_type):
     return f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
 
 
-def studies_complete(currency, horizon, model_types, n_trials):
-    """True, если ВСЕ студии пары×горизонта уже накопили >= n_trials триалов.
-    Дешёвая проверка по SQLite без загрузки данных: позволяет пропустить дорогой
-    Feature Engineering, когда тюнить нечего (нет незавершённых студий)."""
+def _plateaued(n_trials, best_number, patience):
+    """True, если лучший результат не улучшался >= patience триалов подряд.
+    best_number — trial.number лучшего завершённого триала (None если таких нет).
+    Счёт по номерам триалов (pruned/fail в зачёт, как и бюджет) → резюм-безопасно:
+    вставшая студия остаётся «на плато» и после перезапуска."""
+    if not patience or best_number is None:
+        return False
+    return (n_trials - 1 - best_number) >= patience
+
+
+def _make_early_stop(patience):
+    """Callback для study.optimize: останавливает студию, когда лучший результат
+    не улучшался patience триалов подряд (выход на плато → следующая модель)."""
+    def _callback(study, _trial):
+        try:
+            best_number = study.best_trial.number
+        except ValueError:
+            return
+        if _plateaued(len(study.trials), best_number, patience):
+            study.stop()
+    return _callback
+
+
+def studies_complete(currency, horizon, model_types, n_trials,
+                     patience=EARLY_STOP_PATIENCE):
+    """True, если для ВСЕХ моделей пары×горизонта тюнить больше нечего: студия
+    добита до n_trials ЛИБО вышла на плато (patience триалов без улучшения).
+    Дешёвая проверка по SQLite без загрузки данных → пропуск дорогого FE."""
     try:
-        counts = {
-            s.study_name: s.n_trials
+        summaries = {
+            s.study_name: s
             for s in optuna.get_all_study_summaries(storage=OPTUNA_STORAGE_URL)
         }
     except Exception:
         return False
-    return all(
-        counts.get(build_study_name(currency, horizon, m), 0) >= n_trials
-        for m in model_types
-    )
+    for m in model_types:
+        s = summaries.get(build_study_name(currency, horizon, m))
+        if s is None:
+            return False
+        if s.n_trials >= n_trials:
+            continue
+        best = getattr(s, "best_trial", None)
+        best_number = best.number if best is not None else None
+        if not _plateaued(s.n_trials, best_number, patience):
+            return False
+    return True
 
 
 def _json_safe(obj):
@@ -503,6 +535,7 @@ def get_best_params(
     param_grids=None,
     class_weights_tensor=None,
     force_retune=False,
+    patience=EARLY_STOP_PATIENCE,
 ):
     params_dir = os.path.join("hyperparams", currency)
     os.makedirs(params_dir, exist_ok=True)
@@ -670,16 +703,25 @@ def get_best_params(
     
     # Резюм по ТОТАЛУ триалов (все состояния — complete/pruned/fail, «с прунами»):
     # студия SQLite = источник истины. n_iter = целевое ЧИСЛО ТРИАЛОВ ВСЕГО
-    # (warmup=50, полный=150). Прунинг идёт в бюджет → прогрев глушится ровно на
+    # (warmup=50, полный=110). Прунинг идёт в бюджет → прогрев глушится ровно на
     # n_iter попытках, а не гоняется за n_iter ЗАВЕРШЁННЫХ (иначе прунинг съедал
     # бюджет и студия «залипала»). force_retune тут НЕ участвует — он только
     # обходит устаревший JSON-кэш выше (строка ~504).
     existing = len(study.trials)
     n_trials_to_run = max(0, n_iter - existing)
-    if n_trials_to_run > 0:
+    try:
+        best_number = study.best_trial.number
+    except ValueError:
+        best_number = None
+    if n_trials_to_run > 0 and _plateaued(existing, best_number, patience):
+        logging.info(f"⏹️ {study_name}: плато — лучший #{best_number}, "
+                     f"{existing - 1 - best_number} триалов без улучшения "
+                     f"(≥ patience={patience}). Стоп на {existing} триалах.")
+    elif n_trials_to_run > 0:
         logging.info(f"⏳ {study_name}: есть {existing} триалов, докручиваем "
-                     f"{n_trials_to_run} до {n_iter} (всего, с прунами)...")
-        study.optimize(objective, n_trials=n_trials_to_run)
+                     f"до {n_iter} (early-stop patience={patience})...")
+        study.optimize(objective, n_trials=n_trials_to_run,
+                       callbacks=[_make_early_stop(patience)] if patience else None)
     else:
         logging.info(f"✅ {study_name}: уже {existing} ≥ {n_iter} триалов — пропуск.")
 
