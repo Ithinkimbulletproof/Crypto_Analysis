@@ -208,6 +208,18 @@ manage.py bulk_tune_all --models xgb,lgb,catboost,logreg,lstm --horizons 4h,24h,
 
 ### Фаза 3.7 — Alpha Decay & Drift (ПОСЛЕ freeze)
 SHAP baseline (с финальных tuned-моделей) + IC 30d + PSI (>0.2 warn / >0.4 alarm) per feature + PELT change-point на IC. SHAP = structural drift, IC = performance drift. **+ D4a:** MDA / clustered feature importance под purged CV (для верификации вклада новых фич, не коллинеарности). Модуль `ml_models/alpha_decay_monitor.py`.
+- **[3.7 прогресс — 06.07.2026, параллельно ре-тюну]**
+  - ✅ **compute-слой** `ml_models/alpha_decay_monitor.py` (IC / PSI / PELT / MDA + `shap_drift` + `AlphaDecayMonitor`/`ShapDriftDetector`), пороги из плана, прошёл adversarial-ревью.
+  - ✅ **`DriftEvent`** (models.py + миграция **0019** применена) + **команда `check_alpha_decay`** (PSI из `unified_data_*.csv` + IC из `prediction_attempts.csv` + PELT change-points → отчёт / `--persist`).
+  - ✅ Тесты: `test_alpha_decay_monitor`(28) + `test_check_alpha_decay`(5). `ruptures` в requirements.
+  - ⏳ **НЕ СДЕЛАНО / чего ждём:**
+    - **SHAP/MDA baseline** (`compute_shap_report`, `shap` ленивый + поставить пакет) — ждёт финальные tuned `.pkl` (train_models ПОСЛЕ ре-тюна).
+    - **Осмысленный IC** — ждёт наполнения `predictions/prediction_attempts.csv` (сейчас файла нет → команда IC skip'ает); генерится live/paper или `rebuild_prediction_attempts`.
+    - **PSI по live-only фичам** — ждёт созревания: фичи с 17.06 (<30д) дают спурьёзно высокий PSI (absent→present); mature/backfilled фичи считаются уже сейчас корректно. Реальный baseline — train-окно post-tune.
+    - **Врезка в live_monitor** (drift-check ~6ч, Telegram-alert, halt при IC<stop 48ч, PELT→early-retrain) — Фаза 6.0 (нужен чемпион + live-история).
+    - **MDA: кластерная (D4a) + врезка** — плейн per-feature `permutation_importance_mda` готова; НЕ сделаны (a) **clustered feature importance** (кластеризация коллинеарных фич + перестановка кластерами — ради чего D4a «вклад, не коллинеарность»; плейн-MDA страдает substitution-эффектом), (b) врезка в `check_alpha_decay` (полезнее с финальной моделью + purged-splits из walk_forward).
+    - **PSI training-baseline snapshot** — команда аппроксимирует baseline time-window split'ом по `unified_data`; строгий PSI-vs-training-population требует СНИМКА распределения обучающих фич (снять при тренировке, в паре со SHAP-baseline, post-tune).
+  - См. memory `phase-3.7-alpha-decay-progress`.
 - **[Дедуп raw+scaled — ✅ ИСПРАВЛЕН 06.07.2026, ДО перебора]** Владелец остановил идущий фулл-перебор и попросил починить перед чистым ре-тюном. Интент = **raw-only** (logreg/lstm скейлят вход сами — Pipeline+StandardScaler / `_lstm_fold_loss`; деревья масштаб-инвариантны → scaled-дубли не нужны никому). Сделано: `data_aggregator.py` `df_train_std = df_train` (убран concat); удалён мёртвый `_1`-компенсатор в `DataTransformer.transform`; `FEATURE_FREEZE_VERSION` 2026.06.17→2026.07.06 (freeze-хэш ТОТ ЖЕ — схема engineer_features не менялась, bump только ради сегрегации Optuna-студий). Регресс-тест `test_preprocessing_dedup.py`, полный pytest 917, GATE1/GATE2 зелёные. **Операционно у владельца перед ре-тюном:** `prepare_data` (CSV 492→~250, dup уйдёт) → `bulk_tune_all` (новые v2026.07.06 студии). Из 3.7 задача снята.
 
 ### Фаза 4 — Trading logic (независимо от ML)

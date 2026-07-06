@@ -1320,3 +1320,59 @@ class MinerData(models.Model):
     def __str__(self):
         h = f"{self.hashrate:.2e}H/s" if self.hashrate else "no hashrate"
         return f"Miner {self.timestamp:%Y-%m-%d %H:%M} {h}"
+
+
+class DriftEvent(models.Model):
+    """
+    Лог событий Alpha Decay & Drift (Фаза 3.7). Два класса диагностик:
+    performance drift (ic_decay / psi_shift / change_point) и structural drift
+    (shap_drift / mda). Пишется командой `check_alpha_decay`; severity
+    warn/alarm/stop — сигнал к shallow-retune / halt (врезка в live — позже).
+    """
+
+    DRIFT_TYPE_CHOICES = [
+        ("ic_decay",     "ic_decay — падение Information Coefficient"),
+        ("psi_shift",    "psi_shift — сдвиг распределения фичи (PSI)"),
+        ("shap_drift",   "shap_drift — структурный сдвиг важностей (SHAP)"),
+        ("change_point", "change_point — слом ряда IC (PELT)"),
+        ("mda",          "mda — вклад фичи (permutation importance)"),
+    ]
+
+    SEVERITY_CHOICES = [
+        ("ok",    "ok"),
+        ("warn",  "warn"),
+        ("alarm", "alarm"),
+        ("stop",  "stop"),
+    ]
+
+    drift_type    = models.CharField(max_length=20, choices=DRIFT_TYPE_CHOICES, db_index=True)
+    severity      = models.CharField(max_length=10, choices=SEVERITY_CHOICES, default="ok",
+                                     db_index=True)
+    symbol        = models.CharField(max_length=50, blank=True, default="", db_index=True)
+    horizon       = models.CharField(max_length=10, blank=True, default="")
+    feature       = models.CharField(max_length=100, blank=True, default="",
+                                     help_text="Фича для psi/shap/mda; '' для ic/change_point")
+    metric_value  = models.FloatField(null=True, blank=True,
+                                      help_text="IC / PSI / Kendall-τ / MDA — значение метрики")
+    threshold     = models.FloatField(null=True, blank=True, help_text="Порог, который сработал")
+    n_samples     = models.IntegerField(null=True, blank=True, help_text="Размер выборки метрики")
+    window_start  = models.DateTimeField(null=True, blank=True)
+    window_end    = models.DateTimeField(null=True, blank=True)
+    model_version = models.CharField(max_length=64, blank=True, default="",
+                                     help_text="FEATURE_FREEZE_VERSION / hash модели baseline")
+    detected_at   = models.DateTimeField(auto_now_add=True, db_index=True)
+    details       = models.JSONField(default=dict, blank=True,
+                                     help_text="Payload: reasons, per-feature PSI, change-points, …")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["drift_type", "detected_at"]),
+            models.Index(fields=["symbol", "detected_at"]),
+            models.Index(fields=["severity", "detected_at"]),
+        ]
+        ordering = ["-detected_at"]
+
+    def __str__(self):
+        sym = self.symbol or "-"
+        return (f"[{self.severity}] {self.drift_type} | {sym} {self.horizon} "
+                f"@ {self.detected_at:%Y-%m-%d %H:%M}")
