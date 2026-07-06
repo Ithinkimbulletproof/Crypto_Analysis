@@ -60,6 +60,26 @@ ENABLE_MENTAL_STOPS = _env_bool("ENABLE_MENTAL_STOPS", False)
 # фракционного Kelly. Константы — в trading/position_sizing.py. OFF до paper (6.0).
 ENABLE_ADAPTIVE_KELLY = _env_bool("ENABLE_ADAPTIVE_KELLY", False)
 
+# HRP portfolio allocation (Фаза 4.4) — веса по коррелированным парам (López de
+# Prado). trading/hrp_allocation.py. OFF до paper (6.0; multi-pair портфель).
+ENABLE_HRP_ALLOCATION = _env_bool("ENABLE_HRP_ALLOCATION", False)
+
+# Tail-aware sizing (Фаза 4.4) — copula λ_L (lower-tail dependence) → снижение
+# размера при совместном крахе. trading/tail_dependence.py. OFF до paper (6.0).
+ENABLE_TAIL_AWARE_SIZING = _env_bool("ENABLE_TAIL_AWARE_SIZING", False)
+
+# CVaR/CDaR drawdown-control sizing (Фаза 4.4, E2) — portfolio-tail лимит на
+# размер. Константы/таргеты — в trading/drawdown_control.py. OFF до paper (6.0).
+ENABLE_DRAWDOWN_CONTROL = _env_bool("ENABLE_DRAWDOWN_CONTROL", False)
+
+# Correlation-regime + BTC-hedge (Фаза 4.4) — в crash corr→1.0, авто BTC-хедж в
+# risk-off. Пороги — в trading/correlation_regime.py. OFF до paper (6.0).
+ENABLE_CORR_REGIME_HEDGE = _env_bool("ENABLE_CORR_REGIME_HEDGE", False)
+
+# RL exit policy (Фаза 4.5) — обученная PPO-политика выхода поверх Chandelier
+# safety-net. trading/exit_policy.py (scaffold+эвристика; PPO-обучение → 6.0+). OFF.
+ENABLE_RL_EXIT = _env_bool("ENABLE_RL_EXIT", False)
+
 # =====================================================================
 # Отсев нестационарных фич из модельного входа (перед bulk-tune / обучением).
 # Adversarial validation дал AUC=1.0 — монотонные УРОВНИ (эмиссия стейблов,
