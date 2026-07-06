@@ -33,7 +33,12 @@ logger = logging.getLogger(__name__)
 # B4 complexity (Hurst/Higuchi/entropy), B3 SSR/NVT, B2 perp-basis/funding-
 # dispersion, A3 Coinbase premium, A4/C2 Deribit DVOL/skew/VRP, A1 OFI,
 # C1 miner/Hash-Ribbons. Снапшот пересоздан freeze_features --force.
-FEATURE_FREEZE_VERSION = "2026.06.17"
+# 2026.07.06 — дедуп raw+scaled: убран задвоенный scaled-концат в
+# preprocessing_data (df_train_std/processed CSV: ~492→~250 колонок). Схема
+# engineer_features НЕ менялась → freeze-хэш тот же, но реальный модельный вход
+# изменился (ушли _1-дубли), поэтому bump ради СЕГРЕГАЦИИ Optuna-студий:
+# clean-trials не должны смешаться с dup-space trials остановленного перебора.
+FEATURE_FREEZE_VERSION = "2026.07.06"
 
 SNAPSHOT_DIR = Path("hyperparams")
 

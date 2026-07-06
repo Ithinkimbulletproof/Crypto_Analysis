@@ -619,13 +619,7 @@ def preprocessing_data(df):
 
     processed_data = {
         "df_original": df,
-        "df_train_std": pd.concat(
-            [
-                df_train.reset_index(drop=True),
-                pd.DataFrame(X_train_std, columns=features_to_scale),
-            ],
-            axis=1,
-        ),
+        "df_train_std": df_train.reset_index(drop=True),
         "X_train_std": pd.DataFrame(X_train_std, columns=features_to_scale),
         "y_train_std": y_train,
         "y_train_std_scaled": pd.DataFrame(

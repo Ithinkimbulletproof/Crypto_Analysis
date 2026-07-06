@@ -47,11 +47,6 @@ class DataTransformer:
         fill_map = {}
         for expected_col in self.feature_cols_:
             if expected_col not in df.columns:
-                if expected_col.endswith('_1'):
-                    base_name = expected_col[:-2]
-                    if base_name in df.columns:
-                        fill_map[expected_col] = df[base_name]
-                        continue
                 if expected_col == 'dayofweek' and 'day_of_week' in df.columns:
                     fill_map[expected_col] = df['day_of_week']
                     continue
