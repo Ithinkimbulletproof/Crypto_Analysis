@@ -46,6 +46,29 @@ def build_study_name(currency, horizon, model_type):
     return f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
 
 
+def _warmstart_seed_params(current_name: str, prefix: str, storage_url: str):
+    """Best-params лучшей ЗАВЕРШЁННОЙ студии-предшественницы того же
+    (currency, horizon, model), но ДРУГОЙ FEATURE_FREEZE_VERSION — для засева
+    новой (пустой) студии при bump версии: старт от прошлого оптимума вместо
+    поиска с нуля. Возвращает dict params или None (нет предшественницы / ошибка).
+    Безопасно: любая ошибка storage → None (тюн продолжится без засева)."""
+    try:
+        summaries = optuna.get_all_study_summaries(storage=storage_url)
+    except Exception:
+        return None
+    best = None
+    for s in summaries:
+        if s.study_name == current_name or not s.study_name.startswith(prefix):
+            continue
+        if s.best_trial is None:
+            continue
+        if best is None or s.best_trial.value < best.best_trial.value:
+            best = s
+    if best is None:
+        return None
+    return dict(best.best_trial.params)
+
+
 def _plateaued(n_trials, best_number, patience):
     """True, если лучший результат не улучшался >= patience триалов подряд.
     best_number — trial.number лучшего завершённого триала (None если таких нет).
@@ -708,6 +731,17 @@ def get_best_params(
     # бюджет и студия «залипала»). force_retune тут НЕ участвует — он только
     # обходит устаревший JSON-кэш выше (строка ~504).
     existing = len(study.trials)
+    if existing == 0:
+        seed = _warmstart_seed_params(
+            study_name, study_name.rsplit("__v", 1)[0] + "__v", storage_url,
+        )
+        if seed:
+            try:
+                study.enqueue_trial(seed, skip_if_exists=True)
+                logging.info(f"🌱 {study_name}: warm-start от прошлого оптимума "
+                             f"({len(seed)} параметров).")
+            except Exception as exc:
+                logging.debug(f"warm-start enqueue пропущен: {exc}")
     n_trials_to_run = max(0, n_iter - existing)
     try:
         best_number = study.best_trial.number

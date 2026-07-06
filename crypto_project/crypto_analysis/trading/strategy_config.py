@@ -44,6 +44,22 @@ def _env_bool(name: str, default: bool) -> bool:
 SIGNAL_ENABLED_LIVE = _env_bool("SIGNAL_ENABLED_LIVE", False)   # сигнальная стратегия (ML-driven futures)
 GRID_ENABLED_LIVE = _env_bool("GRID_ENABLED_LIVE", True)        # grid trading (spot)
 
+# Многослойный circuit breaker (Фаза 4.1). Пороги — в trading/circuit_breaker.py.
+# OFF до paper trading (6.0): пороги/маппинг действий не валидированы на live.
+ENABLE_CIRCUIT_BREAKER = _env_bool("ENABLE_CIRCUIT_BREAKER", False)
+
+# ATR Chandelier trailing (Фаза 4.2) — альтернатива profit-lock trailing_sl.
+# Константы (k по режиму, активация) — в trading/chandelier_trailing.py. OFF до paper (6.0).
+ENABLE_CHANDELIER_TRAILING = _env_bool("ENABLE_CHANDELIER_TRAILING", False)
+
+# Mental stops (Фаза 4.2b) — SL держит бот, не биржа (jitter/structure/liq-avoid
+# в trading/intelligent_stops.py считают ЦЕНУ; этот флаг — режим исполнения). OFF до paper (6.0).
+ENABLE_MENTAL_STOPS = _env_bool("ENABLE_MENTAL_STOPS", False)
+
+# Adaptive Kelly sizing (Фаза 4.3) — vol-targeting + conf/DD/corr scaling поверх
+# фракционного Kelly. Константы — в trading/position_sizing.py. OFF до paper (6.0).
+ENABLE_ADAPTIVE_KELLY = _env_bool("ENABLE_ADAPTIVE_KELLY", False)
+
 # =====================================================================
 # Отсев нестационарных фич из модельного входа (перед bulk-tune / обучением).
 # Adversarial validation дал AUC=1.0 — монотонные УРОВНИ (эмиссия стейблов,
