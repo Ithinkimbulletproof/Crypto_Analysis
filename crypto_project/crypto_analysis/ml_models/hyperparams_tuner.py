@@ -704,6 +704,8 @@ def get_best_params(
             if model_type != "lstm":
                 del model
             gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         mean_loss = np.mean(loss_scores) if loss_scores else float("inf")
         logging.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
