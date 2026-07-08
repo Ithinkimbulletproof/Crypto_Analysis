@@ -41,6 +41,7 @@ $artFile = Join-Path $backupDir "crypto_artifacts_${today}.zip"
 $expFile = Join-Path $backupDir "crypto_data_exports_${today}.zip"
 
 $dbDone  = (Test-Path $dbFile)  -and (Get-Item $dbFile).Length  -gt 0
+$dbFailed = $false
 
 # ---------------------------------------------------------------------------
 # 1. DB dump (plain SQL -F p; restore через psql < файл.sql). Без сжатия —
@@ -52,7 +53,6 @@ if (-not $dbDone) {
     $d  = $vars['DB_NAME']
     $u  = $vars['DB_USER']
     $pw = $vars['DB_PASSWORD']
-    if (-not $d -or -not $u -or -not $pw) { Log 'ERROR: DB_NAME/USER/PASSWORD missing'; exit 2 }
 
     $pgDump = $null
     foreach ($v in @(18, 17, 16, 15, 14, 13, 12)) {
@@ -63,37 +63,67 @@ if (-not $dbDone) {
         $cmd = Get-Command pg_dump -ErrorAction SilentlyContinue
         if ($cmd) { $pgDump = $cmd.Source }
     }
-    if (-not $pgDump) { Log 'ERROR: pg_dump not found'; exit 1 }
 
-    $tmpFile = "$dbFile.tmp"
-    if (Test-Path $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force }
+    if (-not $d -or -not $u -or -not $pw) {
+        Log 'ERROR: DB_NAME/USER/PASSWORD missing - skipping db dump'
+        $dbFailed = $true
+    } elseif (-not $pgDump) {
+        Log 'ERROR: pg_dump not found - skipping db dump'
+        $dbFailed = $true
+    } else {
+        # Падение DB-дампа НЕ должно рвать бэкап невосстановимых hyperparams/
+        # artifacts (Optuna-студии, models, .env) — логируем причину (stderr
+        # pg_dump), ретраим 1 раз с паузой (postgres/Яндекс могут быть не готовы
+        # сразу после старта ПК), при финальном провале ставим $dbFailed и идём
+        # дальше; не-ноль вернём в конце скрипта.
+        $tmpFile = "$dbFile.tmp"
+        $pgpassFile = Join-Path $env:TEMP ("crypto_pgpass_{0}.txt" -f [guid]::NewGuid().ToString('N'))
+        $esc = $pw -replace '\\', '\\\\' -replace ':', '\:'
+        [IO.File]::WriteAllText($pgpassFile, "${h}:${p}:${d}:${u}:${esc}")
 
-    $pgpassFile = Join-Path $env:TEMP ("crypto_pgpass_{0}.txt" -f [guid]::NewGuid().ToString('N'))
-    $esc = $pw -replace '\\', '\\\\' -replace ':', '\:'
-    [IO.File]::WriteAllText($pgpassFile, "${h}:${p}:${d}:${u}:${esc}")
-
-    try {
-        $env:PGPASSFILE = $pgpassFile
-        $dumpArgs = @('-h', $h, '-p', $p, '-U', $u, '-d', $d, '-F', 'p', '-f', $tmpFile)
-        $verOut = & $pgDump --version 2>&1 | Out-String
-        if ($verOut -match 'PostgreSQL[^\d]*(\d+)') {
-            if ([int]$matches[1] -ge 18) { $dumpArgs += '--statistics'; $dumpArgs += '--sequence-data' }
+        $code = 1
+        try {
+            $env:PGPASSFILE = $pgpassFile
+            $dumpArgs = @('-h', $h, '-p', $p, '-U', $u, '-d', $d, '-F', 'p', '-f', $tmpFile)
+            $verOut = & $pgDump --version 2>&1 | Out-String
+            if ($verOut -match 'PostgreSQL[^\d]*(\d+)') {
+                if ([int]$matches[1] -ge 18) { $dumpArgs += '--statistics'; $dumpArgs += '--sequence-data' }
+            }
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                if (Test-Path $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue }
+                try {
+                    $dumpLog = & $pgDump @dumpArgs 2>&1 | Out-String
+                    $code = $LASTEXITCODE
+                } catch {
+                    $dumpLog = $_.Exception.Message
+                    $code = 1
+                }
+                if ($code -eq 0) { break }
+                $reason = ($dumpLog -replace '\s+', ' ').Trim()
+                if ($reason.Length -gt 400) { $reason = $reason.Substring(0, 400) }
+                Log "WARN: pg_dump attempt $attempt/2 exit ${code}: $reason"
+                if ($attempt -lt 2) { Start-Sleep -Seconds 30 }
+            }
+        } finally {
+            Remove-Item -LiteralPath $pgpassFile -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:PGPASSFILE -ErrorAction SilentlyContinue
         }
-        & $pgDump @dumpArgs
-        $code = $LASTEXITCODE
-    } finally {
-        Remove-Item -LiteralPath $pgpassFile -Force -ErrorAction SilentlyContinue
-        Remove-Item Env:PGPASSFILE -ErrorAction SilentlyContinue
-    }
 
-    if ($code -ne 0) {
-        if (Test-Path $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force }
-        Log "ERROR: pg_dump exit $code"
-        exit $code
+        if ($code -ne 0) {
+            if (Test-Path $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue }
+            Log "ERROR: pg_dump failed after retries (exit $code) - continuing to hyperparams/artifacts"
+            $dbFailed = $true
+        } else {
+            try {
+                Move-Item -LiteralPath $tmpFile -Destination $dbFile -Force
+                $mb = [math]::Round((Get-Item $dbFile).Length / 1MB, 1)
+                Log "OK: db dump $mb MB -> $dbFile"
+            } catch {
+                Log "ERROR: db dump written but move failed: $($_.Exception.Message)"
+                $dbFailed = $true
+            }
+        }
     }
-    Move-Item -LiteralPath $tmpFile -Destination $dbFile -Force
-    $mb = [math]::Round((Get-Item $dbFile).Length / 1MB, 1)
-    Log "OK: db dump $mb MB -> $dbFile"
 }
 
 # ---------------------------------------------------------------------------
@@ -222,4 +252,8 @@ if ($secondary) {
     Log 'INFO: no BACKUP_SECONDARY_DIR (single target = BACKUP_DIR; off-site if BACKUP_DIR is a cloud-synced folder like Yandex.Disk)'
 }
 
+if ($dbFailed) {
+    Log 'WARN: backup finished but DB dump FAILED (hyperparams/artifacts done; cause above)'
+    exit 1
+}
 exit 0
