@@ -80,6 +80,18 @@ ENABLE_CORR_REGIME_HEDGE = _env_bool("ENABLE_CORR_REGIME_HEDGE", False)
 # safety-net. trading/exit_policy.py (scaffold+эвристика; PPO-обучение → 6.0+). OFF.
 ENABLE_RL_EXIT = _env_bool("ENABLE_RL_EXIT", False)
 
+# Smart execution (Фаза 5.1) — VPIN-toxicity гейт + post-trade TCA/markout (E4) +
+# решение maker-vs-taker. trading/vpin.py + trading/execution_tca.py (чистые ядра).
+# Live post-only роутинг / TWAP / fetcher execution-list / врезка в live_monitor
+# и weekly-калибровка slippage — Фаза 6.0. OFF.
+ENABLE_SMART_EXECUTION = _env_bool("ENABLE_SMART_EXECUTION", False)
+
+# Adversarial detection (Фаза 5.2) — spoof-детектор (поверх WallEvent) + pump-dump
+# фильтр. trading/spoof_detector.py + trading/pump_dump_filter.py (чистые ядра).
+# Врезка в live_monitor (skip-сигнал при spoof-давлении / pump-dump) и Telegram
+# kill-switch (расширение _watchdog.py) — Фаза 6.0. OFF.
+ENABLE_ADVERSARIAL_DETECTION = _env_bool("ENABLE_ADVERSARIAL_DETECTION", False)
+
 # =====================================================================
 # Отсев нестационарных фич из модельного входа (перед bulk-tune / обучением).
 # Adversarial validation дал AUC=1.0 — монотонные УРОВНИ (эмиссия стейблов,
