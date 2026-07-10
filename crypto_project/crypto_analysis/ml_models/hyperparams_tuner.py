@@ -560,9 +560,9 @@ def get_best_params(
     force_retune=False,
     patience=EARLY_STOP_PATIENCE,
 ):
-    params_dir = os.path.join("hyperparams", currency)
-    os.makedirs(params_dir, exist_ok=True)
     safe_currency = currency.replace("/", "_")
+    params_dir = os.path.join("hyperparams", safe_currency)
+    os.makedirs(params_dir, exist_ok=True)
     model_name_full = f"{model_type}_{horizon}"
     params_file = os.path.join(params_dir, f"{model_name_full}_best_params.json")
 
