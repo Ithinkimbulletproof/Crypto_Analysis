@@ -40,8 +40,6 @@ from crypto_analysis.trading.bybit_executor import (
 )
 
 from crypto_analysis.trading.strategy_config import (
-    SPOT_MAKER_FEE,
-    SPOT_TAKER_FEE,
     GRID_FEE_PER_FILL,
     DATA_DIR,
 )

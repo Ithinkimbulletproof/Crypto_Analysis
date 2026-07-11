@@ -8,11 +8,9 @@ import logging
 import warnings
 import numpy as np
 import pandas as pd
-import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import log_loss, mean_squared_error
+from sklearn.metrics import log_loss
 from crypto_analysis.ml_models.tree_models import DataTransformer, train_model_on_fold
 
 
@@ -770,42 +768,3 @@ def get_best_params(
     save_best_params(best_params, params_file)
     logging.info(f"✅ Лучшие параметры для {model_name_full}: {best_params}")
     return best_params
-
-def optuna_xgb_tune(X, y, n_trials=30, test_size=0.2, random_state=42):
-    def objective(trial):
-        params = {
-            "max_depth": trial.suggest_int("max_depth", 3, 10),
-            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-            "subsample": trial.suggest_float("subsample", 0.5, 1.0),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
-            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
-            "gamma": trial.suggest_float("gamma", 0, 5),
-            "reg_alpha": trial.suggest_float("reg_alpha", 0, 2),
-            "reg_lambda": trial.suggest_float("reg_lambda", 0, 2),
-            "tree_method": "gpu_hist",
-            "objective": "reg:squarederror",
-            "eval_metric": "rmse",
-        }
-        X_train, X_val, y_train, y_val = train_test_split(
-            X, y, test_size=test_size, random_state=random_state
-        )
-        model = xgb.XGBRegressor(**params, verbosity=0, n_jobs=1)
-        model.fit(
-            X_train,
-            y_train,
-            eval_set=[(X_val, y_val)],
-            early_stopping_rounds=10,
-            verbose=False,
-        )
-        preds = model.predict(X_val)
-        score = mean_squared_error(y_val, preds, squared=False)
-        trial.report(score, 0)
-        if trial.should_prune():
-            raise optuna.TrialPruned()
-        return score
-
-    study = optuna.create_study(direction="minimize")
-    study.optimize(objective, n_trials=n_trials)
-    logger.info("Лучшие параметры:", study.best_params)
-    logger.info("Лучший RMSE:", study.best_value)
-    return study.best_params, study.best_value

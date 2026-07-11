@@ -4,10 +4,7 @@ import logging
 import warnings
 import numpy as np
 import pandas as pd
-import seaborn as sns
-import xgboost as xgb
 from io import StringIO
-import matplotlib.pyplot as plt
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
@@ -182,90 +179,3 @@ def train_model_on_fold(X_train, y_train, model_type, params):
         raise ValueError(f"Неподдерживаемый тип модели: {model_type}")
 
     return model
-
-
-def train_base_models(df, params_xgb, params_lgb, params_cat, target):
-    df_prepared = prepare_features(df, standardize=False)
-
-    if target == "price_1h":
-        df_prepared["price_1h"] = df_prepared["close_price"].shift(-1)
-    elif target == "price_24h":
-        df_prepared["price_24h"] = df_prepared["close_price"].shift(-24)
-    else:
-        raise ValueError("target должен быть 'price_1h' или 'price_24h'")
-
-    df_prepared = df_prepared.dropna()
-
-    X = df_prepared.drop(
-        columns=["close_price", "price_1h", "price_24h"], errors="ignore"
-    )
-    y = df_prepared[target]
-
-    logging.info("Обучение XGBoost...")
-    model_xgb = train_model_on_fold(X, y, model_type="xgb", params=params_xgb)
-    logging.info("Обучение LightGBM...")
-    model_lgb = train_model_on_fold(X, y, model_type="lgb", params=params_lgb)
-    logging.info("Обучение CatBoost...")
-    model_cat = train_model_on_fold(X, y, model_type="catboost", params=params_cat)
-
-    return {
-        "xgb": model_xgb,
-        "lgb": model_lgb,
-        "catboost": model_cat,
-    }
-
-
-def predict_base_models(models, X):
-    X_prepared = prepare_features(X, standardize=False)
-
-    for col in X_prepared.columns:
-        if X_prepared[col].dtype == "object":
-            X_prepared[col] = X_prepared[col].astype("category")
-
-    dmatrix = xgb.DMatrix(
-        X_prepared, feature_names=X_prepared.columns.tolist(), enable_categorical=True
-    )
-    pred_xgb = models["xgb"].predict(dmatrix)
-
-    pred_lgb = models["lgb"].predict(X_prepared)
-    pred_cat = models["catboost"].predict(X_prepared)
-
-    return {
-        "xgb": pred_xgb,
-        "lgb": pred_lgb,
-        "catboost": pred_cat,
-    }
-
-
-def plot_feature_importance(
-    model, feature_names, model_type="xgb", top_n=20, save_path=None
-):
-    if model_type == "xgb":
-        if hasattr(model, "get_score"):
-            importance_dict = model.get_score(importance_type="weight")
-            importances = np.array([importance_dict.get(f, 0) for f in feature_names])
-        elif hasattr(model, "feature_importances_"):
-            importances = model.feature_importances_
-        else:
-            raise ValueError("Неизвестный тип XGBoost модели")
-    elif model_type == "lgb":
-        importances = model.feature_importance()
-    elif model_type == "catboost":
-        importances = model.get_feature_importance()
-    else:
-        raise ValueError("model_type должен быть 'xgb', 'lgb' или 'catboost'")
-
-    indices = np.argsort(importances)[::-1][:top_n]
-    top_features = [feature_names[i] for i in indices]
-    top_importances = importances[indices]
-
-    plt.figure(figsize=(10, max(4, top_n // 2)))
-    sns.barplot(x=top_importances, y=top_features, orient="h")
-    plt.title(f"Топ-{top_n} важнейших признаков для {model_type.upper()}")
-    plt.xlabel("Важность")
-    plt.ylabel("Признак")
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path)
-        logging.info(f"График важности признаков сохранён в {save_path}")
-    plt.show()

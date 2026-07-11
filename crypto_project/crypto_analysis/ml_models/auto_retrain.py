@@ -237,8 +237,9 @@ class AutoRetrainer:
                     result["wf_metrics"] = {
                         k: v for k, v in wf_metrics.items()
                         if k in ("f1_weighted", "precision_weighted", "recall_weighted",
-                                 "roc_auc_weighted", "cscv_overfit_probability",
-                                 "stacking_f1", "LONG_precision", "SHORT_precision")
+                                 "roc_auc_weighted", "profit_factor", "sharpe",
+                                 "deflated_sharpe", "stacking_f1",
+                                 "LONG_precision", "SHORT_precision")
                     }
 
                     # Step 4: ValidationGate
@@ -288,7 +289,7 @@ class AutoRetrainer:
                         _send_retrain_notification(
                             f"Retrain SUCCESS for {currency}\n"
                             f"F1={wf_metrics.get('f1_weighted', 0):.4f}, "
-                            f"CSCV={wf_metrics.get('cscv_overfit_probability', 'N/A')}\n"
+                            f"PF={wf_metrics.get('profit_factor', 'N/A')}\n"
                             f"Gate: PASSED — models deployed",
                             level="success",
                         )

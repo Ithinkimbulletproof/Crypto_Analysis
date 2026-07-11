@@ -1,10 +1,9 @@
 """
-Walk-Forward Validation Pipeline with Purged CV + CSCV.
+Walk-Forward Validation Pipeline with Purged CV.
 
 Provides:
 - PurgedWalkForwardSplit: anchored expanding window with purge + embargo
-- WalkForwardTrainer: fold-by-fold training → OOF predictions → stacking → CSCV
-- compute_cscv_probability: Combinatorially Symmetric CV overfitting metric
+- WalkForwardTrainer: fold-by-fold training → OOF predictions → stacking
 - ValidationGate: auto-retrain acceptance/rejection logic
 
 References:
@@ -18,7 +17,6 @@ import hashlib
 import time
 from copy import deepcopy
 from datetime import datetime, timezone
-from itertools import combinations
 from typing import Optional
 
 import numpy as np
@@ -360,18 +358,6 @@ class WalkForwardTrainer:
             )
             metrics["stacking_f1"] = None
 
-        # --- CSCV ---
-        try:
-            cscv_prob = compute_cscv_probability(
-                self.oof_labels, self.oof_predictions,
-                n_groups=10,
-            )
-            metrics["cscv_overfit_probability"] = float(cscv_prob)
-            logger.info("  CSCV Overfit Probability: %.2f%%", cscv_prob * 100)
-        except Exception as e:
-            logger.warning("CSCV computation failed: %s", e)
-            metrics["cscv_overfit_probability"] = None
-
         # --- OOS economic metrics (3c): PnL предсказанных сделок path-aware
         #     симуляцией (Sharpe/PF/PSR). F1 ≠ PnL; кормит экономический
         #     ValidationGate. Guarded — никогда не ломает WF.
@@ -410,12 +396,11 @@ class WalkForwardTrainer:
         logger.info(
             "\n" + "=" * 60 + "\n"
             "  Walk-Forward Results: %s (%s)\n"
-            "  OOF samples: %d | F1: %.4f | CSCV overfit: %s\n" +
+            "  OOF samples: %d | F1: %.4f\n" +
             "=" * 60,
             self.currency, self.horizon,
             valid_mask.sum(),
             metrics.get("f1_weighted", 0),
-            f"{cscv_prob:.1%}" if metrics.get("cscv_overfit_probability") is not None else "N/A",
         )
 
         return metrics
@@ -509,95 +494,7 @@ class WalkForwardTrainer:
 
 
 # ════════════════════════════════════════════════════════════════
-# 3. CSCV Overfitting Probability
-# ════════════════════════════════════════════════════════════════
-
-def compute_cscv_probability(
-    y_true: np.ndarray,
-    probas: np.ndarray,
-    n_groups: int = 10,
-    metric_fn=None,
-) -> float:
-    """
-    Combinatorially Symmetric Cross-Validation (CSCV) overfitting probability.
-
-    Splits OOF predictions into n_groups chronological blocks.
-    For each combination of n_groups/2 blocks as "in-sample" vs "out-of-sample":
-      compute metric on both halves.
-    P(overfit) = fraction of combinations where IS metric > OOS metric.
-
-    If P(overfit) > 0.50, the strategy is likely overfit.
-
-    Parameters
-    ----------
-    y_true : array, shape (n,)
-    probas : array, shape (n, n_classes * 3) — OOF base model probas
-    n_groups : int — number of chronological blocks (even)
-    metric_fn : callable(y_true, y_pred) → float, default=f1_weighted
-
-    Returns
-    -------
-    float : probability of overfitting [0.0, 1.0]
-    """
-    if metric_fn is None:
-        def metric_fn(yt, yp):
-            return f1_score(yt, yp, average="weighted", zero_division=0)
-
-    n = len(y_true)
-    if n_groups % 2 != 0:
-        n_groups -= 1
-    half = n_groups // 2
-
-    block_size = n // n_groups
-    if block_size < 20:
-        raise ValueError(f"Too few samples per block ({block_size}). Reduce n_groups.")
-
-    blocks_y = []
-    blocks_pred = []
-    for i in range(n_groups):
-        start = i * block_size
-        end = start + block_size if i < n_groups - 1 else n
-        blocks_y.append(y_true[start:end])
-        blocks_pred.append(np.argmax(probas[start:end, :3], axis=1))
-
-    group_indices = list(range(n_groups))
-    combos = list(combinations(group_indices, half))
-
-    max_combos = 252
-    if len(combos) > max_combos:
-        rng = np.random.RandomState(42)
-        selected = rng.choice(len(combos), size=max_combos, replace=False)
-        combos = [combos[i] for i in selected]
-
-    overfit_count = 0
-    total = 0
-
-    for is_blocks in combos:
-        oos_blocks = tuple(i for i in group_indices if i not in is_blocks)
-
-        y_is = np.concatenate([blocks_y[i] for i in is_blocks])
-        pred_is = np.concatenate([blocks_pred[i] for i in is_blocks])
-        y_oos = np.concatenate([blocks_y[i] for i in oos_blocks])
-        pred_oos = np.concatenate([blocks_pred[i] for i in oos_blocks])
-
-        if len(np.unique(y_is)) < 2 or len(np.unique(y_oos)) < 2:
-            continue
-
-        metric_is = metric_fn(y_is, pred_is)
-        metric_oos = metric_fn(y_oos, pred_oos)
-
-        if metric_is > metric_oos:
-            overfit_count += 1
-        total += 1
-
-    if total == 0:
-        return 0.5
-
-    return overfit_count / total
-
-
-# ════════════════════════════════════════════════════════════════
-# 4. Validation Gate (for auto-retrain)
+# 3. Validation Gate (for auto-retrain)
 # ════════════════════════════════════════════════════════════════
 
 class ValidationGate:
@@ -607,20 +504,18 @@ class ValidationGate:
     Checks:
     1. F1 weighted >= threshold
     2. Win rate proxy (LONG+SHORT precision) >= threshold
-    3. CSCV overfit probability <= threshold
-    4. No severe class collapse (each class predicted at least N times)
-    5. (опционально) экономические: DSR / Sharpe / Profit Factor >= порога.
+    3. No severe class collapse (each class predicted at least N times)
+    4. (опционально) экономические: DSR / Sharpe / Profit Factor >= порога.
        Включаются, ТОЛЬКО если порог задан И метрика присутствует в wf_metrics
        (иначе проверка пропускается — не блокирует при отсутствии данных). F1 ≠
        PnL, поэтому промоут champion'а стоит гейтить и денежной метрикой (D2).
-       По умолчанию min_* = None → поведение гейта БЕЗ изменений (backward-compat).
+       По умолчанию min_* = None → экономические проверки выключены.
     """
 
     def __init__(
         self,
         min_f1: float = 0.35,
         min_wr_proxy: float = 0.40,
-        max_cscv_overfit: float = 0.55,
         min_class_predictions: int = 10,
         min_dsr: float | None = None,
         min_sharpe: float | None = None,
@@ -628,7 +523,6 @@ class ValidationGate:
     ):
         self.min_f1 = min_f1
         self.min_wr_proxy = min_wr_proxy
-        self.max_cscv_overfit = max_cscv_overfit
         self.min_class_predictions = min_class_predictions
         self.min_dsr = min_dsr
         self.min_sharpe = min_sharpe
@@ -641,7 +535,7 @@ class ValidationGate:
         Returns dict with:
           passed: bool
           reasons: list of failure reasons (empty if passed)
-          recommendation: 'deploy' | 'reject' | 'review'
+          recommendation: 'deploy' | 'reject'
         """
         reasons = []
 
@@ -655,16 +549,12 @@ class ValidationGate:
         if wr_proxy < self.min_wr_proxy:
             reasons.append(f"WR proxy {wr_proxy:.4f} < {self.min_wr_proxy}")
 
-        cscv = wf_metrics.get("cscv_overfit_probability")
-        if cscv is not None and cscv > self.max_cscv_overfit:
-            reasons.append(f"CSCV overfit {cscv:.2%} > {self.max_cscv_overfit:.0%}")
-
         for cls_name in ["LONG", "SHORT"]:
             count = wf_metrics.get(f"{cls_name}_count", 0)
             if count < self.min_class_predictions:
                 reasons.append(f"{cls_name} count {count} < {self.min_class_predictions}")
 
-        # --- (5) Экономические проверки (аддитивно, только если порог задан
+        # --- (4) Экономические проверки (аддитивно, только если порог задан
         #         И метрика есть). F1/precision ≠ PnL: champion должен быть ещё
         #         и денежно устойчив (Deflated Sharpe отсекает удачу перебора).
         dsr = wf_metrics.get("deflated_sharpe")
@@ -682,9 +572,6 @@ class ValidationGate:
         passed = len(reasons) == 0
         recommendation = "deploy" if passed else "reject"
 
-        if not passed and len(reasons) == 1 and "CSCV" in reasons[0]:
-            recommendation = "review"
-
         result = {
             "passed": passed,
             "reasons": reasons,
@@ -692,7 +579,6 @@ class ValidationGate:
             "metrics_summary": {
                 "f1": f1,
                 "wr_proxy": wr_proxy,
-                "cscv": cscv,
                 "dsr": dsr,
                 "sharpe": sharpe,
                 "profit_factor": pf,
@@ -710,7 +596,7 @@ class ValidationGate:
 
 
 # ════════════════════════════════════════════════════════════════
-# 5. Model Versioning Helpers
+# 4. Model Versioning Helpers
 # ════════════════════════════════════════════════════════════════
 
 def compute_model_version(currency: str, horizon: str) -> str:

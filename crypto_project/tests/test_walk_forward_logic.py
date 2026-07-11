@@ -5,12 +5,8 @@ Phase 1.3 — Walk-Forward validation pipeline (pure-logic unit tests).
 
 * `PurgedWalkForwardSplit.split` — количество фолдов, purge gap,
   embargo, anchored expanding window, валидация параметров.
-* `compute_cscv_probability` — референсные распределения:
-    - deteriorating in-sample → P(overfit) → 1.0
-    - random noise           → P(overfit) ≈ 0.5
-    - симметричная метрика   → P(overfit) < 1.0
 * `ValidationGate.evaluate` — матрица принятий / отказов
-  (passed, rejected-F1, rejected-wr, rejected-class, review-cscv).
+  (passed, rejected-F1, rejected-wr, rejected-class).
 * `compute_model_version` — стабильность хэша и реакция на изменения.
 
 Не покрываем (см. phase-1.3 implementation notes):
@@ -30,7 +26,6 @@ import pytest
 from crypto_analysis.ml_models.walk_forward import (
     PurgedWalkForwardSplit,
     ValidationGate,
-    compute_cscv_probability,
     compute_model_version,
 )
 
@@ -103,74 +98,17 @@ class TestPurgedWalkForwardSplit:
 
 
 # ════════════════════════════════════════════════════════════════
-# compute_cscv_probability
-# ════════════════════════════════════════════════════════════════
-
-def _probas_for_labels(labels: np.ndarray) -> np.ndarray:
-    """
-    Собрать (n, 3) one-hot-подобные probas под формат CSCV (argmax по [:,:3]).
-    """
-    n = len(labels)
-    p = np.zeros((n, 3), dtype=float)
-    p[np.arange(n), labels] = 1.0
-    return p
-
-
-class TestCSCVProbability:
-
-    def test_perfect_predictions_give_low_overfit(self):
-        """Когда предсказания = labels на всех блоках → IS == OOS → P(overfit) ≤ 0.5."""
-        rng = np.random.RandomState(42)
-        y = rng.randint(0, 3, size=2000)
-        p = _probas_for_labels(y)
-        prob = compute_cscv_probability(y, p, n_groups=10)
-        assert 0.0 <= prob <= 0.5 + 1e-9
-
-    def test_random_predictions_close_to_half(self):
-        """Некоррелированные predictions дают P(overfit) ~ 0.5."""
-        rng = np.random.RandomState(123)
-        y = rng.randint(0, 3, size=5000)
-        pred = rng.randint(0, 3, size=5000)
-        p = _probas_for_labels(pred)
-        prob = compute_cscv_probability(y, p, n_groups=10)
-        assert 0.3 <= prob <= 0.7
-
-    def test_deteriorating_quality_detected_as_overfit(self):
-        """
-        Imitate IS-better-than-OOS: первая половина timeline — хорошо,
-        вторая половина — отвратительно. Блоки делятся chronologically,
-        и все half-выборки с >=3 хорошими блоками → IS > OOS → P → 1.0.
-        """
-        rng = np.random.RandomState(7)
-        n = 2000
-        y = rng.randint(0, 3, size=n)
-        pred = y.copy()
-        pred[n // 2:] = (pred[n // 2:] + 1) % 3
-        pred[3 * n // 4:] = (pred[3 * n // 4:] + 1) % 3
-        p = _probas_for_labels(pred)
-        prob = compute_cscv_probability(y, p, n_groups=10)
-        assert prob >= 0.5
-
-    def test_raises_when_too_few_samples_per_block(self):
-        y = np.zeros(50, dtype=int)
-        p = _probas_for_labels(y)
-        with pytest.raises(ValueError, match="Too few samples per block"):
-            compute_cscv_probability(y, p, n_groups=10)
-
-
-# ════════════════════════════════════════════════════════════════
 # ValidationGate.evaluate
 # ════════════════════════════════════════════════════════════════
 
 def _metrics(
     f1=0.6, long_p=0.55, short_p=0.55,
-    cscv=0.3, long_cnt=100, short_cnt=100,
+    long_cnt=100, short_cnt=100,
 ) -> dict:
     return {
         "f1_weighted": f1,
         "LONG_precision": long_p,
         "SHORT_precision": short_p,
-        "cscv_overfit_probability": cscv,
         "LONG_count": long_cnt,
         "SHORT_count": short_cnt,
     }
@@ -204,24 +142,12 @@ class TestValidationGate:
         assert res["passed"] is False
         assert any("LONG count" in r for r in res["reasons"])
 
-    def test_cscv_only_failure_marked_review(self):
-        gate = ValidationGate(max_cscv_overfit=0.55)
-        res = gate.evaluate(_metrics(cscv=0.70))
-        assert res["passed"] is False
-        assert res["recommendation"] == "review"
-        assert len(res["reasons"]) == 1
-        assert "CSCV" in res["reasons"][0]
-
-    def test_cscv_none_does_not_trigger(self):
-        gate = ValidationGate()
-        res = gate.evaluate(_metrics(cscv=None))
-        assert res["passed"] is True
-
     def test_multiple_failures_stay_reject(self):
         gate = ValidationGate()
-        res = gate.evaluate(_metrics(f1=0.10, cscv=0.80))
+        res = gate.evaluate(_metrics(f1=0.10, long_cnt=2))
         assert res["passed"] is False
         assert res["recommendation"] == "reject"
+        assert len(res["reasons"]) >= 2
         assert len(res["reasons"]) >= 2
 
 

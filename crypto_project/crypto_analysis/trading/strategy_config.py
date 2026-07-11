@@ -104,12 +104,14 @@ ENABLE_DROP_NONSTATIONARY = _env_bool("ENABLE_DROP_NONSTATIONARY", True)
 
 # =====================================================================
 # Экономический ValidationGate (промоут champion по деньгам, не только F1).
-# F1/precision ≠ PnL. Когда =1 — ValidationGate дополнительно требует
-# Deflated Sharpe / Profit Factor >= порога (проверка срабатывает, только
-# если метрики есть в wf_metrics; их поставляет отдельная врезка OOS-returns).
-# По умолчанию OFF → поведение авто-ретрейна не меняется (backward-compatible).
+# F1/precision ≠ PnL. При включённом гейте ValidationGate дополнительно
+# требует Deflated Sharpe / Profit Factor >= порога (проверка срабатывает,
+# только если метрики есть в wf_metrics; их поставляет врезка OOS-returns).
+# По умолчанию ON: без денежного порога auto_retrain задеплоил бы money-loser
+# (PF<1). Пока нет реального after-cost эджа, гейт корректно отклоняет всех
+# кандидатов и держит текущий champion (rollback) — это желаемая защита.
 # =====================================================================
-ENABLE_ECONOMIC_GATE = _env_bool("ENABLE_ECONOMIC_GATE", False)
+ENABLE_ECONOMIC_GATE = _env_bool("ENABLE_ECONOMIC_GATE", True)
 ECONOMIC_GATE_MIN_DSR = float(os.getenv("ECONOMIC_GATE_MIN_DSR", "0.90"))
 ECONOMIC_GATE_MIN_PROFIT_FACTOR = float(os.getenv("ECONOMIC_GATE_MIN_PROFIT_FACTOR", "1.0"))
 

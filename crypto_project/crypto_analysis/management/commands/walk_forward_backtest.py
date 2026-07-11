@@ -98,7 +98,17 @@ class Command(BaseCommand):
             min_train_size=options["min_train"],
         )
 
-        gate = ValidationGate()
+        from crypto_analysis.trading.strategy_config import (
+            ENABLE_ECONOMIC_GATE,
+            ECONOMIC_GATE_MIN_DSR,
+            ECONOMIC_GATE_MIN_PROFIT_FACTOR,
+        )
+        econ_kwargs = (
+            dict(min_dsr=ECONOMIC_GATE_MIN_DSR,
+                 min_profit_factor=ECONOMIC_GATE_MIN_PROFIT_FACTOR)
+            if ENABLE_ECONOMIC_GATE else {}
+        )
+        gate = ValidationGate(**econ_kwargs)
         all_results = []
 
         for currency in currencies:
@@ -154,11 +164,11 @@ class Command(BaseCommand):
 
         for r in all_results:
             status = "PASS" if r["gate"]["passed"] else "FAIL"
-            cscv = r.get("cscv_overfit_probability")
-            cscv_str = f"{cscv:.0%}" if cscv is not None else "N/A"
+            pf = r.get("profit_factor")
+            pf_str = f"{pf:.3f}" if pf is not None else "N/A"
             self.stdout.write(
                 f"  {r['currency']:15s} | F1={r.get('f1_weighted', 0):.4f} | "
-                f"CSCV={cscv_str:>5s} | Gate: {status}"
+                f"PF={pf_str:>6s} | Gate: {status}"
             )
 
     def _prepare_data(self, currency, horizon, logger):
@@ -387,8 +397,10 @@ class Command(BaseCommand):
         self.stdout.write(f"  Recall:         {metrics.get('recall_weighted', 0):.4f}")
         roc = metrics.get('roc_auc_weighted')
         self.stdout.write(f"  ROC-AUC:        {roc:.4f}" if roc else "  ROC-AUC:        N/A")
-        cscv = metrics.get('cscv_overfit_probability')
-        self.stdout.write(f"  CSCV Overfit:   {cscv:.1%}" if cscv is not None else "  CSCV:           N/A")
+        pf = metrics.get('profit_factor')
+        self.stdout.write(f"  Profit Factor:  {pf:.3f}" if pf is not None else "  Profit Factor:  N/A")
+        sharpe = metrics.get('sharpe')
+        self.stdout.write(f"  OOS Sharpe:     {sharpe:.3f}" if sharpe is not None else "  OOS Sharpe:     N/A")
 
         if metrics.get("stacking_f1"):
             self.stdout.write(f"  Stacking F1:    {metrics['stacking_f1']:.4f}")

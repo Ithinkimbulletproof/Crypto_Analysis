@@ -12,7 +12,6 @@ def _good_metrics(**extra):
         "SHORT_precision": 0.6,
         "LONG_count": 50,
         "SHORT_count": 50,
-        "cscv_overfit_probability": 0.2,
     }
     m.update(extra)
     return m
