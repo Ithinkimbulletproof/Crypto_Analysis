@@ -40,6 +40,8 @@ class Command(BaseCommand):
                             help="Optuna storage URL (sqlite:///...) для резюмируемости")
         parser.add_argument("--out", type=str, default=None,
                             help="Куда сохранить best_params JSON (по умолчанию grid_tuning/)")
+        parser.add_argument("--slippage-bps", type=float, default=0.0,
+                            help="проскальзывание на сторону в bps (round-trip = 2×)")
 
     def handle(self, *args, **opts):
         currency = opts["currency"]
@@ -71,6 +73,7 @@ class Command(BaseCommand):
                 n_trials=opts["trials"], n_folds=opts["folds"],
                 purge_bars=opts["purge"], min_train_size=opts["min_train"],
                 n_blocks=opts["blocks"], storage=opts["storage"],
+                slippage_frac=opts["slippage_bps"] / 1e4,
                 study_name=f"grid_{currency}",
             )
         except ValueError as e:

@@ -185,6 +185,7 @@ def tune_grid(
     embargo_pct: float = 0.02,
     n_blocks: int = 8,
     min_trades: int = 5,
+    slippage_frac: float = 0.0,
     seed: int = 42,
     study_name: str | None = None,
     storage: str | None = None,
@@ -215,6 +216,7 @@ def tune_grid(
         res = simulate_grid_on_history(
             history, signals_df, adx_series, currency,
             signal_pairs=None, collect_trades=False, params=params,
+            slippage_frac=slippage_frac,
         )
         bar_returns = np.asarray(res.bar_returns, dtype=float)
         if res.trade_count < min_trades:
@@ -240,6 +242,7 @@ def tune_grid(
     best_res = simulate_grid_on_history(
         history, signals_df, adx_series, currency,
         signal_pairs=None, collect_trades=False, params=best_params,
+        slippage_frac=slippage_frac,
     )
     best_bar = np.asarray(best_res.bar_returns, dtype=float)
     if folds and len(best_bar):

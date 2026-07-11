@@ -4,10 +4,14 @@ Grid backtest simulation — запуск grid-стратегии на исто�
 Единая реализация для run_single_backtest и run_portfolio_backtest.
 Не содержит live-логики (ордера, Bybit API и т.д.).
 
-Приведено в соответствие с live (G1):
+Приведено в соответствие с live run_grid_cycle:
   - buy_levels = только уровни НИЖЕ текущей цены
   - actual_levels ограничен GRID_NUM_LEVELS
-  - stale policy: bought > GRID_STALE_HOURS → force close (убыток)
+  - stale policy: bought > GRID_STALE_HOURS → force close (реализованный PnL)
+  - recenter: цена ушла за BB на recenter_bb_mult × ширину → ликвидация + пересбор
+  - при gate-off / recenter / конце истории открытый инвентарь ЛИКВИДИРУЕТСЯ по
+    текущей цене (реализуется прибыль ИЛИ убыток) — не теряется молча
+  - slippage_frac: проскальзывание на сторону (buy+sell), сверх round-trip-fee
 """
 from __future__ import annotations
 
@@ -22,7 +26,6 @@ from crypto_analysis.trading.grid_trading import (
     apply_fee_floor,
     compute_grid_params,
 )
-from crypto_analysis.trading.strategy_config import GRID_FEE_PER_FILL
 from crypto_analysis.trading.strategy_utils import compute_bb_series, compute_atr_series
 
 
@@ -40,11 +43,66 @@ class GridBacktestResult:
     fills_sum: int = 0
     stale_count: int = 0
     stale_loss: float = 0.0
+    recenter_count: int = 0
+    # Принудительные закрытия инвентаря (gate-off / recenter / конец истории):
+    # раньше терялись молча, теперь реализуют PnL (обычно убыток в тренде).
+    forced_count: int = 0
+    forced_loss: float = 0.0
     # G0.2 — периодический ряд для Sharpe/Deflated-Sharpe/Calmar (тюнер G0.3).
-    # bar_returns[i] = чистый реализованный PnL на баре (start_index + i), net of fees.
+    # bar_returns[i] = чистый реализованный PnL на баре (start_index + i), net of costs.
     # equity_curve[i] = кумулятивный реализованный PnL до этого бара включительно.
     bar_returns: list[float] = field(default_factory=list)
     equity_curve: list[float] = field(default_factory=list)
+
+
+def _close_long(
+    buy_price: float, size: float, exit_price: float,
+    params: "GridParams", slippage_frac: float,
+) -> tuple[float, float]:
+    """Реализованный PnL закрытия длинной позиции + удержанная комиссия.
+
+    gross = (exit-buy)/buy · size; costs = round-trip fee + 2·slippage (обе стороны).
+    """
+    gross = ((exit_price - buy_price) / buy_price) * size if buy_price > 0 else 0.0
+    fee = params.fee_per_fill * size
+    slip = 2.0 * slippage_frac * size
+    return gross - fee - slip, fee
+
+
+def _should_recenter(bb_lower: float, bb_upper: float, price: float, mult: float) -> bool:
+    """Паритет с live _should_recenter_grid: цена вышла за BB на mult × ширину."""
+    if not bb_lower or not bb_upper or bb_upper <= bb_lower:
+        return False
+    threshold = (bb_upper - bb_lower) * mult
+    return price > bb_upper + threshold or price < bb_lower - threshold
+
+
+def _liquidate_inventory(
+    grid_fills: dict, exit_price: float, params: "GridParams", slippage_frac: float,
+    result: "GridBacktestResult", reason: str, collect_trades: bool,
+    history: pd.DataFrame, gi: int,
+) -> float:
+    """Закрыть ВЕСЬ открытый инвентарь по exit_price (реализовать PnL). Возвращает
+    суммарный реализованный PnL (для bar_pnl). Обновляет result.forced_*."""
+    pnl_sum = 0.0
+    for lvl, f in grid_fills.items():
+        if not f.get("filled"):
+            continue
+        pnl, fee = _close_long(f["buy_price"], f["size"], exit_price, params, slippage_frac)
+        result.total_pnl += pnl
+        result.fee_total += fee
+        result.forced_count += 1
+        result.forced_loss += pnl
+        pnl_sum += pnl
+        if collect_trades:
+            result.trades.append({
+                "time": history["date"].iloc[gi],
+                "level": lvl,
+                "pnl": pnl,
+                "reason": reason,
+            })
+        f["filled"] = False
+    return pnl_sum
 
 
 def simulate_grid_on_history(
@@ -56,14 +114,16 @@ def simulate_grid_on_history(
     signal_pairs: set[str] | None = None,
     collect_trades: bool = True,
     params: "GridParams | None" = None,
+    slippage_frac: float = 0.0,
 ) -> GridBacktestResult:
     """
     Прогнать grid-стратегию по историческим барам.
 
-    Логика приведена в соответствие с live run_grid_cycle:
-      - Уровни только НИЖЕ текущей цены (buy-side)
-      - Число уровней ограничено GRID_NUM_LEVELS
-      - Stale policy: bought fill старше GRID_STALE_HOURS закрывается по текущей цене
+    Логика приведена в соответствие с live run_grid_cycle: buy-side уровни,
+    ограничение GRID_NUM_LEVELS, stale-close, recenter при уходе цены за BB,
+    ликвидация инвентаря при gate-off/recenter/конце истории.
+
+    slippage_frac — проскальзывание на сторону (round-trip = 2×), сверх fee.
     """
     p = params if params is not None else DEFAULT_GRID_PARAMS
     result = GridBacktestResult()
@@ -84,10 +144,13 @@ def simulate_grid_on_history(
 
     grid_active = False
     grid_levels: list[float] = []
-    # fills: {level: {"filled": bool, "buy_price": float, "bought_bar": int}}
+    # fills: {level: {"filled": bool, "buy_price": float, "bought_bar": int, "size": float}}
     grid_fills: dict[float, dict] = {}
     grid_step = 0.0
+    grid_bb_lower = 0.0
+    grid_bb_upper = 0.0
     cum_pnl = 0.0
+    last_index = len(history) - 1
 
     for gi in range(start_index, len(history)):
         bar_pnl = 0.0
@@ -129,7 +192,27 @@ def simulate_grid_on_history(
 
         if gp["active"]:
             result.bars_active += 1
+            g_order_size = gp["order_size_usd"]
+            g_max_fills = gp["max_fills"]
+
+            # --- Recenter (паритет с live): цена ушла за BB → ликвидируем и пересобираем ---
+            if grid_active and _should_recenter(
+                grid_bb_lower, grid_bb_upper, c_close, p.recenter_bb_mult
+            ):
+                bar_pnl += _liquidate_inventory(
+                    grid_fills, c_close, p, slippage_frac, result,
+                    "recenter", collect_trades, history, gi,
+                )
+                result.recenter_count += 1
+                grid_active = False
+
+            # --- (Пере)сбор сетки на активации (только при валидном BB) ---
             if not grid_active:
+                if not bb_valid:
+                    cum_pnl += bar_pnl
+                    result.bar_returns.append(bar_pnl)
+                    result.equity_curve.append(cum_pnl)
+                    continue
                 grid_active = True
                 bb_step = (bbu - bbl) / (p.num_levels + 1)
                 min_step = (
@@ -144,29 +227,25 @@ def simulate_grid_on_history(
                 all_levels = [bbl + grid_step * (k + 1) for k in range(actual_levels)]
                 grid_levels = [lvl for lvl in all_levels if lvl < c_close]
                 grid_fills = {
-                    lvl: {"filled": False, "buy_price": 0.0, "bought_bar": 0}
+                    lvl: {"filled": False, "buy_price": 0.0, "bought_bar": 0, "size": 0.0}
                     for lvl in grid_levels
                 }
+                grid_bb_lower, grid_bb_upper = bbl, bbu
 
-            g_order_size = gp["order_size_usd"]
-            g_max_fills = gp["max_fills"]
             result.size_sum += g_order_size
             result.fills_sum += g_max_fills
 
             open_count = sum(1 for v in grid_fills.values() if v["filled"])
 
-            # --- Stale policy: force close fills held > GRID_STALE_HOURS bars ---
+            # --- Stale policy: force close fills held > stale_hours баров ---
             for lvl in grid_levels:
-                if not grid_fills[lvl]["filled"]:
+                f = grid_fills[lvl]
+                if not f["filled"]:
                     continue
-                bars_held = gi - grid_fills[lvl]["bought_bar"]
-                if bars_held >= p.stale_hours:
-                    buy_price = grid_fills[lvl]["buy_price"]
-                    pnl = ((c_close - buy_price) / buy_price) * g_order_size
-                    fee_cost = GRID_FEE_PER_FILL * g_order_size
-                    pnl -= fee_cost
+                if gi - f["bought_bar"] >= p.stale_hours:
+                    pnl, fee = _close_long(f["buy_price"], f["size"], c_close, p, slippage_frac)
                     result.total_pnl += pnl
-                    result.fee_total += fee_cost
+                    result.fee_total += fee
                     result.stale_count += 1
                     result.stale_loss += pnl
                     bar_pnl += pnl
@@ -177,27 +256,28 @@ def simulate_grid_on_history(
                             "pnl": pnl,
                             "reason": "stale",
                         })
-                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0}
+                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0, "size": 0.0}
                     open_count -= 1
 
             # --- Normal grid logic: buy at level, sell at level + step ---
             for lvl in grid_levels:
-                if not grid_fills[lvl]["filled"] and c_low <= lvl:
+                f = grid_fills[lvl]
+                if not f["filled"] and c_low <= lvl:
                     if open_count < g_max_fills:
                         grid_fills[lvl] = {
                             "filled": True,
                             "buy_price": lvl,
                             "bought_bar": gi,
+                            "size": g_order_size,
                         }
                         open_count += 1
-                elif grid_fills[lvl]["filled"] and c_high >= lvl + grid_step:
-                    buy_price = grid_fills[lvl]["buy_price"]
-                    pnl = (grid_step / buy_price) * g_order_size
-                    fee_cost = GRID_FEE_PER_FILL * g_order_size
-                    pnl -= fee_cost
+                elif f["filled"] and c_high >= lvl + grid_step:
+                    pnl, fee = _close_long(
+                        f["buy_price"], f["size"], lvl + grid_step, p, slippage_frac
+                    )
                     result.total_pnl += pnl
                     result.trade_count += 1
-                    result.fee_total += fee_cost
+                    result.fee_total += fee
                     bar_pnl += pnl
                     if collect_trades:
                         result.trades.append({
@@ -206,14 +286,28 @@ def simulate_grid_on_history(
                             "pnl": pnl,
                             "reason": "tp",
                         })
-                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0}
+                    grid_fills[lvl] = {"filled": False, "buy_price": 0.0, "bought_bar": 0, "size": 0.0}
                     open_count -= 1
+
+            # --- Конец истории: mark-to-market открытого инвентаря ---
+            if gi == last_index:
+                bar_pnl += _liquidate_inventory(
+                    grid_fills, c_close, p, slippage_frac, result,
+                    "eod", collect_trades, history, gi,
+                )
         else:
             br = gp["block_reason"]
             if br in result.block_counts:
                 result.block_counts[br] += 1
+            # Gate-off: ликвидируем открытый инвентарь (не теряем молча)
             if grid_active:
+                bar_pnl += _liquidate_inventory(
+                    grid_fills, c_close, p, slippage_frac, result,
+                    "gate_off", collect_trades, history, gi,
+                )
                 grid_active = False
+                grid_levels = []
+                grid_fills = {}
 
         cum_pnl += bar_pnl
         result.bar_returns.append(bar_pnl)
