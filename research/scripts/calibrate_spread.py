@@ -18,12 +18,12 @@ log(spread) ~ log(оборот) + log(размах). Обе объясняющи
 import io
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import requests
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_universe import add_rolling_features, load_panel
@@ -37,21 +37,40 @@ DOWNLOAD = "https://data.binance.vision/data/futures/um/daily/bookTicker"
 # бэктеста, поэтому калибровка идёт по тем же годам, а не экстраполируется
 # из свежих данных в прошлое.
 SAMPLE_DAYS = ["2023-06-14", "2023-09-13", "2023-12-13", "2024-03-13"]
-N_SYMBOLS = 24
+N_SYMBOLS = 12
+WORKERS = 8
+
+CACHE = DATA_DIR / "cache" / "bookticker"
 
 COLUMNS = ["update_id", "best_bid_price", "best_bid_qty",
            "best_ask_price", "best_ask_qty", "transaction_time", "event_time"]
 
 
 def fetch_day(symbol: str, day: str) -> pd.DataFrame | None:
-    url = f"{DOWNLOAD}/{symbol}/{symbol}-bookTicker-{day}.zip"
-    try:
-        resp = requests.get(url, timeout=300)
-    except Exception:
-        return None
-    if resp.status_code != 200:
-        return None
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+    """Скачивает с кэшированием на диск.
+
+    Загрузка идёт около 0.3 МБ/с на поток, а файлы весят десятки мегабайт,
+    поэтому терять скачанное при перезапуске нельзя — первый прогон именно
+    так и пропал.
+    """
+    name = f"{symbol}-bookTicker-{day}.zip"
+    cached = CACHE / symbol / name
+
+    if cached.exists():
+        payload = cached.read_bytes()
+    else:
+        url = f"{DOWNLOAD}/{symbol}/{name}"
+        try:
+            resp = requests.get(url, timeout=600)
+        except Exception:
+            return None
+        if resp.status_code != 200:
+            return None
+        payload = resp.content
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(payload)
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
         raw = zf.read(zf.namelist()[0])
     head = raw.split(b"\n", 1)[0].lower()
     header = 0 if head.startswith(b"update_id") else None
@@ -103,21 +122,31 @@ def main() -> int:
     symbols = pick_symbols(panel)
     print(f"выборка: {len(symbols)} монет x {len(SAMPLE_DAYS)} дней")
 
-    rows = []
     tasks = [(s, d) for s in symbols for d in SAMPLE_DAYS]
-    for symbol, day in tqdm(tasks, desc="bookTicker"):
-        spread = daily_spread(symbol, day)
-        if spread is None:
-            continue
-        stamp = pd.Timestamp(day, tz="UTC")
-        bar = panel[(panel["symbol"] == symbol) & (panel["date"] == stamp)]
-        if bar.empty or pd.isna(bar["adv"].iloc[0]):
-            continue
-        rows.append({
-            "symbol": symbol, "date": stamp, "spread": spread,
-            "adv": float(bar["adv"].iloc[0]),
-            "range": float(bar["range"].iloc[0]),
-        })
+
+    def one(task):
+        symbol, day = task
+        return symbol, day, daily_spread(symbol, day)
+
+    rows = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for symbol, day, spread in pool.map(one, tasks):
+            done += 1
+            print(f"  [{done}/{len(tasks)}] {symbol} {day}: "
+                  f"{'нет данных' if spread is None else f'{spread:.5%}'}",
+                  flush=True)
+            if spread is None:
+                continue
+            stamp = pd.Timestamp(day, tz="UTC")
+            bar = panel[(panel["symbol"] == symbol) & (panel["date"] == stamp)]
+            if bar.empty or pd.isna(bar["adv"].iloc[0]):
+                continue
+            rows.append({
+                "symbol": symbol, "date": stamp, "spread": spread,
+                "adv": float(bar["adv"].iloc[0]),
+                "range": float(bar["range"].iloc[0]),
+            })
 
     if len(rows) < 20:
         print(f"собрано всего {len(rows)} наблюдений — мало для калибровки")
