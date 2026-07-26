@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -87,17 +88,22 @@ def list_months(symbol: str, interval: str = "1d", market: str = "spot",
 
 
 def _normalize_epoch(series: pd.Series) -> pd.Series:
-    """Архив отдаёт open_time в мс, но часть файлов 2025+ — в микросекундах."""
-    scale = series.abs().max()
-    if scale > 1e17:
-        unit = "ns"
-    elif scale > 1e14:
-        unit = "us"
-    elif scale > 1e11:
-        unit = "ms"
-    else:
-        unit = "s"
-    return pd.to_datetime(series, unit=unit, utc=True)
+    """Единица времени определяется ПОСТРОЧНО, а не по максимуму столбца.
+
+    Архив отдаёт open_time в миллисекундах, но в части файлов 2025+ Binance
+    перешёл на микросекунды, причём переход случается ВНУТРИ месячного файла.
+    Определение единицы по максимуму столбца тогда трактует весь файл как
+    микросекунды, и ms-строки схлопываются в январь 1970 (поймано на
+    KLAYUSDT: три подряд идущих дня сели на одну дату).
+    """
+    values = pd.to_numeric(series, errors="coerce")
+    nanos = np.where(
+        values > 1e17, values,
+        np.where(values > 1e14, values * 1_000,
+                 np.where(values > 1e11, values * 1_000_000,
+                          values * 1_000_000_000)),
+    )
+    return pd.to_datetime(nanos, unit="ns", utc=True)
 
 
 def fetch_klines(symbol: str, month: str, interval: str = "1d",
