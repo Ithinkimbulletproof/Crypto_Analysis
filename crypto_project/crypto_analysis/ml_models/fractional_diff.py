@@ -25,14 +25,15 @@ Phase 3.0 — Fractional Differentiation (FFD = Fixed-Width Window).
 * ``tsfracdiff`` (опционально) — используется только в cross-check
   тестах, в production не требуется.
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -40,21 +41,23 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # --- Дефолты (AFML Ch. 5 + наши practical bounds) ---
-DEFAULT_D = 0.4                  # consensus value до тюнинга
-DEFAULT_TAU = 1e-4               # weight threshold для FFD window
+DEFAULT_D = 0.4  # consensus value до тюнинга
+DEFAULT_TAU = 1e-4  # weight threshold для FFD window
 DEFAULT_MIN_D = 0.05
 DEFAULT_MAX_D = 0.95
-DEFAULT_ADF_PVALUE = 0.05        # порог "stationary"
-DEFAULT_MAX_WINDOW = 2048        # hard cap на window length (защита от d→0)
-DEFAULT_MIN_OBS = 200            # минимум non-NaN наблюдений для ADF
+DEFAULT_ADF_PVALUE = 0.05  # порог "stationary"
+DEFAULT_MAX_WINDOW = 2048  # hard cap на window length (защита от d→0)
+DEFAULT_MIN_OBS = 200  # минимум non-NaN наблюдений для ADF
 
 
 # ──────────────────────────────────────────────────────────────────────
 # FFD weights
 # ──────────────────────────────────────────────────────────────────────
 
-def ffd_weights(d: float, tau: float = DEFAULT_TAU,
-                max_window: int = DEFAULT_MAX_WINDOW) -> np.ndarray:
+
+def ffd_weights(
+    d: float, tau: float = DEFAULT_TAU, max_window: int = DEFAULT_MAX_WINDOW
+) -> np.ndarray:
     """
     Вычислить FFD-веса для фракционной дифференциации порядка d.
 
@@ -120,6 +123,7 @@ def ffd_transform_array(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
     # Sliding window dot product через stride tricks → O(n * k) без
     # python-цикла на n. Для n до ~10⁵ и k до ~2048 это секунды.
     from numpy.lib.stride_tricks import sliding_window_view
+
     windows = sliding_window_view(arr, window_shape=k)  # (n-k+1, k)
 
     # bar i (i >= k-1) → window arr[i-k+1 : i+1]
@@ -127,13 +131,14 @@ def ffd_transform_array(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
     result = np.full(windows.shape[0], np.nan, dtype=np.float64)
     if valid_mask.any():
         result[valid_mask] = windows[valid_mask] @ w
-    out[k - 1:] = result
+    out[k - 1 :] = result
     return out
 
 
 # ──────────────────────────────────────────────────────────────────────
 # ADF-driven auto-d search
 # ──────────────────────────────────────────────────────────────────────
+
 
 def _adf_pvalue(series: np.ndarray) -> float:
     """
@@ -149,6 +154,7 @@ def _adf_pvalue(series: np.ndarray) -> float:
         return 1.0
     try:
         from statsmodels.tsa.stattools import adfuller
+
         result = adfuller(arr, autolag="AIC")
         return float(result[1])
     except Exception as exc:
@@ -194,7 +200,8 @@ def find_optimal_d(
         logger.warning(
             "find_optimal_d: даже d=%.3f не делает series stationary "
             "(ADF p=%.4f). Возвращаем max_d.",
-            hi, p_hi,
+            hi,
+            p_hi,
         )
         return hi
 
@@ -215,6 +222,7 @@ def find_optimal_d(
 # ──────────────────────────────────────────────────────────────────────
 # Chunk-aware DataFrame application
 # ──────────────────────────────────────────────────────────────────────
+
 
 @dataclass
 class FractionalDifferentiator:
@@ -250,7 +258,7 @@ class FractionalDifferentiator:
 
     # ───────────── public api ─────────────
 
-    def fit(self, df: pd.DataFrame, per_series: bool = True) -> "FractionalDifferentiator":
+    def fit(self, df: pd.DataFrame, per_series: bool = True) -> FractionalDifferentiator:
         """
         Для каждой (series, feature) найти оптимальное d через ADF.
 
@@ -264,7 +272,8 @@ class FractionalDifferentiator:
         if not feats:
             logger.warning(
                 "FractionalDifferentiator.fit: ни одной из features %s "
-                "нет в df.columns — fit пропущен", self.features,
+                "нет в df.columns — fit пропущен",
+                self.features,
             )
             return self
 
@@ -321,10 +330,7 @@ class FractionalDifferentiator:
             "max_d": self.max_d,
             "pvalue_threshold": self.pvalue_threshold,
             "features": list(self.features),
-            "orders": {
-                f"{series}|{feat}": d
-                for (series, feat), d in self.orders.items()
-            },
+            "orders": {f"{series}|{feat}": d for (series, feat), d in self.orders.items()},
         }
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -332,7 +338,7 @@ class FractionalDifferentiator:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
 
     @classmethod
-    def load(cls, path: str | os.PathLike) -> "FractionalDifferentiator":
+    def load(cls, path: str | os.PathLike) -> FractionalDifferentiator:
         """Загрузить orders из JSON. Если файла нет — instance с пустыми orders."""
         p = Path(path)
         if not p.exists():
@@ -353,9 +359,7 @@ class FractionalDifferentiator:
             tau=float(payload.get("tau", DEFAULT_TAU)),
             min_d=float(payload.get("min_d", DEFAULT_MIN_D)),
             max_d=float(payload.get("max_d", DEFAULT_MAX_D)),
-            pvalue_threshold=float(
-                payload.get("pvalue_threshold", DEFAULT_ADF_PVALUE)
-            ),
+            pvalue_threshold=float(payload.get("pvalue_threshold", DEFAULT_ADF_PVALUE)),
             default_d=float(payload.get("default_d", DEFAULT_D)),
             orders=orders,
         )
@@ -374,22 +378,25 @@ class FractionalDifferentiator:
                 max_window=self.max_window,
             )
             logger.info(
-                "fracdiff fit: %s|%s → d=%.3f", series_val, feat, d,
+                "fracdiff fit: %s|%s → d=%.3f",
+                series_val,
+                feat,
+                d,
             )
             return d
         except Exception as exc:
             logger.warning(
                 "fracdiff fit failed for %s|%s: %s — fallback default_d=%.3f",
-                series_val, feat, exc, self.default_d,
+                series_val,
+                feat,
+                exc,
+                self.default_d,
             )
             return self.default_d
 
     def _transform_one(self, df: pd.DataFrame, feat: str) -> pd.Series:
         has_chunk = self.chunk_col in df.columns
-        has_series = (
-            self.series_col in df.columns
-            and df[self.series_col].nunique(dropna=True) > 0
-        )
+        has_series = self.series_col in df.columns and df[self.series_col].nunique(dropna=True) > 0
 
         if not has_series and not has_chunk:
             d = self.get_d(feat, None)
@@ -410,18 +417,19 @@ class FractionalDifferentiator:
 
         for group_key, sub in df.groupby(keys, sort=False):
             if isinstance(group_key, tuple):
-                series_val = (
-                    group_key[0] if has_series else None
-                )
+                series_val = group_key[0] if has_series else None
             else:
                 series_val = group_key if has_series else None
 
             d = self.get_d(feat, series_val if has_series else None)
             weights = ffd_weights(
-                d, tau=self.tau, max_window=self.max_window,
+                d,
+                tau=self.tau,
+                max_window=self.max_window,
             )
             transformed = ffd_transform_array(
-                sub[feat].to_numpy(), weights,
+                sub[feat].to_numpy(),
+                weights,
             )
             result.loc[sub.index] = transformed
 
@@ -488,15 +496,15 @@ def apply_fracdiff_to_df(
 
 
 __all__ = [
-    "DEFAULT_D",
-    "DEFAULT_TAU",
-    "DEFAULT_MIN_D",
-    "DEFAULT_MAX_D",
     "DEFAULT_ADF_PVALUE",
+    "DEFAULT_D",
     "DEFAULT_FRACDIFF_FEATURES",
-    "ffd_weights",
-    "ffd_transform_array",
-    "find_optimal_d",
+    "DEFAULT_MAX_D",
+    "DEFAULT_MIN_D",
+    "DEFAULT_TAU",
     "FractionalDifferentiator",
     "apply_fracdiff_to_df",
+    "ffd_transform_array",
+    "ffd_weights",
+    "find_optimal_d",
 ]

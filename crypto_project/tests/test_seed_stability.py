@@ -1,4 +1,5 @@
 """Тесты seed-стабильности: агрегатор вердикта + augment_params."""
+
 from crypto_analysis.ml_models.seed_stability import (
     augment_params,
     summarize_seed_stability,
@@ -17,8 +18,8 @@ class TestSummarize:
     def test_robust_clear_winner(self):
         # cfg0 стабильно ниже (tight), cfg1 заметно выше → разрыв > seed-std.
         loss = [
-            [0.80, 0.81, 0.80, 0.79],   # cfg0: mean~0.80, std~0.008
-            [0.95, 0.96, 0.94, 0.95],   # cfg1: mean~0.95
+            [0.80, 0.81, 0.80, 0.79],  # cfg0: mean~0.80, std~0.008
+            [0.95, 0.96, 0.94, 0.95],  # cfg1: mean~0.95
         ]
         res = summarize_seed_stability(loss)
         assert res["verdict"] == "robust"
@@ -28,8 +29,8 @@ class TestSummarize:
     def test_seed_sensitive_overlap(self):
         # Конфиги перекрываются, seed-разброс лучшего > крошечного разрыва.
         loss = [
-            [0.80, 0.95, 0.82, 0.93],   # cfg0: mean~0.875, большой std
-            [0.88, 0.89, 0.87, 0.90],   # cfg1: mean~0.885
+            [0.80, 0.95, 0.82, 0.93],  # cfg0: mean~0.875, большой std
+            [0.88, 0.89, 0.87, 0.90],  # cfg1: mean~0.885
         ]
         res = summarize_seed_stability(loss)
         assert res["verdict"] == "seed_sensitive"

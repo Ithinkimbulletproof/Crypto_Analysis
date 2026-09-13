@@ -1,24 +1,35 @@
 """
 Precise funding rates collector (Bybit / Binance / OKX).
 
-В отличие от периодического snapshot в DerivativesData (где фиксируется
-funding_rate в текущий момент), здесь сохраняются ТОЧНЫЕ applied rates
-с их timestamps (funding_time) — это нужно для Funding Cycle Alignment
-(Фаза 2.3): бот должен знать когда именно rate применяется, чтобы:
+Сохраняет ТОЧНЫЕ applied rates с их timestamps (funding_time) в
+FundingRatePrecise — это нужно для Funding Cycle Alignment (Фаза 2.3): бот
+должен знать, когда именно rate применяется, чтобы:
   - избегать удержания позиции через crowded funding spike
   - строить features типа "время до next funding", "carry estimate",
     "funding cycle skew" и т.д.
+
+ВНИМАНИЕ (известное дублирование): по Bybit тот же самый эндпоинт
+/v5/market/funding/history и то же поле fundingRateTimestamp читает
+data_fetcher._fetch_funding_history, складывая результат в DerivativesData.
+В unified из-за этого появляются две почти коллинеарные колонки:
+`funding_rate` (data_aggregator) и `fp_funding_bybit`
+(data_aggregator_integration). Здесь источник шире (три биржи), поэтому
+кандидат на удаление — ветка в data_fetcher; правка меняет состав фич,
+так что делается только вместе с переобучением моделей.
 
 Все 3 API бесплатные, без ключей:
   - Bybit V5:   /v5/market/funding/history
   - Binance:    /fapi/v1/fundingRate + /fapi/v1/premiumIndex (predicted)
   - OKX:        /api/v5/public/funding-rate + /api/v5/public/funding-rate-history
 """
+
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-import requests
+from crypto_analysis.fetching import _http
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.symbols import split_symbol, to_exchange_symbol
 
 logger = logging.getLogger("funding_rate_collector")
 
@@ -26,54 +37,54 @@ REQUEST_TIMEOUT = 20
 REQUEST_PAUSE = 0.25
 
 
-def _symbol_to_bybit(pair: str) -> str:
-    """BTC/USDT → BTCUSDT."""
-    return pair.replace("/", "").replace("_", "").upper()
-
-
-def _symbol_to_binance(pair: str) -> str:
-    return _symbol_to_bybit(pair)
+#: Bybit и Binance ждут один и тот же склеенный тикер ("BTCUSDT"), поэтому оба
+#: имени — алиасы общей ``to_exchange_symbol``; имена оставлены, чтобы по месту
+#: вызова было видно, к какой бирже идёт запрос.
+_symbol_to_bybit = to_exchange_symbol
+_symbol_to_binance = to_exchange_symbol
 
 
 def _symbol_to_okx(pair: str) -> str:
-    """BTC/USDT → BTC-USDT-SWAP."""
-    base = pair.replace("_", "/").upper()
-    if "/" not in base:
-        return f"{base[:-4]}-USDT-SWAP" if base.endswith("USDT") else base
-    left, right = base.split("/", 1)
-    return f"{left}-{right}-SWAP"
+    """BTC/USDT → BTC-USDT-SWAP (instId линейного перпетуала OKX).
+
+    Идемпотентна: уже готовый ``BTC-USDT-SWAP`` возвращается без изменений.
+    """
+    parts = split_symbol(pair)
+    if parts is None:
+        # Неразборчивый тикер отдаём как есть — так вела себя прежняя копия.
+        return to_exchange_symbol(pair)
+    return f"{parts[0]}-{parts[1]}-SWAP"
 
 
 def _get_json(url: str, params: dict | None = None) -> dict | list | None:
-    try:
-        resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 429:
-            logger.warning("Rate limited %s", url)
-            time.sleep(10)
-            return None
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        logger.warning("GET %s failed: %s", url, e)
-        return None
+    """GET JSON через общий HTTP-слой (ретраи и обработка 429 — там)."""
+    return _http.get_json(
+        url,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        label="Funding",
+        log=logger,
+    )
 
 
 # ============================================================
 # Bybit V5
 # ============================================================
 
+
 def fetch_bybit_funding(pairs: list[str], limit_per_symbol: int = 200) -> list[dict]:
     """Historical funding + current predicted (через tickers)."""
-    from crypto_analysis.models import FundingRatePrecise
     from django.db.models import Max
+
+    from crypto_analysis.models import FundingRatePrecise
 
     rows = []
     for pair in pairs:
         sym = _symbol_to_bybit(pair)
 
-        last_ts = FundingRatePrecise.objects.filter(
-            exchange="bybit", symbol=sym
-        ).aggregate(Max("funding_time"))["funding_time__max"]
+        last_ts = FundingRatePrecise.objects.filter(exchange="bybit", symbol=sym).aggregate(
+            Max("funding_time")
+        )["funding_time__max"]
 
         params = {"category": "linear", "symbol": sym, "limit": limit_per_symbol}
         if last_ts:
@@ -86,15 +97,17 @@ def fetch_bybit_funding(pairs: list[str], limit_per_symbol: int = 200) -> list[d
         for item in (data.get("result") or {}).get("list", []):
             try:
                 ft_ms = int(item["fundingRateTimestamp"])
-                rows.append({
-                    "exchange": "bybit",
-                    "symbol": sym,
-                    "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=timezone.utc),
-                    "funding_rate": float(item["fundingRate"]),
-                    "predicted_rate": None,
-                    "next_funding_time": None,
-                    "mark_price_at_funding": None,
-                })
+                rows.append(
+                    {
+                        "exchange": "bybit",
+                        "symbol": sym,
+                        "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=UTC),
+                        "funding_rate": float(item["fundingRate"]),
+                        "predicted_rate": None,
+                        "next_funding_time": None,
+                        "mark_price_at_funding": None,
+                    }
+                )
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -114,15 +127,17 @@ def fetch_bybit_funding(pairs: list[str], limit_per_symbol: int = 200) -> list[d
             if not nft_ms:
                 continue
             try:
-                rows.append({
-                    "exchange": "bybit",
-                    "symbol": sym,
-                    "funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=timezone.utc),
-                    "funding_rate": float(t.get("fundingRate") or 0),
-                    "predicted_rate": float(t.get("fundingRate") or 0),
-                    "next_funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=timezone.utc),
-                    "mark_price_at_funding": float(t.get("markPrice") or 0) or None,
-                })
+                rows.append(
+                    {
+                        "exchange": "bybit",
+                        "symbol": sym,
+                        "funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=UTC),
+                        "funding_rate": float(t.get("fundingRate") or 0),
+                        "predicted_rate": float(t.get("fundingRate") or 0),
+                        "next_funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=UTC),
+                        "mark_price_at_funding": float(t.get("markPrice") or 0) or None,
+                    }
+                )
             except (ValueError, TypeError):
                 continue
 
@@ -133,17 +148,19 @@ def fetch_bybit_funding(pairs: list[str], limit_per_symbol: int = 200) -> list[d
 # Binance Futures (USDT-M)
 # ============================================================
 
+
 def fetch_binance_funding(pairs: list[str], limit_per_symbol: int = 200) -> list[dict]:
-    from crypto_analysis.models import FundingRatePrecise
     from django.db.models import Max
+
+    from crypto_analysis.models import FundingRatePrecise
 
     rows = []
     for pair in pairs:
         sym = _symbol_to_binance(pair)
 
-        last_ts = FundingRatePrecise.objects.filter(
-            exchange="binance", symbol=sym
-        ).aggregate(Max("funding_time"))["funding_time__max"]
+        last_ts = FundingRatePrecise.objects.filter(exchange="binance", symbol=sym).aggregate(
+            Max("funding_time")
+        )["funding_time__max"]
 
         params = {"symbol": sym, "limit": limit_per_symbol}
         if last_ts:
@@ -156,15 +173,17 @@ def fetch_binance_funding(pairs: list[str], limit_per_symbol: int = 200) -> list
         for item in data:
             try:
                 ft_ms = int(item["fundingTime"])
-                rows.append({
-                    "exchange": "binance",
-                    "symbol": sym,
-                    "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=timezone.utc),
-                    "funding_rate": float(item["fundingRate"]),
-                    "predicted_rate": None,
-                    "next_funding_time": None,
-                    "mark_price_at_funding": None,
-                })
+                rows.append(
+                    {
+                        "exchange": "binance",
+                        "symbol": sym,
+                        "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=UTC),
+                        "funding_rate": float(item["fundingRate"]),
+                        "predicted_rate": None,
+                        "next_funding_time": None,
+                        "mark_price_at_funding": None,
+                    }
+                )
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -181,15 +200,17 @@ def fetch_binance_funding(pairs: list[str], limit_per_symbol: int = 200) -> list
             if not nft_ms:
                 continue
             try:
-                rows.append({
-                    "exchange": "binance",
-                    "symbol": sym,
-                    "funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=timezone.utc),
-                    "funding_rate": float(t.get("lastFundingRate") or 0),
-                    "predicted_rate": float(t.get("lastFundingRate") or 0),
-                    "next_funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=timezone.utc),
-                    "mark_price_at_funding": float(t.get("markPrice") or 0) or None,
-                })
+                rows.append(
+                    {
+                        "exchange": "binance",
+                        "symbol": sym,
+                        "funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=UTC),
+                        "funding_rate": float(t.get("lastFundingRate") or 0),
+                        "predicted_rate": float(t.get("lastFundingRate") or 0),
+                        "next_funding_time": datetime.fromtimestamp(int(nft_ms) / 1000, tz=UTC),
+                        "mark_price_at_funding": float(t.get("markPrice") or 0) or None,
+                    }
+                )
             except (ValueError, TypeError):
                 continue
 
@@ -200,17 +221,19 @@ def fetch_binance_funding(pairs: list[str], limit_per_symbol: int = 200) -> list
 # OKX
 # ============================================================
 
+
 def fetch_okx_funding(pairs: list[str], limit_per_symbol: int = 100) -> list[dict]:
-    from crypto_analysis.models import FundingRatePrecise
     from django.db.models import Max
+
+    from crypto_analysis.models import FundingRatePrecise
 
     rows = []
     for pair in pairs:
         sym = _symbol_to_okx(pair)
 
-        last_ts = FundingRatePrecise.objects.filter(
-            exchange="okx", symbol=sym
-        ).aggregate(Max("funding_time"))["funding_time__max"]
+        last_ts = FundingRatePrecise.objects.filter(exchange="okx", symbol=sym).aggregate(
+            Max("funding_time")
+        )["funding_time__max"]
 
         params = {"instId": sym, "limit": str(limit_per_symbol)}
         if last_ts:
@@ -223,15 +246,17 @@ def fetch_okx_funding(pairs: list[str], limit_per_symbol: int = 100) -> list[dic
         for item in hist.get("data", []):
             try:
                 ft_ms = int(item["fundingTime"])
-                rows.append({
-                    "exchange": "okx",
-                    "symbol": sym,
-                    "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=timezone.utc),
-                    "funding_rate": float(item["fundingRate"]),
-                    "predicted_rate": None,
-                    "next_funding_time": None,
-                    "mark_price_at_funding": None,
-                })
+                rows.append(
+                    {
+                        "exchange": "okx",
+                        "symbol": sym,
+                        "funding_time": datetime.fromtimestamp(ft_ms / 1000, tz=UTC),
+                        "funding_rate": float(item["fundingRate"]),
+                        "predicted_rate": None,
+                        "next_funding_time": None,
+                        "mark_price_at_funding": None,
+                    }
+                )
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -246,15 +271,17 @@ def fetch_okx_funding(pairs: list[str], limit_per_symbol: int = 100) -> list[dic
                 if not nft:
                     continue
                 try:
-                    rows.append({
-                        "exchange": "okx",
-                        "symbol": sym,
-                        "funding_time": datetime.fromtimestamp(int(nft) / 1000, tz=timezone.utc),
-                        "funding_rate": float(item.get("fundingRate") or 0),
-                        "predicted_rate": float(item.get("nextFundingRate") or 0) or None,
-                        "next_funding_time": datetime.fromtimestamp(int(nft) / 1000, tz=timezone.utc),
-                        "mark_price_at_funding": None,
-                    })
+                    rows.append(
+                        {
+                            "exchange": "okx",
+                            "symbol": sym,
+                            "funding_time": datetime.fromtimestamp(int(nft) / 1000, tz=UTC),
+                            "funding_rate": float(item.get("fundingRate") or 0),
+                            "predicted_rate": float(item.get("nextFundingRate") or 0) or None,
+                            "next_funding_time": datetime.fromtimestamp(int(nft) / 1000, tz=UTC),
+                            "mark_price_at_funding": None,
+                        }
+                    )
                 except (ValueError, TypeError):
                     continue
 
@@ -265,27 +292,20 @@ def fetch_okx_funding(pairs: list[str], limit_per_symbol: int = 100) -> list[dic
 # Orchestration
 # ============================================================
 
+
 def _save_funding_rows(rows: list[dict]) -> int:
     if not rows:
         return 0
     from crypto_analysis.models import FundingRatePrecise
-    from django.db import close_old_connections
 
-    close_old_connections()
-    objs = [FundingRatePrecise(**r) for r in rows]
-    try:
-        FundingRatePrecise.objects.bulk_create(objs, ignore_conflicts=True)
-        return len(objs)
-    except Exception:
-        logger.exception("FundingRatePrecise bulk_create failed")
-        saved = 0
-        for o in objs:
-            try:
-                o.save()
-                saved += 1
-            except Exception:
-                pass
-        return saved
+    return bulk_save_with_fallback(
+        FundingRatePrecise,
+        [FundingRatePrecise(**r) for r in rows],
+        log=logger,
+        label="funding",
+        ignore_conflicts=True,
+        per_object_fallback=True,
+    )
 
 
 def collect_funding_rates(pairs: list[str]) -> dict:
@@ -312,19 +332,8 @@ def collect_funding_rates(pairs: list[str]) -> dict:
 
     logger.info(
         "Funding rates cycle: bybit=%d binance=%d okx=%d",
-        results["bybit"], results["binance"], results["okx"],
+        results["bybit"],
+        results["binance"],
+        results["okx"],
     )
     return results
-
-
-def collect_funding_rates_loop(pairs: list[str], interval_min: int = 30):
-    logger.info(
-        "Funding rates loop started (interval=%d min, pairs=%d)",
-        interval_min, len(pairs),
-    )
-    while True:
-        try:
-            collect_funding_rates(pairs)
-        except Exception:
-            logger.exception("Funding rates cycle error")
-        time.sleep(interval_min * 60)

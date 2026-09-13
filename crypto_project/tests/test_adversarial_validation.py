@@ -1,34 +1,38 @@
 """Тесты adversarial_validation — детектор covariate-shift перед freeze."""
+
 import numpy as np
 import pandas as pd
-import pytest
 
 from crypto_analysis.ml_models.adversarial_validation import (
-    AdversarialResult,
-    adversarial_validation,
-    _verdict_for_auc,
-    STATIONARY_MAX_AUC,
     MODERATE_MAX_AUC,
+    STATIONARY_MAX_AUC,
+    AdversarialResult,
+    _verdict_for_auc,
+    adversarial_validation,
 )
 
 
 def _stationary_frame(n=1000, seed=0):
-    rng = np.random.RandomState(seed)
-    return pd.DataFrame({
-        "f1": rng.normal(0, 1, n),
-        "f2": rng.normal(5, 2, n),
-        "f3": rng.uniform(-1, 1, n),
-    })
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "f1": rng.normal(0, 1, n),
+            "f2": rng.normal(5, 2, n),
+            "f3": rng.uniform(-1, 1, n),
+        }
+    )
 
 
 def _drifted_frame(n=1000, seed=0):
     """Одна фича резко сдвигается во второй половине — сильный covariate-shift."""
-    rng = np.random.RandomState(seed)
-    df = pd.DataFrame({
-        "stable1": rng.normal(0, 1, n),
-        "stable2": rng.normal(0, 1, n),
-        "drifter": rng.normal(0, 1, n),
-    })
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame(
+        {
+            "stable1": rng.normal(0, 1, n),
+            "stable2": rng.normal(0, 1, n),
+            "drifter": rng.normal(0, 1, n),
+        }
+    )
     df.loc[df.index >= n // 2, "drifter"] += 10.0
     return df
 
@@ -69,8 +73,7 @@ class TestDrift:
 
     def test_exclude_removes_drifter_and_shift(self):
         """Исключив дрейфующую фичу по префиксу, сдвиг исчезает."""
-        res = adversarial_validation(
-            _drifted_frame(), test_frac=0.5, exclude_cols=("drift",))
+        res = adversarial_validation(_drifted_frame(), test_frac=0.5, exclude_cols=("drift",))
         assert "drifter" not in [n for n, _ in res.top_features]
         assert res.verdict == "stationary"
         assert res.n_features == 2
@@ -114,5 +117,12 @@ class TestEdgeCases:
     def test_as_dict_roundtrip(self):
         res = adversarial_validation(_stationary_frame(n=300))
         d = res.as_dict()
-        assert set(d) == {"verdict", "auc", "n_rows", "n_features",
-                          "test_frac", "top_features", "note"}
+        assert set(d) == {
+            "verdict",
+            "auc",
+            "n_rows",
+            "n_features",
+            "test_frac",
+            "top_features",
+            "note",
+        }

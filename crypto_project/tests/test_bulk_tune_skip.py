@@ -81,17 +81,13 @@ def test_only_target_horizon_counts(storage):
 
 
 def test_missing_db_false(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        ht, "OPTUNA_STORAGE_URL", f"sqlite:///{tmp_path.as_posix()}/none.db"
-    )
+    monkeypatch.setattr(ht, "OPTUNA_STORAGE_URL", f"sqlite:///{tmp_path.as_posix()}/none.db")
     assert ht.studies_complete("BTC/USDT", "4h", ["xgb"], 50, patience=30) is False
 
 
 def test_early_stop_callback_stops_on_plateau(storage):
     name = ht.build_study_name("BTC/USDT", "4h", "xgb")
-    study = optuna.create_study(
-        study_name=name, storage=storage, direction="minimize"
-    )
+    study = optuna.create_study(study_name=name, storage=storage, direction="minimize")
     study.optimize(_increasing, n_trials=200, callbacks=[ht._make_early_stop(10)])
     assert len(study.trials) < 200
     assert len(study.trials) <= 15
@@ -99,8 +95,6 @@ def test_early_stop_callback_stops_on_plateau(storage):
 
 def test_early_stop_callback_runs_full_when_improving(storage):
     name = ht.build_study_name("BTC/USDT", "24h", "xgb")
-    study = optuna.create_study(
-        study_name=name, storage=storage, direction="minimize"
-    )
+    study = optuna.create_study(study_name=name, storage=storage, direction="minimize")
     study.optimize(_decreasing, n_trials=40, callbacks=[ht._make_early_stop(10)])
     assert len(study.trials) == 40

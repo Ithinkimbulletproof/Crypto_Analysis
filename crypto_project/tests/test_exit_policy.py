@@ -1,4 +1,5 @@
 """Тесты exit-policy scaffold (Фаза 4.5) — симулятор + эвристика."""
+
 import pytest
 
 from crypto_analysis.trading.exit_policy import (

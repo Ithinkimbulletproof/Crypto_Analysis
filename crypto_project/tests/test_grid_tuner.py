@@ -1,7 +1,8 @@
-"""G0.3 — тюнинг-харнесс грида: метрики (PBO / per-block Sharpe / fold OOS) + smoke tune_grid.
+"""тюнинг-харнесс грида: метрики (PBO / per-block Sharpe / fold OOS) + smoke tune_grid.
 
 ML-фильтр выключен (signal_pairs=None) ⇒ независимость от обученных моделей.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -9,8 +10,8 @@ import pandas as pd
 
 from crypto_analysis.trading.grid_tuner import (
     compute_pbo,
-    sharpe_per_block,
     fold_oos_sharpe,
+    sharpe_per_block,
     tune_grid,
 )
 
@@ -20,12 +21,14 @@ def _osc_history(n=2500, period=10, amp=0.06, base=100.0, noise=0.0005, seed=1):
     i = np.arange(n)
     close = base * (1 + amp * np.sin(2 * np.pi * i / period)) + rng.normal(0, base * noise, n)
     close = np.clip(close, 1.0, None)
-    return pd.DataFrame({
-        "date": pd.date_range("2025-01-01", periods=n, freq="h"),
-        "close_price": close,
-        "high_price": close * 1.002,
-        "low_price": close * 0.998,
-    })
+    return pd.DataFrame(
+        {
+            "date": pd.date_range("2025-01-01", periods=n, freq="h"),
+            "close_price": close,
+            "high_price": close * 1.002,
+            "low_price": close * 0.998,
+        }
+    )
 
 
 class TestComputePBO:
@@ -59,8 +62,10 @@ class TestBlockAndFoldMetrics:
     def test_fold_oos_sharpe_finite(self):
         rng = np.random.default_rng(0)
         r = rng.normal(0.02, 0.05, 1000)
-        folds = [(np.arange(0, 400), np.arange(400, 700)),
-                 (np.arange(0, 700), np.arange(700, 1000))]
+        folds = [
+            (np.arange(0, 400), np.arange(400, 700)),
+            (np.arange(0, 700), np.arange(700, 1000)),
+        ]
         sr = fold_oos_sharpe(r, folds)
         assert np.isfinite(sr)
 
@@ -75,13 +80,21 @@ class TestTuneGridSmoke:
         signals = pd.DataFrame({"hmm_state": np.zeros(len(h), dtype=int)})
         adx = pd.Series([15.0] * len(h))
         res = tune_grid(
-            h, signals, adx, "BTC_USDT",
-            n_trials=6, n_folds=3, purge_bars=12, min_train_size=600,
-            n_blocks=6, min_trades=3, seed=7,
+            h,
+            signals,
+            adx,
+            "BTC_USDT",
+            n_trials=6,
+            n_folds=3,
+            purge_bars=12,
+            min_train_size=600,
+            n_blocks=6,
+            min_trades=3,
+            seed=7,
         )
         assert res["currency"] == "BTC_USDT"
         assert res["n_trials"] == 6
-        assert set(("min_range_pct", "max_adx", "num_levels")).issubset(res["best_params"])
+        assert {"min_range_pct", "max_adx", "num_levels"}.issubset(res["best_params"])
         assert res["best_oos_sharpe"] > -1e8  # хоть один валидный фолд
         if res["pbo"] is not None:
             assert 0.0 <= res["pbo"] <= 1.0

@@ -10,33 +10,21 @@ Django management command: collect_cross_asset
     python manage.py collect_cross_asset
     python manage.py collect_cross_asset --loop --interval 30
 """
-import signal
-import sys
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.cross_asset_collector import (
-    collect_cross_asset_snapshot,
-    collect_cross_asset_loop,
     backfill_cross_asset,
+    collect_cross_asset_loop,
+    collect_cross_asset_snapshot,
 )
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "Сбор macro/cross-asset данных (BTC.D, DXY, VIX, SPX, Gold, US10Y)"
 
     def add_arguments(self, parser):
-        parser.add_argument(
-            "--loop",
-            action="store_true",
-            help="Работать в бесконечном цикле",
-        )
-        parser.add_argument(
-            "--interval",
-            type=int,
-            default=30,
-            help="Интервал в минутах (default: 30)",
-        )
+        self.add_loop_argument(parser, help="Работать в бесконечном цикле")
+        self.add_interval_argument(parser, default=30, help="Интервал в минутах (default: 30)")
         parser.add_argument(
             "--backfill-only",
             action="store_true",
@@ -44,12 +32,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        def _shutdown(signum, frame):
-            self.stdout.write(self.style.WARNING("\nОстановка..."))
-            sys.exit(0)
-
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        self.install_shutdown("\nОстановка...", exit_process=True)
 
         if options["backfill_only"]:
             self.stdout.write("Backfill cross-asset данных...")
@@ -58,9 +41,11 @@ class Command(BaseCommand):
             return
 
         if options["loop"]:
-            self.stdout.write(self.style.SUCCESS(
-                f"Запуск cross-asset коллектора (loop, каждые {options['interval']} мин)"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Запуск cross-asset коллектора (loop, каждые {options['interval']} мин)"
+                )
+            )
             collect_cross_asset_loop(interval_min=options["interval"])
         else:
             self.stdout.write("Одноразовый сбор cross-asset данных...")

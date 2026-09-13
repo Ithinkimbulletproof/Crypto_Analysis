@@ -19,6 +19,7 @@ Sample entropy НЕ берём: O(W²) на бар → дорого; permutation
 Инварианты: look-ahead-safe (только trailing-окно `[i-W+1..i]`), chunk-aware
 (окно не пересекает границы chunk_id — non-24/7). Зависимости — numpy/pandas.
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,20 +28,22 @@ from math import factorial
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_WINDOW = 128        # достаточно для R/S с под-окнами до 64
-PERM_ORDER = 3              # порядок permutation entropy
+DEFAULT_WINDOW = 128  # достаточно для R/S с под-окнами до 64
+PERM_ORDER = 3  # порядок permutation entropy
 HIGUCHI_KMAX = 8
-_EPS = 1e-12
-_PERSIST_HI = 0.55         # H ≥ → персистентный/трендовый режим
-_PERSIST_LO = 0.45         # H ≤ → анти-персистентный/mean-reverting
+_PERSIST_HI = 0.55  # H ≥ → персистентный/трендовый режим
+_PERSIST_LO = 0.45  # H ≤ → анти-персистентный/mean-reverting
 
 COMPLEXITY_FEATURE_COLUMNS = (
-    "hurst_rs",          # Hurst (rescaled range)
-    "higuchi_fd",        # фрактальная размерность (Higuchi)
-    "perm_entropy",      # permutation entropy ∈ [0,1]
-    "hurst_regime",      # +1 персистентный / -1 анти-персистентный / 0 нейтр.
+    "hurst_rs",  # Hurst (rescaled range)
+    "higuchi_fd",  # фрактальная размерность (Higuchi)
+    "perm_entropy",  # permutation entropy ∈ [0,1]
+    "hurst_regime",  # +1 персистентный / -1 анти-персистентный / 0 нейтр.
 )
 
 
@@ -59,7 +62,7 @@ def _hurst_rs(returns: np.ndarray) -> float:
         nchunks = n // s
         rs_vals: list[float] = []
         for k in range(nchunks):
-            seg = x[k * s:(k + 1) * s]
+            seg = x[k * s : (k + 1) * s]
             m = seg.mean()
             dev = np.cumsum(seg - m)
             rng = dev.max() - dev.min()
@@ -89,7 +92,7 @@ def _higuchi_fd(logprice: np.ndarray, kmax: int = HIGUCHI_KMAX) -> float:
             if idx.shape[0] < 2:
                 continue
             diff_sum = np.sum(np.abs(np.diff(x[idx])))
-            norm = (n - 1) / (((idx.shape[0] - 1)) * k)
+            norm = (n - 1) / ((idx.shape[0] - 1) * k)
             lk.append(diff_sum * norm)
         if lk:
             lengths.append(np.log(np.mean(lk)))
@@ -108,7 +111,7 @@ def _perm_entropy(returns: np.ndarray, order: int = PERM_ORDER) -> float:
         return np.nan
     counts: dict[tuple, int] = {}
     for i in range(n - order + 1):
-        pattern = tuple(np.argsort(x[i:i + order], kind="stable"))
+        pattern = tuple(np.argsort(x[i : i + order], kind="stable"))
         counts[pattern] = counts.get(pattern, 0) + 1
     c = np.asarray(list(counts.values()), dtype="float64")
     p = c / c.sum()
@@ -127,8 +130,8 @@ def _edge_complexity(
     if n < window:
         return out
     for i in range(window - 1, n):
-        lp = logp[i - window + 1:i + 1]
-        lr = logret[i - window + 1:i + 1]
+        lp = logp[i - window + 1 : i + 1]
+        lr = logret[i - window + 1 : i + 1]
         if not np.any(np.isfinite(lp)):
             continue
         out[i, 0] = _hurst_rs(lr)
@@ -158,11 +161,7 @@ def add_complexity_features(
 
     logp_full = np.log(out[price_col].clip(lower=_EPS).astype("float64"))
 
-    group_cols: list[str] = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     base_cols = ["hurst_rs", "higuchi_fd", "perm_entropy"]
 
@@ -174,16 +173,10 @@ def add_complexity_features(
         for j, col in enumerate(base_cols):
             out.loc[idx, col] = res[:, j]
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
     h = out["hurst_rs"]
-    out["hurst_regime"] = np.where(
-        h >= _PERSIST_HI, 1.0, np.where(h <= _PERSIST_LO, -1.0, 0.0)
-    )
+    out["hurst_regime"] = np.where(h >= _PERSIST_HI, 1.0, np.where(h <= _PERSIST_LO, -1.0, 0.0))
     # там, где Hurst не посчитан (warm-up) — режим NaN, а не ложный 0.
     out.loc[h.isna(), "hurst_regime"] = np.nan
 

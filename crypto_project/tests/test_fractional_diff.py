@@ -1,5 +1,5 @@
 """
-Phase 3.0 — Fractional Differentiation (FFD) tests.
+Fractional Differentiation (FFD) tests.
 
 Покрытие:
 
@@ -21,35 +21,33 @@ Phase 3.0 — Fractional Differentiation (FFD) tests.
   fracdiff_* колонки, флаг `ENABLE_FRACTIONAL_DIFF=0` отключает.
 * Full pipeline `engineer_features` остаётся работающим, не падает.
 """
+
 from __future__ import annotations
 
 import json
-import os
-from datetime import timezone
+from datetime import UTC
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.fractional_diff import (
-    DEFAULT_D,
-    DEFAULT_TAU,
-    DEFAULT_FRACDIFF_FEATURES,
     FractionalDifferentiator,
     apply_fracdiff_to_df,
     ffd_transform_array,
     ffd_weights,
     find_optimal_d,
 )
-from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 
-UTC = timezone.utc
+UTC = UTC
 
 
 # ──────────────────────────────────────────────────────────────────────
 # ffd_weights
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestFFDWeights:
     def test_identity_for_d_zero(self):
@@ -108,6 +106,7 @@ class TestFFDWeights:
 # ffd_transform_array
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestFFDTransformArray:
     def test_warmup_nans(self):
         """Первые (K-1) баров — NaN, дальше — числа."""
@@ -162,6 +161,7 @@ class TestFFDTransformArray:
 # find_optimal_d (ADF-based)
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestFindOptimalD:
     def test_stationary_series_returns_small_d(self):
         """Стационарный AR(1) с малым коэффициентом → small d достаточно."""
@@ -201,6 +201,7 @@ class TestFindOptimalD:
 # FractionalDifferentiator: fit / transform
 # ──────────────────────────────────────────────────────────────────────
 
+
 def _make_random_walk_df(
     n: int = 1500,
     series: str = "BTC/USDT",
@@ -211,26 +212,31 @@ def _make_random_walk_df(
     rets = rng.normal(0, 0.005, n)
     prices = start_price * np.exp(rets.cumsum())
     dates = pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n,
-        "date": dates,
-        "close_price": prices,
-        "volume": rng.uniform(100, 1000, n),
-    })
+    return pd.DataFrame(
+        {
+            "series": [series] * n,
+            "date": dates,
+            "close_price": prices,
+            "volume": rng.uniform(100, 1000, n),
+        }
+    )
 
 
 class TestFractionalDifferentiatorFit:
     def test_fit_per_series_populates_orders(self):
-        df = pd.concat([
-            _make_random_walk_df(series="BTC/USDT", seed=0),
-            _make_random_walk_df(series="ETH/USDT", seed=1),
-        ], ignore_index=True)
+        df = pd.concat(
+            [
+                _make_random_walk_df(series="BTC/USDT", seed=0),
+                _make_random_walk_df(series="ETH/USDT", seed=1),
+            ],
+            ignore_index=True,
+        )
         fd = FractionalDifferentiator(features=["close_price"])
         fd.fit(df)
         assert ("BTC/USDT", "close_price") in fd.orders
         assert ("ETH/USDT", "close_price") in fd.orders
         # оба d ∈ [0, 1]
-        for _, d in fd.orders.items():
+        for d in fd.orders.values():
             assert 0.0 <= d <= 1.0
 
     def test_fit_wildcard_when_no_series(self):
@@ -288,27 +294,33 @@ class TestFractionalDifferentiatorTransform:
         prices_a = 30_000 + rng.normal(0, 100, n_each).cumsum()
         prices_b = 1_000 + rng.normal(0, 5, n_each).cumsum()
         dates = pd.date_range("2024-01-01", periods=2 * n_each, freq="h", tz=UTC)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * (2 * n_each),
-            "date": dates,
-            "close_price": np.concatenate([prices_a, prices_b]),
-            "chunk_id": [0] * n_each + [1] * n_each,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * (2 * n_each),
+                "date": dates,
+                "close_price": np.concatenate([prices_a, prices_b]),
+                "chunk_id": [0] * n_each + [1] * n_each,
+            }
+        )
 
         fd = FractionalDifferentiator(
-            features=["close_price"], default_d=0.4,
+            features=["close_price"],
+            default_d=0.4,
         )
         out = fd.transform(df)
 
         # Сравним с отдельным transform на чистом prices_b — должно
         # совпасть с fracdiff в индексах второго chunk.
-        df_b = pd.DataFrame({
-            "series": ["BTC/USDT"] * n_each,
-            "date": dates[n_each:],
-            "close_price": prices_b,
-        })
+        df_b = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n_each,
+                "date": dates[n_each:],
+                "close_price": prices_b,
+            }
+        )
         fd2 = FractionalDifferentiator(
-            features=["close_price"], default_d=0.4,
+            features=["close_price"],
+            default_d=0.4,
         )
         out_b = fd2.transform(df_b)
 
@@ -324,13 +336,15 @@ class TestFractionalDifferentiatorTransform:
         df_eth = _make_random_walk_df(series="ETH/USDT", seed=1)
         df = pd.concat([df_btc, df_eth], ignore_index=True)
         fd = FractionalDifferentiator(
-            features=["close_price"], default_d=0.4,
+            features=["close_price"],
+            default_d=0.4,
         )
         out = fd.transform(df)
 
         # Cross-check: транформ только BTC отдельно даёт тот же результат
         fd2 = FractionalDifferentiator(
-            features=["close_price"], default_d=0.4,
+            features=["close_price"],
+            default_d=0.4,
         )
         out_btc_only = fd2.transform(df_btc)
         btc_slice = out[out["series"] == "BTC/USDT"]["fracdiff_close_price"]
@@ -353,7 +367,8 @@ class TestFractionalDifferentiatorTransform:
 
     def test_per_series_lookup_then_wildcard_then_default(self):
         fd = FractionalDifferentiator(
-            features=["close_price"], default_d=0.7,
+            features=["close_price"],
+            default_d=0.7,
         )
         fd.orders[("*", "close_price")] = 0.5
         fd.orders[("BTC/USDT", "close_price")] = 0.3
@@ -391,13 +406,18 @@ class TestFractionalDifferentiatorPersistence:
 
     def test_load_malformed_keys_ignored(self, tmp_path: Path):
         p = tmp_path / "malformed.json"
-        p.write_text(json.dumps({
-            "features": ["close_price"],
-            "orders": {
-                "BTC/USDT|close_price": 0.4,
-                "invalid_no_pipe_separator": 0.99,
-            },
-        }), encoding="utf-8")
+        p.write_text(
+            json.dumps(
+                {
+                    "features": ["close_price"],
+                    "orders": {
+                        "BTC/USDT|close_price": 0.4,
+                        "invalid_no_pipe_separator": 0.99,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         fd = FractionalDifferentiator.load(p)
         assert fd.orders == {("BTC/USDT", "close_price"): 0.4}
 
@@ -405,6 +425,7 @@ class TestFractionalDifferentiatorPersistence:
 # ──────────────────────────────────────────────────────────────────────
 # Cross-check with tsfracdiff (external library)
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestTsFracdiffCrossCheck:
     """
@@ -420,6 +441,7 @@ class TestTsFracdiffCrossCheck:
     или ADF-вызов, тест упадёт. И одновременно остаёмся независимы от
     конкретного выбора (significance/unitRootTest) tsfracdiff.
     """
+
     def test_our_ffd_passes_adf_on_random_walk(self):
         from statsmodels.tsa.stattools import adfuller
 
@@ -458,6 +480,7 @@ class TestTsFracdiffCrossCheck:
 # ──────────────────────────────────────────────────────────────────────
 # Integration with FeatureEngineer
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestFeatureEngineerIntegration:
     def test_create_fracdiff_features_adds_columns(self):
@@ -505,12 +528,14 @@ class TestFeatureEngineerIntegration:
         prices_a = 30_000 + rng.normal(0, 100, n_each).cumsum()
         prices_b = 1_000 + rng.normal(0, 5, n_each).cumsum()
         dates = pd.date_range("2024-01-01", periods=2 * n_each, freq="h", tz=UTC)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * (2 * n_each),
-            "date": dates,
-            "close_price": np.concatenate([prices_a, prices_b]),
-            "chunk_id": [0] * n_each + [1] * n_each,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * (2 * n_each),
+                "date": dates,
+                "close_price": np.concatenate([prices_a, prices_b]),
+                "chunk_id": [0] * n_each + [1] * n_each,
+            }
+        )
         out = fe.create_fracdiff_features(df)
         # Просто smoke: колонка существует, есть non-NaN значения в каждом chunk
         chunk0_nonnan = out.loc[out["chunk_id"] == 0, "fracdiff_close_price"].dropna()
@@ -525,16 +550,18 @@ class TestFeatureEngineerIntegration:
         n = 400
         rng = np.random.default_rng(7)
         prices = 30_000 + rng.normal(0, 100, n).cumsum()
-        df = pd.DataFrame({
-            "cryptocurrency": ["BTC/USDT"] * n,
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": prices,
-            "high_price": prices * 1.005,
-            "low_price": prices * 0.995,
-            "close_price": prices,
-            "volume": rng.uniform(100, 1000, n),
-        })
+        df = pd.DataFrame(
+            {
+                "cryptocurrency": ["BTC/USDT"] * n,
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": prices,
+                "high_price": prices * 1.005,
+                "low_price": prices * 0.995,
+                "close_price": prices,
+                "volume": rng.uniform(100, 1000, n),
+            }
+        )
         out = fe.engineer_features(df)
         # Phase 3.0 column должен присутствовать
         assert "fracdiff_close_price" in out.columns
@@ -546,6 +573,7 @@ class TestFeatureEngineerIntegration:
 # ──────────────────────────────────────────────────────────────────────
 # apply_fracdiff_to_df helper
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestApplyFracdiffToDf:
     def test_uses_loaded_orders(self, tmp_path: Path):
@@ -559,7 +587,10 @@ class TestApplyFracdiffToDf:
 
         df = _make_random_walk_df(n=400)
         out = apply_fracdiff_to_df(
-            df, features=["close_price"], orders_path=p, default_d=0.7,
+            df,
+            features=["close_price"],
+            orders_path=p,
+            default_d=0.7,
         )
         assert "fracdiff_close_price" in out.columns
         # smoke — non-NaN после warm-up
@@ -573,6 +604,9 @@ class TestApplyFracdiffToDf:
     def test_default_d_used_when_no_orders_path(self):
         df = _make_random_walk_df(n=300)
         out = apply_fracdiff_to_df(
-            df, features=["close_price"], orders_path=None, default_d=0.5,
+            df,
+            features=["close_price"],
+            orders_path=None,
+            default_d=0.5,
         )
         assert "fracdiff_close_price" in out.columns

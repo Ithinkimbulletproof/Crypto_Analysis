@@ -12,32 +12,25 @@
 полям). Сбор WallEvent из БД и врезка в live_monitor (skip-сигнал против
 spoof-давления) — слой 6.0. Активация — ENABLE_ADVERSARIAL_DETECTION.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from datetime import timedelta
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
+SPOOF_TTL_SEC = env_float("SPOOF_TTL_SEC", 10.0)
+SPOOF_MIN_SIZE_USD = env_float("SPOOF_MIN_SIZE_USD", 0.0)
+SPOOF_WINDOW_MIN = env_float("SPOOF_WINDOW_MIN", 15.0)
 
 
-SPOOF_TTL_SEC = _env_float("SPOOF_TTL_SEC", 10.0)
-SPOOF_MIN_SIZE_USD = _env_float("SPOOF_MIN_SIZE_USD", 0.0)
-SPOOF_WINDOW_MIN = _env_float("SPOOF_WINDOW_MIN", 15.0)
-
-
-def is_spoof(wall, ttl_sec: float = SPOOF_TTL_SEC,
-             min_size_usd: float = SPOOF_MIN_SIZE_USD) -> bool:
+def is_spoof(
+    wall, ttl_sec: float = SPOOF_TTL_SEC, min_size_usd: float = SPOOF_MIN_SIZE_USD
+) -> bool:
     """Стена = спуф, если она исчезла, не была исполнена и прожила < ttl_sec.
     Активная (disappeared_at is None) или исполненная стена — не спуф."""
     if getattr(wall, "disappeared_at", None) is None:
@@ -47,9 +40,7 @@ def is_spoof(wall, ttl_sec: float = SPOOF_TTL_SEC,
     duration = getattr(wall, "duration_sec", None)
     if duration is None or duration >= ttl_sec:
         return False
-    if min_size_usd > 0 and getattr(wall, "initial_size_usd", 0.0) < min_size_usd:
-        return False
-    return True
+    return not (min_size_usd > 0 and getattr(wall, "initial_size_usd", 0.0) < min_size_usd)
 
 
 def spoof_bias(wall) -> str:
@@ -65,9 +56,13 @@ def spoof_bias(wall) -> str:
     return "neutral"
 
 
-def recent_spoofs(walls, now, minutes: float = SPOOF_WINDOW_MIN,
-                  ttl_sec: float = SPOOF_TTL_SEC,
-                  min_size_usd: float = SPOOF_MIN_SIZE_USD) -> list:
+def recent_spoofs(
+    walls,
+    now,
+    minutes: float = SPOOF_WINDOW_MIN,
+    ttl_sec: float = SPOOF_TTL_SEC,
+    min_size_usd: float = SPOOF_MIN_SIZE_USD,
+) -> list:
     """Спуф-события, завершившиеся в окне [now − minutes, now]."""
     cutoff = now - timedelta(minutes=minutes)
     out = []
@@ -81,13 +76,16 @@ def recent_spoofs(walls, now, minutes: float = SPOOF_WINDOW_MIN,
     return out
 
 
-def spoof_pressure(walls, now, minutes: float = SPOOF_WINDOW_MIN,
-                   ttl_sec: float = SPOOF_TTL_SEC,
-                   min_size_usd: float = SPOOF_MIN_SIZE_USD) -> dict:
+def spoof_pressure(
+    walls,
+    now,
+    minutes: float = SPOOF_WINDOW_MIN,
+    ttl_sec: float = SPOOF_TTL_SEC,
+    min_size_usd: float = SPOOF_MIN_SIZE_USD,
+) -> dict:
     """Нетто spoof-давление в окне: счётчики bid/ask спуфов и итоговый bias
     (больше bid-спуфов → 'bearish', больше ask → 'bullish', поровну → 'neutral')."""
-    spoofs = recent_spoofs(walls, now, minutes=minutes, ttl_sec=ttl_sec,
-                           min_size_usd=min_size_usd)
+    spoofs = recent_spoofs(walls, now, minutes=minutes, ttl_sec=ttl_sec, min_size_usd=min_size_usd)
     bid = sum(1 for w in spoofs if str(getattr(w, "side", "")).strip().lower() == "bid")
     ask = sum(1 for w in spoofs if str(getattr(w, "side", "")).strip().lower() == "ask")
     if bid > ask:

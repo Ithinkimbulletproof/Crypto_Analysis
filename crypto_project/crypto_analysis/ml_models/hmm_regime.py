@@ -20,6 +20,10 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models.paths import MODEL_DIR
+from crypto_analysis.ml_models.seeding import SEED
+from crypto_analysis.symbols import to_underscore
+
 logger = logging.getLogger(__name__)
 
 # Количество скрытых состояний (3 = low/medium/high vol)
@@ -45,10 +49,12 @@ def _prepare_features(df: pd.DataFrame) -> np.ndarray:
     log_returns = np.log(close / close.shift(1))
     rolling_vol = log_returns.rolling(VOL_WINDOW, min_periods=1).std()
 
-    features = pd.DataFrame({
-        "log_return": log_returns,
-        "rolling_vol": rolling_vol,
-    }).dropna()
+    features = pd.DataFrame(
+        {
+            "log_return": log_returns,
+            "rolling_vol": rolling_vol,
+        }
+    ).dropna()
 
     return features.values
 
@@ -81,6 +87,7 @@ def fit_hmm(df: pd.DataFrame, n_states: int = N_STATES):
         Обученная модель GaussianHMM.
     """
     import warnings
+
     from hmmlearn.hmm import GaussianHMM
 
     X = _prepare_features(df)
@@ -91,7 +98,7 @@ def fit_hmm(df: pd.DataFrame, n_states: int = N_STATES):
         covariance_type="diag",
         n_iter=500,
         tol=1e-4,
-        random_state=42,
+        random_state=SEED,
         verbose=False,
     )
     with warnings.catch_warnings():
@@ -172,8 +179,7 @@ def predict_regime_features(model, df: pd.DataFrame) -> np.ndarray:
     onehot = np.zeros(N_STATES)
     onehot[state] = 1.0
 
-    features = np.concatenate([onehot, proba]).reshape(1, -1)
-    return features
+    return np.concatenate([onehot, proba]).reshape(1, -1)
 
 
 def predict_regime_features_bulk(model, df: pd.DataFrame) -> np.ndarray:
@@ -206,19 +212,19 @@ def predict_regime_features_bulk(model, df: pd.DataFrame) -> np.ndarray:
     return features
 
 
-def save_hmm(model, currency: str, horizon: str, model_dir: str = "models"):
+def save_hmm(model, currency: str, horizon: str, model_dir: str = MODEL_DIR):
     """Сохранить HMM модель."""
     os.makedirs(model_dir, exist_ok=True)
-    safe_currency = currency.replace("/", "_").replace("\\", "_")
+    safe_currency = to_underscore(currency)
     path = os.path.join(model_dir, f"hmm_{horizon}_{safe_currency}.pkl")
     joblib.dump(model, path)
     logger.info(f"[HMM] Модель сохранена: {path}")
     return path
 
 
-def load_hmm(currency: str, horizon: str, model_dir: str = "models"):
+def load_hmm(currency: str, horizon: str, model_dir: str = MODEL_DIR):
     """Загрузить HMM модель. Возвращает None если файл не найден."""
-    safe_currency = currency.replace("/", "_").replace("\\", "_")
+    safe_currency = to_underscore(currency)
     path = os.path.join(model_dir, f"hmm_{horizon}_{safe_currency}.pkl")
     if not os.path.exists(path):
         logger.debug(f"[HMM] Модель не найдена: {path}")

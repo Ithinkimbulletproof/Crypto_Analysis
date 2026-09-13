@@ -10,29 +10,66 @@ References:
 - Marcos Lopez de Prado, "Advances in Financial Machine Learning" (AFML)
 - FreqAI walk-forward + expiration + rollback pattern
 """
-import os
+
+import hashlib
 import json
 import logging
-import hashlib
+import os
 import time
-from copy import deepcopy
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import (
-    f1_score, precision_score, recall_score,
-    roc_auc_score, log_loss,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
 )
-from sklearn.utils.class_weight import compute_class_weight
+
+from crypto_analysis.ml_models.barrier_sim import max_holding_for
+from crypto_analysis.ml_models.paths import MODEL_DIR, WF_REPORTS_DIR
+from crypto_analysis.symbols import to_underscore
 
 logger = logging.getLogger(__name__)
+
+N_CLASSES = 3  # SHORT / HOLD / LONG
+MIN_TEST_FOLD_SIZE = 50
+
+# Global stacking на OOF
+STACK_EVAL_FRACTION = 0.20
+STACK_MIN_EVAL = 100
+STACK_MIN_FIT = 200
+
+
+def inner_stack_split(n_valid: int, purge_bars: int) -> dict:
+    """Границы inner-сплита для global stacking по OOF-предсказаниям.
+
+    Схема: ``[ STACK_FIT ] [ PURGE ] [ STACK_EVAL ]``. Purge между частями
+    защищает от label-leakage: path-aware таргет последних FIT-баров
+    «смотрит» на столько баров вперёд, сколько длится сделка, и без зазора
+    заглядывает в EVAL.
+
+    Отдельная функция, а не инлайн в ``WalkForwardTrainer.run``, потому что
+    это ровно тот инвариант, который проверяется тестом на утечку: тест
+    обязан считать границы ПРОДОВЫМ кодом, иначе он проверяет сам себя.
+    """
+    stack_eval_size = max(int(n_valid * STACK_EVAL_FRACTION), STACK_MIN_EVAL)
+    stack_fit_end = n_valid - stack_eval_size - purge_bars
+    stack_eval_start = stack_fit_end + purge_bars
+    return {
+        "stack_fit_end": stack_fit_end,
+        "stack_eval_start": stack_eval_start,
+        "stack_eval_size": stack_eval_size,
+        "purge": purge_bars,
+        "enough_data": stack_fit_end >= STACK_MIN_FIT,
+    }
 
 
 # ════════════════════════════════════════════════════════════════
 # 1. Purged Walk-Forward Splitter
 # ════════════════════════════════════════════════════════════════
+
 
 class PurgedWalkForwardSplit:
     """
@@ -59,7 +96,7 @@ class PurgedWalkForwardSplit:
     def __init__(
         self,
         n_folds: int = 5,
-        purge_bars: int = 36,
+        purge_bars: int = max_holding_for("24h"),
         embargo_pct: float = 0.02,
         min_train_size: int = 2000,
     ):
@@ -87,13 +124,17 @@ class PurgedWalkForwardSplit:
             )
 
         fold_test_size = test_total // self.n_folds
-        if fold_test_size < 50:
+        if fold_test_size < MIN_TEST_FOLD_SIZE:
             raise ValueError(
-                f"Test fold too small ({fold_test_size}). "
-                f"Reduce n_folds or provide more data."
+                f"Test fold too small ({fold_test_size}). Reduce n_folds or provide more data."
             )
 
         folds = []
+        # Бары embargo-зоны прошлых фолдов: их нельзя брать в train последующих
+        # фолдов (автокорреляция сразу после теста). Раньше embargo_end считался
+        # и не использовался — параметр embargo_pct документировался, логировался
+        # и НЕ ДЕЛАЛ НИЧЕГО.
+        embargoed: list[np.ndarray] = []
         for k in range(self.n_folds):
             train_end = self.min_train_size + k * fold_test_size
             test_start = train_end + self.purge_bars
@@ -111,7 +152,10 @@ class PurgedWalkForwardSplit:
             embargo_end = min(test_end + embargo_size, n_samples)
 
             train_idx = np.arange(0, train_end)
+            if embargoed:
+                train_idx = np.setdiff1d(train_idx, np.concatenate(embargoed), assume_unique=True)
             test_idx = np.arange(test_start, test_end)
+            embargoed.append(np.arange(test_end, embargo_end))
 
             if len(train_idx) < self.min_train_size:
                 continue
@@ -121,8 +165,14 @@ class PurgedWalkForwardSplit:
             logger.info(
                 "  Fold %d/%d: train [0..%d] (%d bars), "
                 "purge %d bars, test [%d..%d] (%d bars), embargo %d bars",
-                k + 1, self.n_folds, train_end - 1, len(train_idx),
-                self.purge_bars, test_start, test_end - 1, len(test_idx),
+                k + 1,
+                self.n_folds,
+                train_end - 1,
+                len(train_idx),
+                self.purge_bars,
+                test_start,
+                test_end - 1,
+                len(test_idx),
                 embargo_size,
             )
 
@@ -139,7 +189,7 @@ class PurgedWalkForwardSplit:
             f"PurgedWalkForwardSplit: {len(folds)} folds, "
             f"purge={self.purge_bars}, embargo={self.embargo_pct:.0%}",
             f"  Total samples: {n_samples}, "
-            f"test coverage: {total_test}/{n_samples} ({total_test/n_samples:.1%})",
+            f"test coverage: {total_test}/{n_samples} ({total_test / n_samples:.1%})",
         ]
         return "\n".join(lines)
 
@@ -147,6 +197,7 @@ class PurgedWalkForwardSplit:
 # ════════════════════════════════════════════════════════════════
 # 2. Walk-Forward Trainer
 # ════════════════════════════════════════════════════════════════
+
 
 class WalkForwardTrainer:
     """
@@ -184,34 +235,34 @@ class WalkForwardTrainer:
         self,
         X_all: pd.DataFrame,
         y_all: pd.Series,
-        sample_weights_all: Optional[np.ndarray] = None,
+        sample_weights_all: np.ndarray | None = None,
     ) -> dict:
         """
         Execute walk-forward validation across all folds.
 
         Returns dict with OOF metrics, per-fold results, CSCV probability.
         """
-        from crypto_analysis.ml_models.train_models import (
-            train_xgb, train_lgb, train_catboost,
-        )
-        from crypto_analysis.ml_models.hyperparams_tuner import (
-            remove_collinear_features,
-            remove_low_variance_features,
-            remove_unstable_features,
-        )
         from crypto_analysis.ml_models.advanced_stacking import AdvancedStacking
+        from crypto_analysis.ml_models.train_models import (
+            train_catboost,
+            train_lgb,
+            train_xgb,
+        )
 
         n_samples = len(X_all)
         n_classes = len(np.unique(y_all))
         folds = self.splitter.split(n_samples)
-        safe_currency = self.currency.replace("/", "_")
+        safe_currency = to_underscore(self.currency)
 
         logger.info(
             "=" * 60 + "\n"
             "  Walk-Forward Validation: %s (%s)\n"
-            "  %d folds, %d samples, %d classes\n" +
-            "=" * 60,
-            self.currency, self.horizon, len(folds), n_samples, n_classes,
+            "  %d folds, %d samples, %d classes\n" + "=" * 60,
+            self.currency,
+            self.horizon,
+            len(folds),
+            n_samples,
+            n_classes,
         )
 
         oof_base_preds = np.full((n_samples, n_classes * 3), np.nan)
@@ -238,21 +289,32 @@ class WalkForwardTrainer:
 
             logger.info(
                 "  Train: %d samples, Test: %d samples, Features: %d",
-                len(X_train), len(X_test), len(selected_cols),
+                len(X_train),
+                len(X_test),
+                len(selected_cols),
             )
 
             # --- Train base models ---
             try:
                 xgb_model = train_xgb(
-                    X_train, y_train, safe_currency, self.horizon,
+                    X_train,
+                    y_train,
+                    safe_currency,
+                    self.horizon,
                     sample_weight=sw_fold,
                 )
                 lgb_model = train_lgb(
-                    X_train, y_train, safe_currency, self.horizon,
+                    X_train,
+                    y_train,
+                    safe_currency,
+                    self.horizon,
                     sample_weight=sw_fold,
                 )
                 cat_model = train_catboost(
-                    X_train, y_train, safe_currency, self.horizon,
+                    X_train,
+                    y_train,
+                    safe_currency,
+                    self.horizon,
                     sample_weight=sw_fold,
                 )
             except Exception as e:
@@ -296,7 +358,9 @@ class WalkForwardTrainer:
             self.fold_results.append(fold_result)
             logger.info(
                 "  Fold %d result: F1=%.4f, time=%.1fs",
-                fold_idx + 1, fold_f1, elapsed,
+                fold_idx + 1,
+                fold_f1,
+                elapsed,
             )
 
         # --- Aggregate OOF metrics ---
@@ -308,9 +372,16 @@ class WalkForwardTrainer:
         self.oof_predictions = oof_base_preds[valid_mask]
         self.oof_labels = oof_labels[valid_mask]
 
-        oof_preds_class = np.argmax(self.oof_predictions[:, :3], axis=1)
+        # Предсказание ансамбля = soft-vote трёх базовых моделей. Раньше ВСЕ
+        # «OOF Metrics» (F1/precision/recall/ROC-AUC, по которым ValidationGate
+        # решает промоутить ли модель) считались по argmax первых трёх колонок,
+        # то есть по ОДНОМУ XGBoost, тогда как торгует и экономические метрики
+        # считает ансамбль — в одном методе жили два разных определения
+        # «предсказания ансамбля».
+        ens_proba = self._ensemble_proba(self.oof_predictions)
+        ens_class = np.argmax(ens_proba, axis=1)
 
-        metrics = self._compute_metrics(self.oof_labels, self.oof_predictions, oof_preds_class)
+        metrics = self._compute_metrics(self.oof_labels, ens_proba, ens_class)
 
         # --- Global stacking on OOF (Phase 1.2) ---
         # Inner purged temporal split по OOF base preds:
@@ -319,10 +390,10 @@ class WalkForwardTrainer:
         # Purge между ними защищает от label-leakage (path-aware target).
         purge_bars = self.splitter.purge_bars
         n_valid = len(self.oof_labels)
-        stack_eval_size = max(int(n_valid * 0.20), 100)
-        stack_fit_end = n_valid - stack_eval_size - purge_bars
+        inner = inner_stack_split(n_valid, purge_bars)
+        stack_fit_end = inner["stack_fit_end"]
 
-        if stack_fit_end >= 200 and len(np.unique(self.oof_labels[:stack_fit_end])) > 1:
+        if inner["enough_data"] and len(np.unique(self.oof_labels[:stack_fit_end])) > 1:
             try:
                 oof_preds_clean = np.nan_to_num(self.oof_predictions)
                 global_stacking = AdvancedStacking(purge_bars=purge_bars)
@@ -331,21 +402,26 @@ class WalkForwardTrainer:
                     self.oof_labels[:stack_fit_end],
                 )
 
-                stack_eval_start = stack_fit_end + purge_bars
+                stack_eval_start = inner["stack_eval_start"]
                 stack_eval_X = oof_preds_clean[stack_eval_start:]
                 stack_eval_y = self.oof_labels[stack_eval_start:]
                 stack_preds_class = global_stacking.predict(stack_eval_X)
 
                 stack_f1 = f1_score(
-                    stack_eval_y, stack_preds_class,
-                    average="weighted", zero_division=0,
+                    stack_eval_y,
+                    stack_preds_class,
+                    average="weighted",
+                    zero_division=0,
                 )
                 metrics["stacking_f1"] = float(stack_f1)
                 logger.info(
                     "  Stacking global F1 (OOF, purged inner split): %.4f "
                     "(fit n=%d, purge=%d, eval n=%d, meta=%s)",
-                    stack_f1, stack_fit_end, purge_bars,
-                    len(stack_eval_y), global_stacking.best_meta_name,
+                    stack_f1,
+                    stack_fit_end,
+                    purge_bars,
+                    len(stack_eval_y),
+                    global_stacking.best_meta_name,
                 )
             except Exception as e:
                 logger.warning("Global stacking on OOF failed: %s", e)
@@ -354,7 +430,9 @@ class WalkForwardTrainer:
             logger.warning(
                 "Недостаточно OOF для global stacking (fit_end=%d, n_valid=%d, "
                 "purge=%d). Пропускаем stacking metrics.",
-                stack_fit_end, n_valid, purge_bars,
+                stack_fit_end,
+                n_valid,
+                purge_bars,
             )
             metrics["stacking_f1"] = None
 
@@ -365,24 +443,23 @@ class WalkForwardTrainer:
             price_cols = ("close_price", "high_price", "low_price")
             if all(c in X_all.columns for c in price_cols):
                 from crypto_analysis.ml_models.oof_returns import oof_economic_metrics
+
                 valid_positions = np.where(valid_mask)[0]
-                if self.oof_predictions.shape[1] == 9:  # 3 base × 3 classes → soft-vote
-                    ens_class = np.argmax(
-                        self.oof_predictions.reshape(-1, 3, 3).mean(axis=1), axis=1)
-                else:
-                    ens_class = np.argmax(self.oof_predictions[:, :3], axis=1)
                 econ = oof_economic_metrics(
                     ens_class,
                     X_all["close_price"].values,
                     X_all["high_price"].values,
                     X_all["low_price"].values,
-                    self.horizon, entry_positions=valid_positions,
+                    self.horizon,
+                    entry_positions=valid_positions,
                 )
                 metrics.update(econ)
                 logger.info(
                     "  OOS economic: Sharpe=%.3f PF=%.3f PSR=%.3f trades=%d",
-                    econ["sharpe"], econ["profit_factor"],
-                    econ["deflated_sharpe"], econ["n_trades"],
+                    econ["sharpe"],
+                    econ["profit_factor"],
+                    econ["deflated_sharpe"],
+                    econ["n_trades"],
                 )
             else:
                 logger.info("  OOS economic metrics: пропущено (нет OHLC в X_all)")
@@ -396,60 +473,35 @@ class WalkForwardTrainer:
         logger.info(
             "\n" + "=" * 60 + "\n"
             "  Walk-Forward Results: %s (%s)\n"
-            "  OOF samples: %d | F1: %.4f\n" +
-            "=" * 60,
-            self.currency, self.horizon,
+            "  OOF samples: %d | F1: %.4f\n" + "=" * 60,
+            self.currency,
+            self.horizon,
             valid_mask.sum(),
             metrics.get("f1_weighted", 0),
         )
 
         return metrics
 
-    def _select_features(
-        self, X_train: pd.DataFrame, y_train: pd.Series
-    ) -> list[str]:
-        """Per-fold feature selection (same logic as train_models.py)."""
-        from crypto_analysis.ml_models.hyperparams_tuner import (
-            remove_collinear_features,
-            remove_low_variance_features,
-            remove_unstable_features,
-        )
+    def _select_features(self, X_train: pd.DataFrame, y_train: pd.Series) -> list[str]:
+        """Per-fold отбор фич — ТОТ ЖЕ, что применяется при обучении.
 
-        X_sel = X_train.copy()
-        X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-4)
-        X_sel = remove_collinear_features(X_sel, threshold=0.90, method='correlation')
+        Раньше здесь лежала копия блока из ``train_models`` со всеми магическими
+        числами, и копии успели разойтись: train в fallback-ветке дополнительно
+        обрезал до 150 фич, а walk-forward — нет. То есть WF валидировал не тот
+        отбор фич, который потом реально уезжал в продакшн.
+        """
+        from crypto_analysis.ml_models.train_models import select_features
 
-        if len(X_sel.columns) > 50:
-            X_sel = remove_unstable_features(
-                X_sel, y_train,
-                stability_threshold=0.30,
-                window_size=min(200, len(X_sel) // 4),
-            )
+        return select_features(X_train, y_train)
 
-        if len(X_sel.columns) > 80:
-            correlations = X_sel.apply(
-                lambda col: abs(col.corr(y_train))
-                if col.dtype in [np.float64, np.float32] else 0
-            ).fillna(0)
-            low_corr = correlations[correlations < 0.01].index.tolist()
-            if low_corr and len(X_sel.columns) - len(low_corr) > 30:
-                X_sel = X_sel.drop(columns=low_corr)
-
-        max_features = 150
-        if len(X_sel.columns) > max_features:
-            correlations = X_sel.apply(
-                lambda col: abs(col.corr(y_train))
-                if col.dtype in [np.float64, np.float32] else 0
-            ).fillna(0)
-            top = correlations.nlargest(max_features).index.tolist()
-            X_sel = X_sel[top]
-
-        if len(X_sel.columns) < 10:
-            X_sel = X_train.copy()
-            X_sel = remove_low_variance_features(X_sel, variance_threshold=1e-6)
-            X_sel = remove_collinear_features(X_sel, threshold=0.95, method='correlation')
-
-        return X_sel.columns.tolist()
+    @staticmethod
+    def _ensemble_proba(oof_predictions: np.ndarray, n_classes: int = N_CLASSES) -> np.ndarray:
+        """Soft-vote вероятности ансамбля из конкатенации ``xgb|lgb|cat``."""
+        n_cols = oof_predictions.shape[1]
+        if n_cols > n_classes and n_cols % n_classes == 0:
+            reshaped = oof_predictions.reshape(len(oof_predictions), -1, n_classes)
+            return np.nan_to_num(reshaped.mean(axis=1))
+        return np.nan_to_num(oof_predictions[:, :n_classes])
 
     @staticmethod
     def _compute_metrics(
@@ -461,19 +513,24 @@ class WalkForwardTrainer:
         classes = np.unique(y_true)
         metrics = {
             "f1_weighted": float(f1_score(y_true, y_pred, average="weighted", zero_division=0)),
-            "precision_weighted": float(precision_score(y_true, y_pred, average="weighted", zero_division=0)),
-            "recall_weighted": float(recall_score(y_true, y_pred, average="weighted", zero_division=0)),
+            "precision_weighted": float(
+                precision_score(y_true, y_pred, average="weighted", zero_division=0)
+            ),
+            "recall_weighted": float(
+                recall_score(y_true, y_pred, average="weighted", zero_division=0)
+            ),
         }
 
+        # probas сюда приходят уже усреднёнными по ансамблю (_ensemble_proba).
         try:
-            avg_proba = probas[:, :3]
             metrics["roc_auc_weighted"] = float(
-                roc_auc_score(y_true, avg_proba, multi_class="ovr", average="weighted", labels=classes)
+                roc_auc_score(y_true, probas, multi_class="ovr", average="weighted", labels=classes)
             )
-        except Exception:
+        except Exception as e:
+            logger.warning("ROC-AUC на OOF не посчитан: %s", e)
             metrics["roc_auc_weighted"] = None
 
-        for cls_val, cls_name in [(0, "SHORT"), (1, "HOLD"), (2, "LONG")]:
+        for cls_val, cls_name in ((0, "SHORT"), (1, "HOLD"), (2, "LONG")):
             mask = y_true == cls_val
             pred_mask = y_pred == cls_val
             if mask.sum() > 0 and pred_mask.sum() > 0:
@@ -496,6 +553,7 @@ class WalkForwardTrainer:
 # ════════════════════════════════════════════════════════════════
 # 3. Validation Gate (for auto-retrain)
 # ════════════════════════════════════════════════════════════════
+
 
 class ValidationGate:
     """
@@ -599,10 +657,11 @@ class ValidationGate:
 # 4. Model Versioning Helpers
 # ════════════════════════════════════════════════════════════════
 
+
 def compute_model_version(currency: str, horizon: str) -> str:
     """Compute a hash of current model files for version tracking."""
-    model_dir = "models"
-    safe_currency = currency.replace("/", "_")
+    model_dir = MODEL_DIR
+    safe_currency = to_underscore(currency)
     files = [
         f"xgb_{horizon}_{safe_currency}.pkl",
         f"lgb_{horizon}_{safe_currency}.pkl",
@@ -622,7 +681,7 @@ def save_wf_report(
     currency: str,
     horizon: str,
     metrics: dict,
-    gate_result: Optional[dict] = None,
+    gate_result: dict | None = None,
     model_type: str = "stacking",
     model_version_obj=None,
 ):
@@ -638,17 +697,17 @@ def save_wf_report(
         model_version_obj: опциональный Django-объект ModelVersion,
                            с которым связать отчёт (Фаза 1.1)
     """
-    report_dir = os.path.join("models", "wf_reports")
+    report_dir = WF_REPORTS_DIR
     os.makedirs(report_dir, exist_ok=True)
 
-    safe_currency = currency.replace("/", "_")
+    safe_currency = to_underscore(currency)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"wf_{safe_currency}_{horizon}_{ts}.json"
 
     report = {
         "currency": currency,
         "horizon": horizon,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "model_version": compute_model_version(currency, horizon),
         "model_type": model_type,
         **metrics,
@@ -680,7 +739,7 @@ def _persist_wf_result_to_db(
     horizon: str,
     model_type: str,
     metrics: dict,
-    gate_result: Optional[dict],
+    gate_result: dict | None,
     report_path: str,
     model_version_obj,
 ):
@@ -689,8 +748,9 @@ def _persist_wf_result_to_db(
     прерываем обучение (отчёт уже на диске — данные не потеряны).
     """
     try:
-        from crypto_analysis.models import WalkForwardResult
         from django.db import close_old_connections
+
+        from crypto_analysis.models import WalkForwardResult
 
         close_old_connections()
 
@@ -703,7 +763,7 @@ def _persist_wf_result_to_db(
             horizon=horizon,
             model_type=model_type,
             model_version=model_version_obj,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
             n_folds=metrics.get("n_folds"),
             train_size=metrics.get("train_size"),
             test_size=metrics.get("test_size") or metrics.get("oof_size"),
@@ -723,8 +783,11 @@ def _persist_wf_result_to_db(
             gate_reasons=gate_reasons,
             recommendation=recommendation,
             report_path=report_path,
-            raw_metrics={k: v for k, v in metrics.items()
-                         if isinstance(v, (int, float, str, bool, list, dict, type(None)))},
+            raw_metrics={
+                k: v
+                for k, v in metrics.items()
+                if isinstance(v, (int, float, str, bool, list, dict, type(None)))
+            },
         )
         logger.debug("WalkForwardResult persisted for %s %s", currency, horizon)
     except Exception as e:

@@ -18,6 +18,7 @@ Optional:
 
 Инварианты: look-ahead-safe + chunk-aware. No-op если нет fp_* колонок.
 """
+
 from __future__ import annotations
 
 import logging
@@ -25,31 +26,28 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import (
+    MIN_PERIODS_FRAC_DEFAULT as MIN_PERIODS_FRAC,
+)
+from crypto_analysis.ml_models._chunk_utils import chunk_zscore, group_cols
+
 logger = logging.getLogger(__name__)
 
 FUNDING_PERIODS_PER_YEAR = 3 * 365  # 3 выплаты/день
-ZWINDOW = 168                       # 7d
-MIN_PERIODS_FRAC = 1.0 / 3.0
-_EPS = 1e-12
+ZWINDOW = 168  # 7d
 
 PERP_BASIS_MANDATORY_COLUMNS = (
-    "basis_annualized", "basis_annualized_zscore", "funding_dispersion",
+    "basis_annualized",
+    "basis_annualized_zscore",
+    "funding_dispersion",
 )
 PERP_BASIS_OPTIONAL_COLUMNS = (
-    "funding_spread_bin_by", "funding_predicted_surprise", "perp_mark_basis",
+    "funding_spread_bin_by",
+    "funding_predicted_surprise",
+    "perp_mark_basis",
 )
-PERP_BASIS_FEATURE_COLUMNS = (
-    PERP_BASIS_MANDATORY_COLUMNS + PERP_BASIS_OPTIONAL_COLUMNS
-)
-
-
-def _group_cols(df: pd.DataFrame, series_col: str, chunk_col: str) -> list[str]:
-    cols: list[str] = []
-    if series_col in df.columns and df[series_col].nunique(dropna=False) > 1:
-        cols.append(series_col)
-    if chunk_col in df.columns:
-        cols.append(chunk_col)
-    return cols
+PERP_BASIS_FEATURE_COLUMNS = PERP_BASIS_MANDATORY_COLUMNS + PERP_BASIS_OPTIONAL_COLUMNS
 
 
 def add_perp_basis_features(
@@ -69,22 +67,10 @@ def add_perp_basis_features(
 
     out = df.copy()
     min_periods = max(2, int(zwindow * MIN_PERIODS_FRAC))
-    group_cols = _group_cols(out, series_col, chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     def _zscore(value: pd.Series) -> pd.Series:
-        res = pd.Series(np.nan, index=out.index)
-
-        def _apply(idx):
-            v = value.loc[idx]
-            m = v.rolling(zwindow, min_periods=min_periods).mean()
-            s = v.rolling(zwindow, min_periods=min_periods).std()
-            res.loc[idx] = (v - m) / s.where(s > _EPS, np.nan)
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply(g.index)
-        else:
-            _apply(out.index)
-        return res
+        return chunk_zscore(out, value, gcols, zwindow, min_periods)
 
     # ── basis (mandatory) ──────────────────────────────────────────────
     if "fp_funding_bybit" in out.columns:
@@ -100,20 +86,17 @@ def add_perp_basis_features(
 
     # ── optional ───────────────────────────────────────────────────────
     if "fp_funding_binance" in out.columns and "fp_funding_bybit" in out.columns:
-        out["funding_spread_bin_by"] = (
-            out["fp_funding_binance"].astype("float64")
-            - out["fp_funding_bybit"].astype("float64")
-        )
+        out["funding_spread_bin_by"] = out["fp_funding_binance"].astype("float64") - out[
+            "fp_funding_bybit"
+        ].astype("float64")
     if "fp_predicted_bybit" in out.columns and "fp_funding_bybit" in out.columns:
-        out["funding_predicted_surprise"] = (
-            out["fp_predicted_bybit"].astype("float64")
-            - out["fp_funding_bybit"].astype("float64")
-        )
+        out["funding_predicted_surprise"] = out["fp_predicted_bybit"].astype("float64") - out[
+            "fp_funding_bybit"
+        ].astype("float64")
     if "fp_mark_price" in out.columns and close_col in out.columns:
         mark = out["fp_mark_price"].astype("float64")
-        out["perp_mark_basis"] = (
-            (out[close_col].astype("float64") - mark)
-            / mark.where(mark.abs() > _EPS, np.nan)
+        out["perp_mark_basis"] = (out[close_col].astype("float64") - mark) / mark.where(
+            mark.abs() > _EPS, np.nan
         )
 
     return out

@@ -11,6 +11,7 @@
 пересекают границы chunk_id и series — non-24/7). No-op если cb_premium_bps нет
 (коллектор ещё не накопил) → блок не ломает пайплайн.
 """
+
 from __future__ import annotations
 
 import logging
@@ -18,13 +19,17 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import (
+    MIN_PERIODS_FRAC_DEFAULT as MIN_PERIODS_FRAC,
+)
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
+
 logger = logging.getLogger(__name__)
 
-ZWINDOW = 168                  # 7 дней при 1h-барах
+ZWINDOW = 168  # 7 дней при 1h-барах
 MA_SHORT = 4
 MA_LONG = 24
-MIN_PERIODS_FRAC = 1.0 / 3.0
-_EPS = 1e-9
 
 COINBASE_PREMIUM_FEATURE_COLUMNS = (
     "cb_premium_ma_4h",
@@ -33,15 +38,6 @@ COINBASE_PREMIUM_FEATURE_COLUMNS = (
     "cb_premium_streak",
     "cb_premium_sign_flip",
 )
-
-
-def _group_cols(df: pd.DataFrame, series_col: str, chunk_col: str) -> list[str]:
-    cols: list[str] = []
-    if series_col in df.columns and df[series_col].nunique(dropna=False) > 1:
-        cols.append(series_col)
-    if chunk_col in df.columns:
-        cols.append(chunk_col)
-    return cols
 
 
 def add_coinbase_premium_features(
@@ -61,7 +57,7 @@ def add_coinbase_premium_features(
     out = df.copy()
     prem = out[premium_col].astype("float64")
     min_periods = max(2, int(zwindow * MIN_PERIODS_FRAC))
-    group_cols = _group_cols(out, series_col, chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     ma4 = pd.Series(np.nan, index=out.index)
     ma24 = pd.Series(np.nan, index=out.index)
@@ -85,14 +81,10 @@ def add_coinbase_premium_features(
         streak.loc[idx] = (run * sign).to_numpy()
         # flip только при ВАЛИДНОМ предыдущем баре (не на первом баре группы).
         flip.loc[idx] = (
-            (sign != 0) & prev.notna() & (prev != 0) & (sign != prev)
-        ).astype(float).to_numpy()
+            ((sign != 0) & prev.notna() & (prev != 0) & (sign != prev)).astype(float).to_numpy()
+        )
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
     out["cb_premium_ma_4h"] = ma4
     out["cb_premium_ma_24h"] = ma24

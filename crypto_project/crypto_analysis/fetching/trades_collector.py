@@ -19,21 +19,16 @@ OHLCV, но не individual trades и не tick-level taker side. Чем ран�
 - Order flow imbalance (taker buy/sell ratio deviations)
 - True volume-weighted momentum (не искажённый manipulation-ботами)
 """
-import json
-import logging
-import threading
-import time
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 
-import websocket
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.fetching._ws_base import BYBIT_WS_PUBLIC, BaseWSCollector
 
 logger = logging.getLogger("trades_collector")
 
-BYBIT_WS_PUBLIC = "wss://stream.bybit.com/v5/public/linear"
-RECONNECT_DELAY_INITIAL = 5
-RECONNECT_DELAY_MAX = 120
 FLUSH_INTERVAL_SEC = 30  # периодический flush накопленных минутных агрегатов
 
 # Пороги классификации (USD)
@@ -42,7 +37,13 @@ RETAIL_THRESHOLD_USD = 1_000.0
 
 # Target dollar volume за 1 bar (индивидуально по символу, оценочные данные от активности Bybit).
 # При нехватке памяти можно увеличить пороги — но тогда меньше bars/day.
-DOLLAR_BAR_THRESHOLDS = {
+#
+# ВНИМАНИЕ: это LIVE-пороги, по которым в БД уже накоплены DollarBar. Offline-сборка
+# баров из TradeAggregate (preprocess/alternative_bars.DEFAULT_DOLLAR_THRESHOLDS_USD)
+# намеренно использует пороги на порядок крупнее — там бары строятся из минутных
+# агрегатов, а не из отдельных сделок. Ряды из этих двух источников несопоставимы
+# по масштабу; менять значения здесь можно только вместе с пересбором истории.
+LIVE_DOLLAR_BAR_THRESHOLDS_USD = {
     "BTCUSDT": 500_000.0,
     "ETHUSDT": 250_000.0,
     "SOLUSDT": 150_000.0,
@@ -65,7 +66,7 @@ DOLLAR_BAR_THRESHOLDS = {
     "SEIUSDT": 30_000.0,
     "JUPUSDT": 30_000.0,
 }
-DOLLAR_BAR_DEFAULT = 30_000.0  # для альткоинов по умолчанию
+LIVE_DOLLAR_BAR_DEFAULT_USD = 30_000.0  # для альткоинов по умолчанию
 
 
 def _minute_key(ts: datetime) -> datetime:
@@ -75,6 +76,7 @@ def _minute_key(ts: datetime) -> datetime:
 @dataclass
 class _MinuteAgg:
     """In-memory минутная агрегация сделок по одному символу."""
+
     symbol: str
     timestamp: datetime
 
@@ -129,6 +131,7 @@ class _MinuteAgg:
 @dataclass
 class _DollarBarBuilder:
     """In-memory сборщик dollar bar для одного символа."""
+
     symbol: str
     threshold_usd: float
 
@@ -201,40 +204,39 @@ class _DollarBarBuilder:
         return None
 
 
-class TradesCollector:
+class TradesCollector(BaseWSCollector):
     """WebSocket publicTrade.{symbol} → TradeAggregate + DollarBar."""
 
+    ws_url = BYBIT_WS_PUBLIC
+    log = logger
+    name = "TradesCollector"
+
     def __init__(self, symbols: list[str]):
+        super().__init__(flush_interval_sec=FLUSH_INTERVAL_SEC)
         self.symbols = symbols
         self._minute_aggs: dict[tuple[str, datetime], _MinuteAgg] = {}
         self._bar_builders: dict[str, _DollarBarBuilder] = {
             s: _DollarBarBuilder(
                 symbol=s,
-                threshold_usd=DOLLAR_BAR_THRESHOLDS.get(s, DOLLAR_BAR_DEFAULT),
+                threshold_usd=LIVE_DOLLAR_BAR_THRESHOLDS_USD.get(s, LIVE_DOLLAR_BAR_DEFAULT_USD),
             )
             for s in symbols
         }
         self._pending_bars: list[dict] = []
-        self._lock = threading.Lock()
-        self._running = False
-        self._ws: websocket.WebSocketApp | None = None
-        self._flush_thread: threading.Thread | None = None
-        self._reconnect_delay = RECONNECT_DELAY_INITIAL
-        self._stats = {"ws_messages": 0, "trades_processed": 0,
-                       "minute_aggs_saved": 0, "dollar_bars_saved": 0}
+        self._stats = {
+            "ws_messages": 0,
+            "trades_processed": 0,
+            "minute_aggs_saved": 0,
+            "dollar_bars_saved": 0,
+        }
 
-    def _on_open(self, ws):
-        topics = [f"publicTrade.{s}" for s in self.symbols]
-        ws.send(json.dumps({"op": "subscribe", "args": topics}))
-        logger.info("TradesCollector WS connected. Subscribed to %d topics.", len(topics))
-        self._reconnect_delay = RECONNECT_DELAY_INITIAL
+    def subscribe_payload(self) -> dict:
+        return {"op": "subscribe", "args": [f"publicTrade.{s}" for s in self.symbols]}
 
-    def _on_message(self, ws, raw_msg):
-        try:
-            msg = json.loads(raw_msg)
-        except json.JSONDecodeError:
-            return
+    def on_connected(self) -> None:
+        logger.info("TradesCollector WS connected. Subscribed to %d topics.", len(self.symbols))
 
+    def handle_message(self, msg: dict) -> None:
         if msg.get("op") == "subscribe":
             if not msg.get("success"):
                 logger.warning("TradesCollector subscribe failed: %s", msg)
@@ -255,8 +257,11 @@ class TradesCollector:
                     if not symbol or symbol not in self._bar_builders:
                         continue
                     ts_ms = item.get("T")
-                    ts = (datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc)
-                          if ts_ms else datetime.now(timezone.utc))
+                    ts = (
+                        datetime.fromtimestamp(int(ts_ms) / 1000, tz=UTC)
+                        if ts_ms
+                        else datetime.now(UTC)
+                    )
                     price = float(item.get("p", 0))
                     size_coins = float(item.get("v", 0))
                     side = item.get("S", "")
@@ -278,28 +283,21 @@ class TradesCollector:
                 except Exception:
                     logger.debug("Skip malformed trade item", exc_info=True)
 
-    def _on_error(self, ws, error):
-        logger.warning("TradesCollector WS error: %s", error)
+    def flush(self, final: bool = False):
+        """
+        Сохранить в БД: минутные агрегаты + готовые dollar bars.
 
-    def _on_close(self, ws, close_status_code, close_msg):
-        logger.info(
-            "TradesCollector WS closed (code=%s). Reconnecting in %ds…",
-            close_status_code, self._reconnect_delay,
-        )
-        if self._running:
-            time.sleep(self._reconnect_delay)
-            self._reconnect_delay = min(self._reconnect_delay * 2, RECONNECT_DELAY_MAX)
-            self._connect()
+        Обычный вызов берёт только закрытые минуты (текущая ещё пополняется),
+        при ``final=True`` (остановка коллектора) сохраняются все накопленные
+        бакеты, включая текущую минуту: иначе при каждом штатном рестарте
+        терялась последняя минута real-time данных, которую не добрать.
+        """
+        from crypto_analysis.models import DollarBar, TradeAggregate
 
-    def _flush(self):
-        """Сохранить в БД: минутные агрегаты (старше текущей минуты) + готовые dollar bars."""
-        from crypto_analysis.models import TradeAggregate, DollarBar
-        from django.db import close_old_connections
-
-        now_minute = _minute_key(datetime.now(timezone.utc))
+        now_minute = _minute_key(datetime.now(UTC))
 
         with self._lock:
-            ready_keys = [k for k in self._minute_aggs if k[1] < now_minute]
+            ready_keys = [k for k in self._minute_aggs if final or k[1] < now_minute]
             ready_aggs = [self._minute_aggs.pop(k) for k in ready_keys]
             ready_bars = self._pending_bars
             self._pending_bars = []
@@ -315,81 +313,50 @@ class TradesCollector:
                 denom = buy + sell
                 ratio = (buy / denom) if denom > 0 else 0.5
                 avg_trade = (a.total_volume_usd / a.num_trades) if a.num_trades else 0.0
-                objs.append(TradeAggregate(
-                    symbol=a.symbol,
-                    timestamp=a.timestamp,
-                    num_trades=a.num_trades,
-                    total_volume_usd=round(a.total_volume_usd, 2),
-                    taker_buy_volume_usd=round(buy, 2),
-                    taker_sell_volume_usd=round(sell, 2),
-                    taker_buy_ratio=round(ratio, 6),
-                    whale_volume_usd=round(a.whale_volume_usd, 2),
-                    whale_count=a.whale_count,
-                    retail_volume_usd=round(a.retail_volume_usd, 2),
-                    retail_count=a.retail_count,
-                    max_trade_usd=round(a.max_trade_usd, 2),
-                    avg_trade_usd=round(avg_trade, 2),
-                    price_open=a.price_open,
-                    price_high=a.price_high,
-                    price_low=a.price_low,
-                    price_close=a.price_close,
-                ))
-            try:
-                close_old_connections()
-                TradeAggregate.objects.bulk_create(objs, ignore_conflicts=True)
-                self._stats["minute_aggs_saved"] += len(objs)
-            except Exception:
-                logger.exception("Failed to save TradeAggregate batch")
+                objs.append(
+                    TradeAggregate(
+                        symbol=a.symbol,
+                        timestamp=a.timestamp,
+                        num_trades=a.num_trades,
+                        total_volume_usd=round(a.total_volume_usd, 2),
+                        taker_buy_volume_usd=round(buy, 2),
+                        taker_sell_volume_usd=round(sell, 2),
+                        taker_buy_ratio=round(ratio, 6),
+                        whale_volume_usd=round(a.whale_volume_usd, 2),
+                        whale_count=a.whale_count,
+                        retail_volume_usd=round(a.retail_volume_usd, 2),
+                        retail_count=a.retail_count,
+                        max_trade_usd=round(a.max_trade_usd, 2),
+                        avg_trade_usd=round(avg_trade, 2),
+                        price_open=a.price_open,
+                        price_high=a.price_high,
+                        price_low=a.price_low,
+                        price_close=a.price_close,
+                    )
+                )
+            self._stats["minute_aggs_saved"] += bulk_save_with_fallback(
+                TradeAggregate, objs, log=logger, label="TradeAggregate"
+            )
 
         if ready_bars:
-            objs = [DollarBar(**b) for b in ready_bars]
-            try:
-                close_old_connections()
-                DollarBar.objects.bulk_create(objs, ignore_conflicts=True)
-                self._stats["dollar_bars_saved"] += len(objs)
-            except Exception:
-                logger.exception("Failed to save DollarBar batch")
+            self._stats["dollar_bars_saved"] += bulk_save_with_fallback(
+                DollarBar, [DollarBar(**b) for b in ready_bars], log=logger, label="DollarBar"
+            )
 
         logger.info(
             "TradesCollector flushed: aggs=%d bars=%d (total_saved aggs=%d bars=%d, trades=%d)",
-            len(ready_aggs), len(ready_bars),
-            self._stats["minute_aggs_saved"], self._stats["dollar_bars_saved"],
+            len(ready_aggs),
+            len(ready_bars),
+            self._stats["minute_aggs_saved"],
+            self._stats["dollar_bars_saved"],
             self._stats["trades_processed"],
         )
 
-    def _flush_loop(self):
-        while self._running:
-            time.sleep(FLUSH_INTERVAL_SEC)
-            try:
-                self._flush()
-            except Exception:
-                logger.exception("TradesCollector flush error")
-
-    def _connect(self):
-        self._ws = websocket.WebSocketApp(
-            BYBIT_WS_PUBLIC,
-            on_open=self._on_open,
-            on_message=self._on_message,
-            on_error=self._on_error,
-            on_close=self._on_close,
-        )
-        self._ws.run_forever(ping_interval=20, ping_timeout=10)
-
     def start(self):
-        self._running = True
         logger.info("Starting TradesCollector for %d symbols.", len(self.symbols))
-        self._flush_thread = threading.Thread(target=self._flush_loop, daemon=True)
-        self._flush_thread.start()
-        self._connect()
+        super().start()
 
-    def stop(self):
-        self._running = False
-        if self._ws:
-            self._ws.close()
-        try:
-            self._flush()
-        except Exception:
-            pass
+    def log_stats(self):
         logger.info(
             "TradesCollector stopped. trades=%d aggs=%d bars=%d",
             self._stats["trades_processed"],

@@ -1,13 +1,17 @@
-import sys
-import joblib
 import logging
+import sys
 import warnings
+from io import StringIO
+
+import joblib
 import numpy as np
 import pandas as pd
-from io import StringIO
-from xgboost import XGBClassifier
-from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
+from lightgbm import LGBMClassifier
+from xgboost import XGBClassifier
+
+from crypto_analysis.ml_models.feature_freeze import NON_FEATURE_COLUMNS
+from crypto_analysis.ml_models.seeding import SEED
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
@@ -23,10 +27,12 @@ class DataTransformer:
 
     def fit(self, df):
         df = self._base_features(df.copy())
+        # Тот же список не-фич, что и в train_models/bar_sampling_ab: раньше
+        # здесь было своё усечённое перечисление из трёх колонок, и служебные
+        # chunk_id/has_gap попадали в набор трансформера.
+        excluded = NON_FEATURE_COLUMNS | {self._target_col()}
         self.feature_cols_ = [
-            col
-            for col in df.select_dtypes(include=[np.number]).columns
-            if col not in [self._target_col(), "close_price_1h", "close_price_24h", "target"]
+            col for col in df.select_dtypes(include=[np.number]).columns if col not in excluded
         ]
         if self.standardize:
             from sklearn import preprocessing
@@ -44,14 +50,14 @@ class DataTransformer:
         fill_map = {}
         for expected_col in self.feature_cols_:
             if expected_col not in df.columns:
-                if expected_col == 'dayofweek' and 'day_of_week' in df.columns:
-                    fill_map[expected_col] = df['day_of_week']
+                if expected_col == "dayofweek" and "day_of_week" in df.columns:
+                    fill_map[expected_col] = df["day_of_week"]
                     continue
-                if expected_col == 'day_of_week' and 'dayofweek' in df.columns:
-                    fill_map[expected_col] = df['dayofweek']
+                if expected_col == "day_of_week" and "dayofweek" in df.columns:
+                    fill_map[expected_col] = df["dayofweek"]
                     continue
-                if expected_col == 'news_hour_numeric' and 'hour' in df.columns:
-                    fill_map[expected_col] = df['hour']
+                if expected_col == "news_hour_numeric" and "hour" in df.columns:
+                    fill_map[expected_col] = df["hour"]
                     continue
                 missing.append(expected_col)
 
@@ -126,8 +132,8 @@ def train_model_on_fold(X_train, y_train, model_type, params):
             sys.stderr = original_stderr
     elif model_type == "catboost":
         cat_params = params.copy()
-        if 'n_estimators' in cat_params:
-            cat_params['iterations'] = cat_params.pop('n_estimators')
+        if "n_estimators" in cat_params:
+            cat_params["iterations"] = cat_params.pop("n_estimators")
         model = CatBoostClassifier(**cat_params, verbose=0)
         try:
             model.fit(X_train, y_train)
@@ -154,9 +160,9 @@ def train_model_on_fold(X_train, y_train, model_type, params):
         # liblinear multiclass deprecated (error в sklearn 1.8) → явный OneVsRest
         # (тот же результат, future-proof, n_jobs распараллеливает 3 бинарных фита).
         from sklearn.linear_model import LogisticRegression
-        from sklearn.preprocessing import StandardScaler
-        from sklearn.pipeline import Pipeline
         from sklearn.multiclass import OneVsRestClassifier
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
 
         penalty = params.get("penalty", "l2")
         common = {
@@ -164,7 +170,7 @@ def train_model_on_fold(X_train, y_train, model_type, params):
             "max_iter": int(params.get("max_iter", 300)),
             "tol": 5e-3,
             "class_weight": "balanced",
-            "random_state": int(params.get("random_state", 42)),
+            "random_state": int(params.get("random_state", SEED)),
         }
         if penalty == "l1":
             clf = OneVsRestClassifier(

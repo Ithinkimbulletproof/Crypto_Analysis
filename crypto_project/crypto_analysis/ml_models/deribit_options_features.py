@@ -12,6 +12,7 @@ realized annualized vol (из close). IV−RV — известный ортог�
 Инварианты: look-ahead-safe (trailing) + chunk-aware (z-score/diff не пересекают
 chunk_id/series). No-op если нет ни одной implied-колонки.
 """
+
 from __future__ import annotations
 
 import logging
@@ -19,13 +20,21 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import (
+    MIN_PERIODS_FRAC_DEFAULT as MIN_PERIODS_FRAC,
+)
+from crypto_analysis.ml_models._chunk_utils import (
+    apply_per_group,
+    chunk_zscore,
+    group_cols,
+)
+
 logger = logging.getLogger(__name__)
 
-ZWINDOW = 168                  # 7d для z-score
-REALIZED_WINDOW = 720          # 30d realized vol (под 30d DVOL)
+ZWINDOW = 168  # 7d для z-score
+REALIZED_WINDOW = 720  # 30d realized vol (под 30d DVOL)
 ANNUALIZATION = float(np.sqrt(24 * 365))  # hourly → annualized
-MIN_PERIODS_FRAC = 1.0 / 3.0
-_EPS = 1e-9
 
 DERIBIT_FEATURE_COLUMNS = (
     "dvol_zscore",
@@ -34,15 +43,6 @@ DERIBIT_FEATURE_COLUMNS = (
     "skew_25d_zscore",
     "pc_oi_ratio_zscore",
 )
-
-
-def _group_cols(df: pd.DataFrame, series_col: str, chunk_col: str) -> list[str]:
-    cols: list[str] = []
-    if series_col in df.columns and df[series_col].nunique(dropna=False) > 1:
-        cols.append(series_col)
-    if chunk_col in df.columns:
-        cols.append(chunk_col)
-    return cols
 
 
 def add_deribit_options_features(
@@ -66,23 +66,10 @@ def add_deribit_options_features(
     out = df.copy()
     min_periods = max(2, int(zwindow * MIN_PERIODS_FRAC))
     rv_min_periods = max(24, int(realized_window * MIN_PERIODS_FRAC))
-    group_cols = _group_cols(out, series_col, chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     def _zscore(series: pd.Series) -> pd.Series:
-        res = pd.Series(np.nan, index=out.index)
-
-        def _apply(idx):
-            v = series.loc[idx]
-            m = v.rolling(zwindow, min_periods=min_periods).mean()
-            s = v.rolling(zwindow, min_periods=min_periods).std()
-            res.loc[idx] = (v - m) / s.where(s > _EPS, np.nan)
-
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply(g.index)
-        else:
-            _apply(out.index)
-        return res
+        return chunk_zscore(out, series, gcols, zwindow, min_periods)
 
     # ── DVOL ───────────────────────────────────────────────────────────
     if dvol_col in out.columns:
@@ -100,15 +87,12 @@ def add_deribit_options_features(
                 logret = lp.diff()
                 realized = (
                     logret.rolling(realized_window, min_periods=rv_min_periods).std()
-                    * ANNUALIZATION * 100.0
+                    * ANNUALIZATION
+                    * 100.0
                 )
                 vrp.loc[idx] = (dvol.loc[idx] - realized).to_numpy()
 
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply_dvol(g.index)
-        else:
-            _apply_dvol(out.index)
+        apply_per_group(out, gcols, _apply_dvol)
 
         out["dvol_change_24h"] = chg
         if has_close:

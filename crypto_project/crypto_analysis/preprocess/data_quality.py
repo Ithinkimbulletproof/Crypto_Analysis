@@ -29,29 +29,28 @@ blocks_training). Вышестоящий код проверяет `compute_qual
     TS) может быть обнаружена в разных запусках с разным severity.
     Вместо дедупликации — фильтр `within_last(hours=1)`.
 """
+
 from __future__ import annotations
 
 import logging
-import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Iterable
+from datetime import UTC, datetime, timedelta
 
-import numpy as np
 import pandas as pd
 
 logger = logging.getLogger("data_quality")
 
 
-GAP_TOLERANCE_MULTIPLIER     = 1.5
-OUTLIER_IQR_MULTIPLIER       = 3.0
-OUTLIER_ZSCORE_THRESHOLD     = 6.0
+GAP_TOLERANCE_MULTIPLIER = 1.5
+OUTLIER_IQR_MULTIPLIER = 3.0
+OUTLIER_ZSCORE_THRESHOLD = 6.0
 CROSS_EXCHANGE_TOLERANCE_PCT = 0.001
 MIN_QUALITY_SCORE_FOR_RETRAIN = 0.90
-ROLLING_WINDOW_DAYS          = 30
-MAX_STALE_MINUTES_DEFAULT    = 15
+ROLLING_WINDOW_DAYS = 30
+MAX_STALE_MINUTES_DEFAULT = 15
 
-WASH_RATIO_WARNING  = 2.0
+WASH_RATIO_WARNING = 2.0
 WASH_RATIO_CRITICAL = 5.0
 WASH_ANOMALY_EXCHANGES_WARNING = 3
 
@@ -59,9 +58,9 @@ WASH_ANOMALY_EXCHANGES_WARNING = 3
 @dataclass
 class ValidationResult:
     source_table: str
-    symbol:       str = ""
-    n_checked:    int = 0
-    events:       list[dict] = field(default_factory=list)
+    symbol: str = ""
+    n_checked: int = 0
+    events: list[dict] = field(default_factory=list)
 
     @property
     def critical_count(self) -> int:
@@ -77,10 +76,9 @@ class ValidationResult:
         if self.n_checked == 0:
             return 1.0
         critical_weight = 3.0
-        warning_weight  = 1.0
+        warning_weight = 1.0
         penalty = (
-            self.critical_count * critical_weight
-            + self.warning_count * warning_weight
+            self.critical_count * critical_weight + self.warning_count * warning_weight
         ) / max(self.n_checked, 1)
         return max(0.0, 1.0 - penalty)
 
@@ -100,14 +98,14 @@ class DataQualityValidator:
     def __init__(
         self,
         gap_tolerance_multiplier: float = GAP_TOLERANCE_MULTIPLIER,
-        outlier_iqr_multiplier:   float = OUTLIER_IQR_MULTIPLIER,
+        outlier_iqr_multiplier: float = OUTLIER_IQR_MULTIPLIER,
         outlier_zscore_threshold: float = OUTLIER_ZSCORE_THRESHOLD,
         cross_exchange_tolerance_pct: float = CROSS_EXCHANGE_TOLERANCE_PCT,
     ):
-        self.gap_mult       = gap_tolerance_multiplier
-        self.iqr_mult       = outlier_iqr_multiplier
-        self.z_thresh       = outlier_zscore_threshold
-        self.cross_tol_pct  = cross_exchange_tolerance_pct
+        self.gap_mult = gap_tolerance_multiplier
+        self.iqr_mult = outlier_iqr_multiplier
+        self.z_thresh = outlier_zscore_threshold
+        self.cross_tol_pct = cross_exchange_tolerance_pct
 
     def validate_ohlcv(
         self,
@@ -129,25 +127,43 @@ class DataQualityValidator:
         ts = pd.to_datetime(df[time_col], utc=True)
 
         if ts.dt.tz is None:
-            res.events.append(self._event(
-                "timestamp_tz_naive", "critical", symbol, source_table,
-                ts.iloc[0], {"count": len(ts)},
-            ))
+            res.events.append(
+                self._event(
+                    "timestamp_tz_naive",
+                    "critical",
+                    symbol,
+                    source_table,
+                    ts.iloc[0],
+                    {"count": len(ts)},
+                )
+            )
 
         dup_mask = ts.duplicated(keep=False)
         if dup_mask.any():
             for t in ts[dup_mask].unique()[:50]:
-                res.events.append(self._event(
-                    "timestamp_duplicate", "warning", symbol, source_table,
-                    t, {"duplicates": int(dup_mask.sum())},
-                ))
+                res.events.append(
+                    self._event(
+                        "timestamp_duplicate",
+                        "warning",
+                        symbol,
+                        source_table,
+                        t,
+                        {"duplicates": int(dup_mask.sum())},
+                    )
+                )
 
         non_mono = (ts.diff().dt.total_seconds() < 0).sum()
         if non_mono > 0:
-            res.events.append(self._event(
-                "timestamp_non_monotonic", "critical", symbol, source_table,
-                ts.iloc[0], {"non_monotonic_count": int(non_mono)},
-            ))
+            res.events.append(
+                self._event(
+                    "timestamp_non_monotonic",
+                    "critical",
+                    symbol,
+                    source_table,
+                    ts.iloc[0],
+                    {"non_monotonic_count": int(non_mono)},
+                )
+            )
 
         expected_sec = interval_min * 60
         deltas = ts.diff().dt.total_seconds().dropna()
@@ -158,31 +174,51 @@ class DataQualityValidator:
                 gap_seconds = float(deltas.loc[idx])
                 gap_minutes = gap_seconds / 60.0
                 severity = (
-                    "info"    if gap_minutes <= 30
-                    else "warning" if gap_minutes <= 6 * 60
+                    "info"
+                    if gap_minutes <= 30
+                    else "warning"
+                    if gap_minutes <= 6 * 60
                     else "critical"
                 )
-                res.events.append(self._event(
-                    "gap", severity, symbol, source_table, ts.loc[idx],
-                    {
-                        "expected_min": interval_min,
-                        "actual_min":   round(gap_minutes, 2),
-                        "missing_bars": max(0, int(gap_minutes / interval_min) - 1),
-                    },
-                ))
+                res.events.append(
+                    self._event(
+                        "gap",
+                        severity,
+                        symbol,
+                        source_table,
+                        ts.loc[idx],
+                        {
+                            "expected_min": interval_min,
+                            "actual_min": round(gap_minutes, 2),
+                            "missing_bars": max(0, int(gap_minutes / interval_min) - 1),
+                        },
+                    )
+                )
 
         if price_col in df.columns and len(df) >= 100:
-            res.events.extend(self._detect_outliers(
-                df, price_col, symbol, source_table, time_col,
-                event_type="outlier_price",
-            ))
+            res.events.extend(
+                self._detect_outliers(
+                    df,
+                    price_col,
+                    symbol,
+                    source_table,
+                    time_col,
+                    event_type="outlier_price",
+                )
+            )
 
         if volume_col in df.columns and len(df) >= 100:
-            res.events.extend(self._detect_outliers(
-                df, volume_col, symbol, source_table, time_col,
-                event_type="outlier_volume",
-                skip_zero=True,
-            ))
+            res.events.extend(
+                self._detect_outliers(
+                    df,
+                    volume_col,
+                    symbol,
+                    source_table,
+                    time_col,
+                    event_type="outlier_volume",
+                    skip_zero=True,
+                )
+            )
 
         return res
 
@@ -226,27 +262,33 @@ class DataQualityValidator:
                 continue
             severity = "critical" if abs(z_score) > self.z_thresh * 1.5 else "warning"
             ts = pd.to_datetime(df.loc[idx, time_col], utc=True)
-            events.append(self._event(
-                event_type, severity, symbol, source_table, ts,
-                {
-                    "value":    round(val, 8),
-                    "z_score":  round(float(z_score), 3),
-                    "iqr_low":  round(float(lo), 8),
-                    "iqr_high": round(float(hi), 8),
-                },
-            ))
+            events.append(
+                self._event(
+                    event_type,
+                    severity,
+                    symbol,
+                    source_table,
+                    ts,
+                    {
+                        "value": round(val, 8),
+                        "z_score": round(float(z_score), 3),
+                        "iqr_low": round(float(lo), 8),
+                        "iqr_high": round(float(hi), 8),
+                    },
+                )
+            )
             if len(events) >= 100:
                 break
         return events
 
     def cross_exchange_check(
         self,
-        df_primary:   pd.DataFrame,
+        df_primary: pd.DataFrame,
         df_secondary: pd.DataFrame,
         symbol: str,
-        primary_name:   str = "bybit",
+        primary_name: str = "bybit",
         secondary_name: str = "binance",
-        time_col:  str = "date",
+        time_col: str = "date",
         price_col: str = "close_price",
         source_table: str = "MarketData",
     ) -> ValidationResult:
@@ -271,17 +313,22 @@ class DataQualityValidator:
             for idx in drift_indices[:50]:
                 pct = float(diff_pct.loc[idx])
                 severity = "warning" if pct < self.cross_tol_pct * 5 else "critical"
-                res.events.append(self._event(
-                    "cross_exchange_drift", severity, symbol, source_table,
-                    merged.loc[idx, time_col],
-                    {
-                        "exchange_primary":   primary_name,
-                        "exchange_secondary": secondary_name,
-                        "price_primary":   float(merged.loc[idx, f"{price_col}_p"]),
-                        "price_secondary": float(merged.loc[idx, f"{price_col}_s"]),
-                        "diff_pct":        round(pct * 100, 4),
-                    },
-                ))
+                res.events.append(
+                    self._event(
+                        "cross_exchange_drift",
+                        severity,
+                        symbol,
+                        source_table,
+                        merged.loc[idx, time_col],
+                        {
+                            "exchange_primary": primary_name,
+                            "exchange_secondary": secondary_name,
+                            "price_primary": float(merged.loc[idx, f"{price_col}_p"]),
+                            "price_secondary": float(merged.loc[idx, f"{price_col}_s"]),
+                            "diff_pct": round(pct * 100, 4),
+                        },
+                    )
+                )
         return res
 
     def check_stale(
@@ -292,30 +339,39 @@ class DataQualityValidator:
         symbol: str = "",
     ) -> ValidationResult:
         res = ValidationResult(source_table=source_table, symbol=symbol, n_checked=1)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if latest_timestamp is None:
-            res.events.append(self._event(
-                "stale_data", "critical", symbol, source_table, now,
-                {"reason": "no rows in table", "max_stale_min": max_stale_minutes},
-            ))
+            res.events.append(
+                self._event(
+                    "stale_data",
+                    "critical",
+                    symbol,
+                    source_table,
+                    now,
+                    {"reason": "no rows in table", "max_stale_min": max_stale_minutes},
+                )
+            )
             return res
 
         if latest_timestamp.tzinfo is None:
-            latest_timestamp = latest_timestamp.replace(tzinfo=timezone.utc)
+            latest_timestamp = latest_timestamp.replace(tzinfo=UTC)
         stale_min = (now - latest_timestamp).total_seconds() / 60.0
         if stale_min > max_stale_minutes:
-            severity = (
-                "warning"  if stale_min <= max_stale_minutes * 4
-                else "critical"
+            severity = "warning" if stale_min <= max_stale_minutes * 4 else "critical"
+            res.events.append(
+                self._event(
+                    "stale_data",
+                    severity,
+                    symbol,
+                    source_table,
+                    latest_timestamp,
+                    {
+                        "stale_minutes": round(stale_min, 1),
+                        "max_stale_min": max_stale_minutes,
+                        "latest_detected": latest_timestamp.isoformat(),
+                    },
+                )
             )
-            res.events.append(self._event(
-                "stale_data", severity, symbol, source_table, latest_timestamp,
-                {
-                    "stale_minutes":   round(stale_min, 1),
-                    "max_stale_min":   max_stale_minutes,
-                    "latest_detected": latest_timestamp.isoformat(),
-                },
-            ))
         return res
 
     def validate_wash_volume(
@@ -337,16 +393,22 @@ class DataQualityValidator:
         from crypto_analysis.models import CoinGeckoAdjustedVolume
 
         res = ValidationResult(source_table=source_table, symbol=symbol)
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).date()
+        cutoff = (datetime.now(UTC) - timedelta(days=lookback_days)).date()
 
         qs = CoinGeckoAdjustedVolume.objects.filter(date__gte=cutoff)
         if symbol:
             qs = qs.filter(symbol=symbol)
 
-        rows = list(qs.values(
-            "symbol", "date", "wash_ratio",
-            "anomaly_exchange_count", "volume_raw_usd", "volume_adjusted_usd",
-        ))
+        rows = list(
+            qs.values(
+                "symbol",
+                "date",
+                "wash_ratio",
+                "anomaly_exchange_count",
+                "volume_raw_usd",
+                "volume_adjusted_usd",
+            )
+        )
         res.n_checked = len(rows)
         if not rows:
             return res
@@ -356,7 +418,9 @@ class DataQualityValidator:
             anom = r.get("anomaly_exchange_count") or 0
             sym = r.get("symbol", "")
             ts = datetime.combine(
-                r["date"], datetime.min.time(), tzinfo=timezone.utc,
+                r["date"],
+                datetime.min.time(),
+                tzinfo=UTC,
             )
 
             if ratio is not None:
@@ -367,42 +431,58 @@ class DataQualityValidator:
                 else:
                     severity = None
                 if severity:
-                    res.events.append(self._event(
-                        "wash_volume_suspect", severity, sym, source_table, ts,
-                        {
-                            "wash_ratio": round(float(ratio), 3),
-                            "volume_raw_usd":      r.get("volume_raw_usd"),
-                            "volume_adjusted_usd": r.get("volume_adjusted_usd"),
-                            "anomaly_exchanges": int(anom),
-                        },
-                    ))
+                    res.events.append(
+                        self._event(
+                            "wash_volume_suspect",
+                            severity,
+                            sym,
+                            source_table,
+                            ts,
+                            {
+                                "wash_ratio": round(float(ratio), 3),
+                                "volume_raw_usd": r.get("volume_raw_usd"),
+                                "volume_adjusted_usd": r.get("volume_adjusted_usd"),
+                                "anomaly_exchanges": int(anom),
+                            },
+                        )
+                    )
 
             if anom >= WASH_ANOMALY_EXCHANGES_WARNING and ratio is None:
-                res.events.append(self._event(
-                    "wash_volume_suspect", "warning", sym, source_table, ts,
-                    {
-                        "anomaly_exchanges": int(anom),
-                        "note": "high anomaly count, ratio unknown",
-                    },
-                ))
+                res.events.append(
+                    self._event(
+                        "wash_volume_suspect",
+                        "warning",
+                        sym,
+                        source_table,
+                        ts,
+                        {
+                            "anomaly_exchanges": int(anom),
+                            "note": "high anomaly count, ratio unknown",
+                        },
+                    )
+                )
         return res
 
     @staticmethod
     def _event(
-        event_type: str, severity: str, symbol: str, source_table: str,
-        ts, details: dict,
+        event_type: str,
+        severity: str,
+        symbol: str,
+        source_table: str,
+        ts,
+        details: dict,
     ) -> dict:
         if not isinstance(ts, datetime):
             ts = pd.to_datetime(ts, utc=True).to_pydatetime()
         if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
+            ts = ts.replace(tzinfo=UTC)
         return {
-            "event_type":   event_type,
-            "severity":     severity,
-            "symbol":       symbol,
+            "event_type": event_type,
+            "severity": severity,
+            "symbol": symbol,
             "source_table": source_table,
-            "timestamp":    ts,
-            "details":      details,
+            "timestamp": ts,
+            "details": details,
             "blocks_training": severity == "critical",
         }
 
@@ -424,9 +504,9 @@ class DataQualityValidator:
         и то же событие. Severity в ключе — на случай, когда повторный
         прогон поднял severity с warning до critical (расширение окна).
         """
-        from crypto_analysis.models import DataQualityEvent
         from django.db import close_old_connections
-        from django.db.models import Q
+
+        from crypto_analysis.models import DataQualityEvent
 
         if isinstance(results, ValidationResult):
             results = [results]
@@ -445,29 +525,28 @@ class DataQualityValidator:
         ts_values = [e["timestamp"] for e in all_events]
         ts_min, ts_max = min(ts_values), max(ts_values)
         existing = set(
-            DataQualityEvent.objects
-            .filter(timestamp__gte=ts_min - timedelta(days=1),
-                    timestamp__lte=ts_max + timedelta(days=1))
-            .values_list("event_type", "source_table", "symbol",
-                         "timestamp", "severity")
+            DataQualityEvent.objects.filter(
+                timestamp__gte=ts_min - timedelta(days=1), timestamp__lte=ts_max + timedelta(days=1)
+            ).values_list("event_type", "source_table", "symbol", "timestamp", "severity")
         )
 
         new_objs: list = []
         for e in all_events:
-            key = (e["event_type"], e["source_table"], e["symbol"],
-                   e["timestamp"], e["severity"])
+            key = (e["event_type"], e["source_table"], e["symbol"], e["timestamp"], e["severity"])
             if key in existing:
                 continue
             existing.add(key)
-            new_objs.append(DataQualityEvent(
-                event_type   = e["event_type"],
-                severity     = e["severity"],
-                symbol       = e["symbol"],
-                source_table = e["source_table"],
-                timestamp    = e["timestamp"],
-                details      = e["details"],
-                blocks_training = e["blocks_training"],
-            ))
+            new_objs.append(
+                DataQualityEvent(
+                    event_type=e["event_type"],
+                    severity=e["severity"],
+                    symbol=e["symbol"],
+                    source_table=e["source_table"],
+                    timestamp=e["timestamp"],
+                    details=e["details"],
+                    blocks_training=e["blocks_training"],
+                )
+            )
 
         if not new_objs:
             return 0
@@ -489,7 +568,7 @@ def compute_quality_score(
     """
     from crypto_analysis.models import DataQualityEvent
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    cutoff = datetime.now(UTC) - timedelta(days=lookback_days)
     qs = DataQualityEvent.objects.filter(detected_at__gte=cutoff)
     if symbol:
         qs = qs.filter(symbol=symbol)
@@ -521,7 +600,7 @@ def is_retrain_allowed(
     """
     from crypto_analysis.models import DataQualityEvent
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    cutoff = datetime.now(UTC) - timedelta(days=lookback_days)
     blocking = DataQualityEvent.objects.filter(
         detected_at__gte=cutoff,
         blocks_training=True,

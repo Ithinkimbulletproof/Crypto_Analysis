@@ -13,6 +13,7 @@ Deflated Sharpe этого не ловит (он про число испыта�
 `summarize_seed_stability` — чистый агрегатор (тестируется без обучения).
 `cv_loss_for_config` — реальная оценка (гоняет модель; запускать post-tune).
 """
+
 from __future__ import annotations
 
 import logging
@@ -36,20 +37,41 @@ def augment_params(model_type: str, params: dict, seed: int) -> dict:
     p["random_state"] = seed
     base = model_type.split("_")[0]
     if base == "xgb":
-        p.update({"tree_method": "hist", "device": "cuda",
-                  "objective": "multi:softprob", "eval_metric": "mlogloss",
-                  "num_class": 3})
+        p.update(
+            {
+                "tree_method": "hist",
+                "device": "cuda",
+                "objective": "multi:softprob",
+                "eval_metric": "mlogloss",
+                "num_class": 3,
+            }
+        )
     elif base == "lgb":
-        p.update({"device": "gpu", "objective": "multiclass", "num_class": 3,
-                  "metric": "multi_logloss", "verbosity": -1, "is_unbalance": True})
+        p.update(
+            {
+                "device": "gpu",
+                "objective": "multiclass",
+                "num_class": 3,
+                "metric": "multi_logloss",
+                "verbosity": -1,
+                "is_unbalance": True,
+            }
+        )
     elif base == "catboost":
-        p.update({"task_type": "GPU", "devices": "0",
-                  "loss_function": "MultiClass", "eval_metric": "MultiClass"})
+        p.update(
+            {
+                "task_type": "GPU",
+                "devices": "0",
+                "loss_function": "MultiClass",
+                "eval_metric": "MultiClass",
+            }
+        )
     return p
 
 
-def cv_loss_for_config(model_type: str, params: dict, X, y, *,
-                       n_splits: int = 5, seed: int = 42) -> float:
+def cv_loss_for_config(
+    model_type: str, params: dict, X, y, *, n_splits: int = 5, seed: int = 42
+) -> float:
     """Средний CV log_loss конфига при заданном сиде (как objective)."""
     from crypto_analysis.ml_models.tree_models import train_model_on_fold
 
@@ -81,15 +103,13 @@ def summarize_seed_stability(loss_by_config, labels=None) -> dict:
 
     stats = []
     for i, losses in enumerate(loss_by_config):
-        arr = np.asarray([x for x in losses if x is not None and np.isfinite(x)],
-                         dtype=float)
+        arr = np.asarray([x for x in losses if x is not None and np.isfinite(x)], dtype=float)
         if arr.size == 0:
             mean, std = float("inf"), float("nan")
         else:
             mean = float(arr.mean())
             std = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
-        stats.append({"id": labels[i], "mean": mean, "std": std,
-                      "losses": [float(x) for x in arr]})
+        stats.append({"id": labels[i], "mean": mean, "std": std, "losses": [float(x) for x in arr]})
 
     stats.sort(key=lambda s: s["mean"])
     for rank, s in enumerate(stats):
@@ -97,9 +117,14 @@ def summarize_seed_stability(loss_by_config, labels=None) -> dict:
 
     best = stats[0]
     if n < 2:
-        return {"verdict": "single", "configs": stats, "best_id": best["id"],
-                "gap": None, "best_std": best["std"],
-                "note": "один конфиг — сравнивать не с чем; смотри seed-std"}
+        return {
+            "verdict": "single",
+            "configs": stats,
+            "best_id": best["id"],
+            "gap": None,
+            "best_std": best["std"],
+            "note": "один конфиг — сравнивать не с чем; смотри seed-std",
+        }
 
     gap = stats[1]["mean"] - best["mean"]
     best_std = best["std"]
@@ -110,25 +135,28 @@ def summarize_seed_stability(loss_by_config, labels=None) -> dict:
         "best_id": best["id"],
         "gap": float(gap),
         "best_std": float(best_std),
-        "note": ("Разрыв до 2-го конфига больше seed-разброса лучшего → выбор устойчив."
-                 if robust else
-                 "Seed-разброс лучшего ≥ разрыва до 2-го → ранжирование топа = шум "
-                 "перебора; не доверять единственному 'лучшему' trial."),
+        "note": (
+            "Разрыв до 2-го конфига больше seed-разброса лучшего → выбор устойчив."
+            if robust
+            else "Seed-разброс лучшего ≥ разрыва до 2-го → ранжирование топа = шум "
+            "перебора; не доверять единственному 'лучшему' trial."
+        ),
     }
 
 
-def run_seed_stability(model_type: str, param_sets, X, y, *,
-                       seeds=DEFAULT_SEEDS, n_splits: int = 5,
-                       labels=None) -> dict:
+def run_seed_stability(
+    model_type: str, param_sets, X, y, *, seeds=DEFAULT_SEEDS, n_splits: int = 5, labels=None
+) -> dict:
     """Оркестрация: гоняет каждый config по всем сидам, затем summarize."""
     loss_by_config = []
     for params in param_sets:
         row = []
         for seed in seeds:
             try:
-                row.append(cv_loss_for_config(
-                    model_type, params, X, y, n_splits=n_splits, seed=seed))
-            except Exception as exc:  # noqa: BLE001
+                row.append(
+                    cv_loss_for_config(model_type, params, X, y, n_splits=n_splits, seed=seed)
+                )
+            except Exception as exc:
                 logger.warning("seed=%s упал: %s", seed, exc)
                 row.append(float("nan"))
         loss_by_config.append(row)

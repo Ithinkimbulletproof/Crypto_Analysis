@@ -1,5 +1,5 @@
 """
-Phase 3.5 — Meta-Labeling (López de Prado) + Kelly sizing.
+Meta-Labeling (López de Prado) + Kelly sizing.
 
 Покрываем:
 * triple_barrier_labels: TP-first→1, SL-first→0, timeout→0, SHORT-сторона,
@@ -8,6 +8,7 @@ Phase 3.5 — Meta-Labeling (López de Prado) + Kelly sizing.
   should_take threshold, классы 0/1
 * Kelly: формула, отрицательный edge→0, fractional, clamp max/min
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -32,38 +33,68 @@ class TestTripleBarrier:
         low = np.array([100.0, 100, 100, 100, 100])
         atr = np.full(5, 2.0)
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=4, tp_max=0.08,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=4,
+            tp_max=0.08,
         )
         assert labels[0] == 1
 
     def test_long_sl_hit_first(self):
         close = np.array([100.0, 100, 100, 100, 100])
         high = np.array([100.0, 100, 100, 100, 100])
-        low = np.array([100.0, 95, 100, 100, 100])     # бар 1 пробивает SL
+        low = np.array([100.0, 95, 100, 100, 100])  # бар 1 пробивает SL
         atr = np.full(5, 2.0)
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=4,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=4,
         )
         assert labels[0] == 0
 
     def test_timeout_is_zero(self):
         close, high, low, atr = _flat_series(6)
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=3,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=3,
         )
         assert labels[0] == 0
 
     def test_short_tp_hit_first(self):
         close = np.array([100.0, 100, 100, 100])
         high = np.array([100.0, 100, 100, 100])
-        low = np.array([100.0, 90, 100, 100])          # цена падает → SHORT TP
+        low = np.array([100.0, 90, 100, 100])  # цена падает → SHORT TP
         atr = np.full(4, 2.0)
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["SHORT"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=3, tp_max=0.08,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["SHORT"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=3,
+            tp_max=0.08,
         )
         assert labels[0] == 1
 
@@ -74,8 +105,15 @@ class TestTripleBarrier:
         low = np.array([100.0, 95, 100])
         atr = np.full(3, 2.0)
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=2,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=2,
         )
         assert labels[0] == 0
 
@@ -83,27 +121,43 @@ class TestTripleBarrier:
         close, high, low, _ = _flat_series(4)
         atr = np.array([0.0, 0.0, 0.0, 0.0])
         labels = triple_barrier_labels(
-            close, high, low, atr, [0], ["LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=3,
+            close,
+            high,
+            low,
+            atr,
+            [0],
+            ["LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=3,
         )
         assert labels[0] == 0
 
     def test_length_mismatch_raises(self):
         close, high, low, atr = _flat_series(4)
         with pytest.raises(ValueError):
-            triple_barrier_labels(close, high, low, atr, [0, 1], ["LONG"],
-                                  tp_mult=2.0, sl_mult=2.0, max_hold=2)
+            triple_barrier_labels(
+                close, high, low, atr, [0, 1], ["LONG"], tp_mult=2.0, sl_mult=2.0, max_hold=2
+            )
 
     def test_multiple_signals(self):
         close = np.array([100.0] * 10)
         high = np.array([100.0] * 10)
         low = np.array([100.0] * 10)
         high[3] = 120  # сигнал 2 (idx=2) TP
-        low[6] = 80    # сигнал 5 (idx=5) SL
+        low[6] = 80  # сигнал 5 (idx=5) SL
         atr = np.full(10, 2.0)
         labels = triple_barrier_labels(
-            close, high, low, atr, [2, 5], ["LONG", "LONG"],
-            tp_mult=2.0, sl_mult=2.0, max_hold=3, tp_max=0.08,
+            close,
+            high,
+            low,
+            atr,
+            [2, 5],
+            ["LONG", "LONG"],
+            tp_mult=2.0,
+            sl_mult=2.0,
+            max_hold=3,
+            tp_max=0.08,
         )
         assert labels[0] == 1
         assert labels[1] == 0
@@ -155,8 +209,9 @@ class TestMetaLabeler:
         high = np.array([100.0, 100, 120, 100])
         low = np.array([100.0, 100, 100, 100])
         atr = np.full(4, 2.0)
-        labels = ml.build_meta_targets(close, high, low, atr, [0], ["LONG"],
-                                       tp_mult=2.0, sl_mult=2.0, max_hold=3)
+        labels = ml.build_meta_targets(
+            close, high, low, atr, [0], ["LONG"], tp_mult=2.0, sl_mult=2.0, max_hold=3
+        )
         assert labels[0] == 1
 
     def test_unfitted_predict_is_fallback(self):

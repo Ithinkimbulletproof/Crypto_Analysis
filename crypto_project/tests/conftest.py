@@ -1,11 +1,25 @@
 """
 Глобальные фикстуры для pytest.
 
-* `seed_numpy` — фиксирует numpy RNG на каждую test-function, чтобы
-  тесты со сгенерированными OHLCV / labels были детерминированными.
+`seed_numpy` — страховка от случайного глобального ``np.random`` в тестах:
+почти весь набор детерминирован сам по себе (локальный
+``np.random.default_rng(seed)``), и эта фикстура нужна только для мест, где
+кто-то по инерции взял глобальный генератор. Полагаться на неё как на
+источник детерминизма нельзя — глобальный seed ломается при параллельном
+прогоне и переупорядочивании тестов.
+
+`isolate_wf_reports` уводит отчёты walk-forward во временный каталог: тесты
+реестра моделей гоняют настоящий `retrain_currency`, а он вызывает
+`save_wf_report`, и без изоляции каждый прогон оставлял json в рабочем
+`crypto_project/models/wf_reports/`.
+
+Общие фабрики синтетических кадров живут в `tests.factories` — они нужны
+как обычные функции (внутри parametrize, в модульных хелперах), поэтому
+сделаны не фикстурами.
 """
-import os
+
 import random
+
 import numpy as np
 import pytest
 
@@ -17,18 +31,13 @@ def seed_numpy():
     yield
 
 
-@pytest.fixture(scope="session")
-def models_dir_override(tmp_path_factory):
-    """
-    Перенаправляем MODEL_DIR из auto_retrain на изолированную папку,
-    чтобы тесты не трогали реальные `models/` в workspace.
-    """
-    tmp = tmp_path_factory.mktemp("models_dir")
-    (tmp / "backup").mkdir(exist_ok=True)
-    original = os.environ.get("MODEL_DIR_TEST_OVERRIDE")
-    os.environ["MODEL_DIR_TEST_OVERRIDE"] = str(tmp)
-    yield str(tmp)
-    if original is None:
-        os.environ.pop("MODEL_DIR_TEST_OVERRIDE", None)
-    else:
-        os.environ["MODEL_DIR_TEST_OVERRIDE"] = original
+@pytest.fixture(scope="session", autouse=True)
+def isolate_wf_reports(tmp_path_factory):
+    """Отчёты walk-forward пишутся во временный каталог, а не в рабочий."""
+    from crypto_analysis.ml_models import walk_forward
+
+    target = tmp_path_factory.mktemp("wf_reports")
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(walk_forward, "WF_REPORTS_DIR", str(target))
+    yield target
+    patcher.undo()

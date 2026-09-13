@@ -13,6 +13,7 @@
 
 Рекомендация владельца (D3): это ОТДЕЛЬНЫЙ от общего перебора Optuna-стади.
 """
+
 from __future__ import annotations
 
 import logging
@@ -22,13 +23,15 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 
-from crypto_analysis.trading.grid_trading import DEFAULT_GRID_PARAMS, GridParams
-from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
-from crypto_analysis.ml_models.walk_forward import PurgedWalkForwardSplit
 from crypto_analysis.ml_models.deflated_sharpe import (
     deflated_sharpe_ratio,
     sharpe_from_returns,
 )
+from crypto_analysis.ml_models.walk_forward import PurgedWalkForwardSplit
+from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+from crypto_analysis.trading.grid_trading import DEFAULT_GRID_PARAMS, GridParams
+from crypto_analysis.trading.strategy_config import ADX_WINDOW
+from crypto_analysis.trading.strategy_utils import compute_adx_series
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +139,9 @@ def build_hmm_state_series(
     (грид «в боковике», тюним чистую механику; faithful только с обученным HMM)."""
     try:
         from crypto_analysis.ml_models.hmm_regime import (
-            load_hmm, predict_regime_features_bulk, N_STATES,
+            N_STATES,
+            load_hmm,
+            predict_regime_features_bulk,
         )
     except Exception as e:  # pragma: no cover
         logger.warning("[GRID-TUNE] импорт HMM не удался: %s → state=0", e)
@@ -147,7 +152,8 @@ def build_hmm_state_series(
         logger.warning(
             "[GRID-TUNE] HMM не найден для %s (%s) — hmm_state=0; "
             "результат faithful по режиму только с обученным HMM",
-            currency, horizon,
+            currency,
+            horizon,
         )
         return pd.DataFrame({"hmm_state": np.zeros(len(history), dtype=int)})
     feats = predict_regime_features_bulk(model, history)
@@ -155,18 +161,15 @@ def build_hmm_state_series(
     return pd.DataFrame({"hmm_state": states})
 
 
-def build_adx_series(history: pd.DataFrame, window: int = 14) -> pd.Series:
-    """ADX по всей истории (для фильтра грида). NaN-ряд при сбое ta."""
-    try:
-        import ta
-        adx = ta.trend.ADXIndicator(
-            history["high_price"], history["low_price"], history["close_price"],
-            window=window,
-        ).adx()
-        return adx
-    except Exception as e:  # pragma: no cover
-        logger.debug("[GRID-TUNE] ADX расчёт не удался: %s", e)
-        return pd.Series([np.nan] * len(history), index=history.index)
+def build_adx_series(history: pd.DataFrame, window: int = ADX_WINDOW) -> pd.Series:
+    """ADX по всей истории (для фильтра грида). NaN-ряд при сбое ta.
+
+    Тонкая обёртка над strategy_utils.compute_adx_series — единственной
+    реализацией ADX в пакете: тюнер обязан видеть тот же ряд, что live-грид.
+    Окно по умолчанию — ADX_WINDOW из strategy_config (то же, что передаёт
+    grid_trading): литерал 14 в двух местах разъехался бы при первой правке.
+    """
+    return compute_adx_series(history, window=window)
 
 
 # ════════════════════════════════════════════════════════════════
@@ -203,19 +206,26 @@ def tune_grid(
 
     n = len(history)
     splitter = PurgedWalkForwardSplit(
-        n_folds=n_folds, purge_bars=purge_bars,
-        embargo_pct=embargo_pct, min_train_size=min_train_size,
+        n_folds=n_folds,
+        purge_bars=purge_bars,
+        embargo_pct=embargo_pct,
+        min_train_size=min_train_size,
     )
     folds = splitter.split(n)  # ValueError при недостатке данных — наверх
 
-    trial_sharpes: list[float] = []   # OOS-цель каждого trial (для DSR)
+    trial_sharpes: list[float] = []  # OOS-цель каждого trial (для DSR)
     block_matrix: list[np.ndarray] = []  # вектор блок-Sharpe каждого trial (для PBO)
 
     def objective(trial) -> float:
         params = sample_grid_params(trial)
         res = simulate_grid_on_history(
-            history, signals_df, adx_series, currency,
-            signal_pairs=None, collect_trades=False, params=params,
+            history,
+            signals_df,
+            adx_series,
+            currency,
+            signal_pairs=None,
+            collect_trades=False,
+            params=params,
             slippage_frac=slippage_frac,
         )
         bar_returns = np.asarray(res.bar_returns, dtype=float)
@@ -230,8 +240,10 @@ def tune_grid(
 
     sampler = optuna.samplers.TPESampler(seed=seed)
     study = optuna.create_study(
-        direction="maximize", sampler=sampler,
-        study_name=study_name, storage=storage,
+        direction="maximize",
+        sampler=sampler,
+        study_name=study_name,
+        storage=storage,
         load_if_exists=bool(storage),
     )
     study.optimize(objective, n_trials=n_trials)
@@ -240,8 +252,13 @@ def tune_grid(
 
     # OOS-доходности лучшего конфига для DSR (concat по тест-фолдам).
     best_res = simulate_grid_on_history(
-        history, signals_df, adx_series, currency,
-        signal_pairs=None, collect_trades=False, params=best_params,
+        history,
+        signals_df,
+        adx_series,
+        currency,
+        signal_pairs=None,
+        collect_trades=False,
+        params=best_params,
         slippage_frac=slippage_frac,
     )
     best_bar = np.asarray(best_res.bar_returns, dtype=float)
@@ -261,10 +278,12 @@ def tune_grid(
 
     logger.info(
         "[GRID-TUNE] %s: best OOS Sharpe=%.4f, DSR=%s, PBO=%s, trials=%d, trades(best)=%d",
-        currency, study.best_value,
+        currency,
+        study.best_value,
         f"{dsr:.3f}" if np.isfinite(dsr) else "n/a",
         f"{pbo:.3f}" if np.isfinite(pbo) else "n/a",
-        len(study.trials), best_res.trade_count,
+        len(study.trials),
+        best_res.trade_count,
     )
 
     return {

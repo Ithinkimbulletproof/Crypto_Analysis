@@ -8,28 +8,38 @@
 Знак: положительная ставка означает, что лонги платят шортам. Значит для
 длинной ноги это издержка, для короткой — доход, и в стратегии, где шортятся
 высоковолатильные монеты, ноги частично компенсируют друг друга.
+
+Вход:  data/universe/perp_calendar.parquet (check_shortability).
+Выход: data/costs/funding.parquet (его читает evaluate_net_alpha).
+Код возврата 1, если ничего не загрузилось или доля отказов архива превысила
+допуск: недостача начислений занижает самую крупную статью издержек.
 """
+
 import io
 import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binance_archive import _list_prefix
+from .common import DATA_DIR, failures_within_tolerance
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 PERP = DATA_DIR / "universe" / "perp_calendar.parquet"
 OUT = DATA_DIR / "costs" / "funding.parquet"
 DOWNLOAD = "https://data.binance.vision/data/futures/um/monthly/fundingRate"
 
 WORKERS = 32
 COLUMNS = ["calc_time", "funding_interval_hours", "last_funding_rate"]
+
+# Как часто печатать прогресс: файлов тут десятки тысяч.
+PROGRESS_EVERY = 2000
+
+# Неделя удержания в днях. Начисления идут каждые 8 часов, но в parquet они
+# уже свёрнуты в дневную сумму, поэтому множитель именно дневной.
+DAYS_PER_WEEK = 7
 
 _local = threading.local()
 
@@ -38,70 +48,92 @@ def session() -> requests.Session:
     existing = getattr(_local, "s", None)
     if existing is None:
         existing = requests.Session()
-        existing.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4,
-                                               max_retries=3))
+        existing.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=3))
         _local.s = existing
     return existing
 
 
-def fetch(task: tuple[str, str]) -> pd.DataFrame:
+def fetch(task: tuple[str, str]) -> tuple[pd.DataFrame, bool]:
+    """Месячный файл ставок плюс признак, удалось ли его получить.
+
+    404 — законный ответ: у перпа есть месяцы klines без отдельного файла
+    фондирования. Всё остальное (сетевая ошибка, 5xx, битый архив) — отказ, и
+    считать его «начислений не было» нельзя: это занизило бы самую крупную
+    статью издержек.
+    """
     symbol, month = task
     url = f"{DOWNLOAD}/{symbol}/{symbol}-fundingRate-{month}.zip"
     try:
         resp = session().get(url, timeout=120)
-    except Exception:
-        return pd.DataFrame()
-    if resp.status_code != 200:
-        return pd.DataFrame()
+        if resp.status_code == 404:
+            return pd.DataFrame(), True
+        if resp.status_code != 200:
+            return pd.DataFrame(), False
 
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        raw = zf.read(zf.namelist()[0])
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            raw = zf.read(zf.namelist()[0])
+    except Exception:
+        return pd.DataFrame(), False
 
     head = raw.split(b"\n", 1)[0].lower()
     header = 0 if head.startswith(b"calc_time") else None
-    frame = pd.read_csv(io.BytesIO(raw), header=header,
-                        names=COLUMNS if header is None else None)
+    frame = pd.read_csv(io.BytesIO(raw), header=header, names=COLUMNS if header is None else None)
     if frame.empty:
-        return frame
+        return frame, True
     frame["symbol"] = symbol
-    return frame[["symbol", "calc_time", "last_funding_rate"]]
+    return frame[["symbol", "calc_time", "last_funding_rate"]], True
 
 
 def main() -> int:
     perp = pd.read_parquet(PERP)
     tasks = list(perp[["symbol", "month"]].itertuples(index=False, name=None))
-    print(f"файлов к загрузке: {len(tasks):,} по {perp.symbol.nunique()} перпам",
-          flush=True)
+    print(f"файлов к загрузке: {len(tasks):,} по {perp.symbol.nunique()} перпам", flush=True)
 
     frames = []
     done = 0
+    failed = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for frame in pool.map(fetch, tasks):
+        for frame, ok in pool.map(fetch, tasks):
             done += 1
-            if done % 2000 == 0:
+            if done % PROGRESS_EVERY == 0:
                 print(f"  {done:,}/{len(tasks):,}", flush=True)
-            if not frame.empty:
+            if not ok:
+                failed += 1
+            elif not frame.empty:
                 frames.append(frame)
 
     if not frames:
         print("ничего не загрузилось")
         return 1
 
+    if not failures_within_tolerance("архив фондирования", failed, len(tasks)):
+        print("СТОП: ряд начислений получился бы неполным, файл не записан")
+        return 1
+
     funding = pd.concat(frames, ignore_index=True)
     funding["date"] = pd.to_datetime(funding["calc_time"], unit="ms", utc=True).dt.floor("D")
     funding = funding.rename(columns={"last_funding_rate": "rate"})
 
-    daily = (funding.groupby(["symbol", "date"], as_index=False)["rate"]
-             .sum().rename(columns={"rate": "funding_daily"}))
+    daily = (
+        funding.groupby(["symbol", "date"], as_index=False)["rate"]
+        .sum()
+        .rename(columns={"rate": "funding_daily"})
+    )
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     daily.to_parquet(OUT, index=False)
 
-    print(f"\nначислений: {len(funding):,}, символов: {funding.symbol.nunique()}, "
-          f"{funding.date.min():%Y-%m-%d} .. {funding.date.max():%Y-%m-%d}")
-    print(f"дневная ставка: медиана {daily.funding_daily.median():.5%}, "
-          f"среднее {daily.funding_daily.mean():.5%}")
-    print(f"в неделю (x7): медиана {daily.funding_daily.median() * 7:.4%}")
+    print(
+        f"\nначислений: {len(funding):,}, символов: {funding.symbol.nunique()}, "
+        f"{funding.date.min():%Y-%m-%d} .. {funding.date.max():%Y-%m-%d}"
+    )
+    print(
+        f"дневная ставка: медиана {daily.funding_daily.median():.5%}, "
+        f"среднее {daily.funding_daily.mean():.5%}"
+    )
+    print(
+        f"в неделю (x{DAYS_PER_WEEK}): медиана {daily.funding_daily.median() * DAYS_PER_WEEK:.4%}"
+    )
     return 0
 
 

@@ -29,25 +29,28 @@ Phase 2.2 part B+C — funding-aware SL/TP and confidence adjusters.
 NB: `funding_rate` — decimal (0.0001 = 0.01% per 8h cycle), как в
 DerivativesData / FundingRatePrecise.
 """
+
 from __future__ import annotations
 
-from typing import Iterable, Optional, Union
+from collections.abc import Iterable
 
 import numpy as np
 
 from crypto_analysis.trading.strategy_config import (
     FUNDING_CARRY_BOOST_ENABLED,
+    FUNDING_INTERVAL_HOURS,
 )
 
-ScalarOrArray = Union[float, int, Iterable[float]]
+ScalarOrArray = float | int | Iterable[float]
 
 _LONG_TOKENS = frozenset({"long", "buy", "1", "+1", "bull"})
 _SHORT_TOKENS = frozenset({"short", "sell", "-1", "bear"})
 
 DEFAULT_EXTREME_THRESHOLD = 0.0001  # 0.01% per 8h funding cycle
-DEFAULT_FUNDING_INTERVAL_HOURS = 8
+# Интервал начисления funding — параметр биржи, живёт в strategy_config.
+DEFAULT_FUNDING_INTERVAL_HOURS = FUNDING_INTERVAL_HOURS
 
-CROWDED_PENALTY = 0.85   # crowded same-side: confidence × 0.85
+CROWDED_PENALTY = 0.85  # crowded same-side: confidence × 0.85
 COUNTER_TREND_BOOST = 1.10  # contrarian-side, only at VIP 3+ / rebate
 NEUTRAL = 1.0  # default contrarian behavior at VIP 0
 
@@ -124,7 +127,9 @@ def adjust_tp_for_funding(
     """
     direction = _normalize_direction(signal_direction)
     cost = expected_funding_cost(
-        funding_rate, holding_bars, funding_interval_hours,
+        funding_rate,
+        holding_bars,
+        funding_interval_hours,
     )
     if direction == "long":
         return float(tp_pct + cost)
@@ -136,7 +141,7 @@ def funding_confidence_modifier(
     funding_rate: float,
     signal_direction: str,
     extreme_threshold: float = DEFAULT_EXTREME_THRESHOLD,
-    carry_boost_enabled: Optional[bool] = None,
+    carry_boost_enabled: bool | None = None,
 ) -> float:
     """
     Возвращает множитель уверенности модели при текущем funding.
@@ -171,15 +176,11 @@ def funding_confidence_modifier(
         raise ValueError("extreme_threshold must be > 0")
     direction = _normalize_direction(signal_direction)
 
-    if funding_rate is None or (
-        isinstance(funding_rate, float) and np.isnan(funding_rate)
-    ):
+    if funding_rate is None or (isinstance(funding_rate, float) and np.isnan(funding_rate)):
         return NEUTRAL
 
     boost_enabled = (
-        FUNDING_CARRY_BOOST_ENABLED
-        if carry_boost_enabled is None
-        else bool(carry_boost_enabled)
+        FUNDING_CARRY_BOOST_ENABLED if carry_boost_enabled is None else bool(carry_boost_enabled)
     )
 
     contrarian_mult = COUNTER_TREND_BOOST if boost_enabled else NEUTRAL

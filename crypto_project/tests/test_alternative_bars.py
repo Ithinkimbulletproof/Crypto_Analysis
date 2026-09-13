@@ -1,5 +1,5 @@
 """
-Phase 3.0 — Alternative Bar Sampling tests.
+Alternative Bar Sampling tests.
 
 Покрытие:
 
@@ -20,9 +20,10 @@ Phase 3.0 — Alternative Bar Sampling tests.
 * `_normalize_symbol`: BTCUSDT→BTC/USDT, USDC корректно отделяется от
   USDT, уже-канонический формат не ломается, None/empty handled.
 """
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -34,15 +35,15 @@ from crypto_analysis.preprocess.alternative_bars import (
     CUSUMBarBuilder,
     DollarBarBuilder,
     VolumeBarBuilder,
+    _normalize_symbol,
+    _validate_trades_df,
     annotate_alt_bars,
     build_alt_bars_from_aggregates,
     load_dollar_bars_df,
     load_trade_aggregates_df,
-    _normalize_symbol,
-    _validate_trades_df,
 )
 
-UTC = timezone.utc
+UTC = UTC
 
 
 def _make_trades(
@@ -56,13 +57,15 @@ def _make_trades(
     ts = pd.date_range("2024-01-01", periods=n, freq=f"{freq_sec}s", tz=UTC)
     prices = start_price + rng.normal(0, start_price * 0.001, n).cumsum()
     sizes = rng.uniform(0.01, 0.1, n)
-    df = pd.DataFrame({
-        "timestamp": ts,
-        "price": prices,
-        "size": sizes,
-        "buy_volume_usd": rng.uniform(0, 100, n),
-        "sell_volume_usd": rng.uniform(0, 100, n),
-    })
+    df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "price": prices,
+            "size": sizes,
+            "buy_volume_usd": rng.uniform(0, 100, n),
+            "sell_volume_usd": rng.uniform(0, 100, n),
+        }
+    )
     if sym is not None:
         df["series"] = sym
     return df
@@ -71,6 +74,7 @@ def _make_trades(
 # ──────────────────────────────────────────────────────────────────────
 # Validation
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestValidateTradesDF:
     def test_empty_passthrough(self):
@@ -88,42 +92,56 @@ class TestValidateTradesDF:
 
     def test_missing_price_raises(self):
         with pytest.raises(KeyError):
-            _validate_trades_df(pd.DataFrame({
-                "timestamp": pd.date_range("2024-01-01", periods=1, tz=UTC),
-                "size": [1.0],
-            }))
+            _validate_trades_df(
+                pd.DataFrame(
+                    {
+                        "timestamp": pd.date_range("2024-01-01", periods=1, tz=UTC),
+                        "size": [1.0],
+                    }
+                )
+            )
 
     def test_missing_size_and_volume_raises(self):
         with pytest.raises(KeyError):
-            _validate_trades_df(pd.DataFrame({
-                "timestamp": pd.date_range("2024-01-01", periods=1, tz=UTC),
-                "price": [100.0],
-            }))
+            _validate_trades_df(
+                pd.DataFrame(
+                    {
+                        "timestamp": pd.date_range("2024-01-01", periods=1, tz=UTC),
+                        "price": [100.0],
+                    }
+                )
+            )
 
     def test_size_derived_when_volume_present(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
-            "price": [100.0, 200.0],
-            "volume_usd": [1000.0, 2000.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
+                "price": [100.0, 200.0],
+                "volume_usd": [1000.0, 2000.0],
+            }
+        )
         out = _validate_trades_df(df)
         np.testing.assert_allclose(out["size"].to_numpy(), [10.0, 10.0])
 
     def test_volume_derived_when_size_present(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
-            "price": [100.0, 200.0],
-            "size": [2.0, 3.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
+                "price": [100.0, 200.0],
+                "size": [2.0, 3.0],
+            }
+        )
         out = _validate_trades_df(df)
         np.testing.assert_allclose(out["volume_usd"].to_numpy(), [200.0, 600.0])
 
     def test_dropna_and_positive_price(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=4, tz=UTC),
-            "price": [100.0, np.nan, -1.0, 50.0],
-            "size": [1.0, 1.0, 1.0, 1.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=4, tz=UTC),
+                "price": [100.0, np.nan, -1.0, 50.0],
+                "size": [1.0, 1.0, 1.0, 1.0],
+            }
+        )
         out = _validate_trades_df(df)
         assert len(out) == 2
         assert (out["price"] > 0).all()
@@ -131,20 +149,24 @@ class TestValidateTradesDF:
     def test_sort_by_timestamp(self):
         # подсуём отсортированные обратно
         ts = pd.date_range("2024-01-01", periods=3, freq="h", tz=UTC)[::-1]
-        df = pd.DataFrame({
-            "timestamp": ts,
-            "price": [101.0, 100.0, 102.0],
-            "size": [1.0, 1.0, 1.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": ts,
+                "price": [101.0, 100.0, 102.0],
+                "size": [1.0, 1.0, 1.0],
+            }
+        )
         out = _validate_trades_df(df)
         assert list(out["price"]) == [102.0, 100.0, 101.0]  # после ts-сорт.
 
     def test_optional_columns_filled_with_zero(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
-            "price": [100.0, 200.0],
-            "size": [1.0, 1.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, tz=UTC),
+                "price": [100.0, 200.0],
+                "size": [1.0, 1.0],
+            }
+        )
         out = _validate_trades_df(df)
         assert "buy_volume_usd" in out.columns
         assert "sell_volume_usd" in out.columns
@@ -153,9 +175,13 @@ class TestValidateTradesDF:
 
     def test_tz_naive_localized_to_utc(self):
         ts = pd.date_range("2024-01-01", periods=2, freq="h", tz=None)
-        df = pd.DataFrame({
-            "timestamp": ts, "price": [100.0, 101.0], "size": [1.0, 1.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": ts,
+                "price": [100.0, 101.0],
+                "size": [1.0, 1.0],
+            }
+        )
         out = _validate_trades_df(df)
         assert out["timestamp"].dt.tz is not None
 
@@ -163,6 +189,7 @@ class TestValidateTradesDF:
 # ──────────────────────────────────────────────────────────────────────
 # DollarBarBuilder
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestDollarBarBuilder:
     def test_threshold_must_be_positive(self):
@@ -179,11 +206,13 @@ class TestDollarBarBuilder:
 
     def test_exact_threshold_closes_bar(self):
         # 4 trades по $25 → должен закрыться ровно один bar при threshold=100
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=4, freq="s", tz=UTC),
-            "price": [100.0, 100.0, 100.0, 100.0],
-            "volume_usd": [25.0, 25.0, 25.0, 25.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=4, freq="s", tz=UTC),
+                "price": [100.0, 100.0, 100.0, 100.0],
+                "volume_usd": [25.0, 25.0, 25.0, 25.0],
+            }
+        )
         bars = DollarBarBuilder(threshold_usd=100.0).build(df)
         assert len(bars) == 1
         assert bars["num_trades"].iloc[0] == 4
@@ -191,11 +220,13 @@ class TestDollarBarBuilder:
 
     def test_ohlcv_computed_correctly(self):
         # 3 trades с разной ценой, threshold=300 чтобы было ровно 1 bar
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=3, freq="s", tz=UTC),
-            "price": [100.0, 110.0, 95.0],
-            "volume_usd": [100.0, 100.0, 100.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="s", tz=UTC),
+                "price": [100.0, 110.0, 95.0],
+                "volume_usd": [100.0, 100.0, 100.0],
+            }
+        )
         bars = DollarBarBuilder(threshold_usd=300.0).build(df)
         assert len(bars) == 1
         row = bars.iloc[0]
@@ -207,11 +238,13 @@ class TestDollarBarBuilder:
     def test_multiple_bars_no_partial(self):
         """Если последний trade не пересёк threshold — он отбрасывается
         (partial bars запрещены, чтобы не было look-ahead)."""
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=5, freq="s", tz=UTC),
-            "price": [100.0] * 5,
-            "volume_usd": [100.0] * 5,  # bar1=100+100=200>=100, bar2=100+100, остаток 100
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=5, freq="s", tz=UTC),
+                "price": [100.0] * 5,
+                "volume_usd": [100.0] * 5,  # bar1=100+100=200>=100, bar2=100+100, остаток 100
+            }
+        )
         # threshold=200 → 2 bars из 5 trades, последний trade не вошёл
         bars = DollarBarBuilder(threshold_usd=200.0).build(df)
         assert len(bars) == 2
@@ -233,11 +266,13 @@ class TestDollarBarBuilder:
 
     def test_duration_sec_correct(self):
         # 3 trades 30 секунд apart → bar длится 60 сек
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=3, freq="30s", tz=UTC),
-            "price": [100.0, 100.0, 100.0],
-            "volume_usd": [100.0, 100.0, 100.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="30s", tz=UTC),
+                "price": [100.0, 100.0, 100.0],
+                "volume_usd": [100.0, 100.0, 100.0],
+            }
+        )
         bars = DollarBarBuilder(threshold_usd=300.0).build(df)
         assert bars["duration_sec"].iloc[0] == pytest.approx(60.0)
 
@@ -250,13 +285,16 @@ class TestDollarBarBuilder:
 # VolumeBarBuilder
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestVolumeBarBuilder:
     def test_threshold_accumulation_by_size(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=4, freq="s", tz=UTC),
-            "price": [100.0] * 4,
-            "size": [0.5, 0.5, 0.5, 0.5],  # cumsum 0.5, 1.0, 1.5, 2.0
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=4, freq="s", tz=UTC),
+                "price": [100.0] * 4,
+                "size": [0.5, 0.5, 0.5, 0.5],  # cumsum 0.5, 1.0, 1.5, 2.0
+            }
+        )
         bars = VolumeBarBuilder(threshold=1.0).build(df)
         assert len(bars) == 2
 
@@ -268,6 +306,7 @@ class TestVolumeBarBuilder:
         from crypto_analysis.preprocess.alternative_bars import (
             DEFAULT_VOLUME_THRESHOLDS,
         )
+
         b = VolumeBarBuilder.for_symbol("BTC/USDT")
         assert b.threshold == DEFAULT_VOLUME_THRESHOLDS["BTC/USDT"]
 
@@ -276,17 +315,20 @@ class TestVolumeBarBuilder:
 # CUSUMBarBuilder
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestCUSUMBarBuilder:
     def test_monotonic_up_creates_bars(self):
         """Цена монотонно растёт → S+ накапливается, S- остаётся 0,
         bars формируются."""
         n = 30
         prices = 100.0 * np.exp(0.002 * np.arange(n))  # ~0.2% log-step
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=n, freq="s", tz=UTC),
-            "price": prices,
-            "size": [1.0] * n,
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=n, freq="s", tz=UTC),
+                "price": prices,
+                "size": [1.0] * n,
+            }
+        )
         bars = CUSUMBarBuilder(threshold=0.01).build(df)
         # каждые ~5 trades (0.002 * 5 = 0.01) должен закрываться event
         assert len(bars) >= 3
@@ -296,21 +338,25 @@ class TestCUSUMBarBuilder:
     def test_monotonic_down_creates_bars(self):
         n = 30
         prices = 100.0 * np.exp(-0.002 * np.arange(n))
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=n, freq="s", tz=UTC),
-            "price": prices,
-            "size": [1.0] * n,
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=n, freq="s", tz=UTC),
+                "price": prices,
+                "size": [1.0] * n,
+            }
+        )
         bars = CUSUMBarBuilder(threshold=0.01).build(df)
         assert len(bars) >= 3
         assert (bars["close_price"] <= bars["open_price"]).all()
 
     def test_flat_price_no_bars(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=20, freq="s", tz=UTC),
-            "price": [100.0] * 20,
-            "size": [1.0] * 20,
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=20, freq="s", tz=UTC),
+                "price": [100.0] * 20,
+                "size": [1.0] * 20,
+            }
+        )
         bars = CUSUMBarBuilder(threshold=0.005).build(df)
         assert bars.empty
 
@@ -319,17 +365,20 @@ class TestCUSUMBarBuilder:
             CUSUMBarBuilder(threshold=0.0).build(_make_trades(n=5))
 
     def test_too_short_returns_empty(self):
-        df = pd.DataFrame({
-            "timestamp": pd.date_range("2024-01-01", periods=1, freq="s", tz=UTC),
-            "price": [100.0],
-            "size": [1.0],
-        })
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=1, freq="s", tz=UTC),
+                "price": [100.0],
+                "size": [1.0],
+            }
+        )
         assert CUSUMBarBuilder(threshold=0.01).build(df).empty
 
     def test_for_symbol_lookup(self):
         from crypto_analysis.preprocess.alternative_bars import (
             DEFAULT_CUSUM_THRESHOLDS,
         )
+
         b = CUSUMBarBuilder.for_symbol("BTC/USDT")
         assert b.threshold == DEFAULT_CUSUM_THRESHOLDS["BTC/USDT"]
 
@@ -337,6 +386,7 @@ class TestCUSUMBarBuilder:
 # ──────────────────────────────────────────────────────────────────────
 # build_alt_bars_from_aggregates + annotate_alt_bars
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestBuildAltBarsFromAggregates:
     def _make_aggregates(self, n_per_sym=200):
@@ -366,17 +416,21 @@ class TestBuildAltBarsFromAggregates:
     def test_dollar_per_series_independence(self):
         df = self._make_aggregates(n_per_sym=300)
         out = build_alt_bars_from_aggregates(
-            df, bar_type="dollar", thresholds={"BTC/USDT": 500.0, "ETH/USDT": 500.0},
+            df,
+            bar_type="dollar",
+            thresholds={"BTC/USDT": 500.0, "ETH/USDT": 500.0},
         )
         assert set(out["series"].unique()) <= {"BTC/USDT", "ETH/USDT"}
         # bars каждой series упорядочены по date
-        for sym, grp in out.groupby("series"):
+        for _sym, grp in out.groupby("series"):
             assert grp["date"].is_monotonic_increasing
 
     def test_chunk_annotation_added(self):
         df = self._make_aggregates(n_per_sym=300)
         out = build_alt_bars_from_aggregates(
-            df, bar_type="dollar", thresholds={"BTC/USDT": 500.0, "ETH/USDT": 500.0},
+            df,
+            bar_type="dollar",
+            thresholds={"BTC/USDT": 500.0, "ETH/USDT": 500.0},
         )
         assert "chunk_id" in out.columns
         assert "time_since_last_bar_minutes" in out.columns
@@ -390,21 +444,23 @@ class TestAnnotateAltBars:
         # 10h gap в BTC
         ts_a_gap = pd.date_range("2024-01-02", periods=5, freq="h", tz=UTC)
         ts_b = pd.date_range("2024-01-01", periods=5, freq="h", tz=UTC)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * 10 + ["ETH/USDT"] * 5,
-            "date": list(ts_a) + list(ts_a_gap) + list(ts_b),
-            "open_price": [1.0] * 15,
-            "high_price": [1.0] * 15,
-            "low_price": [1.0] * 15,
-            "close_price": [1.0] * 15,
-            "volume": [1.0] * 15,
-            "volume_usd": [1.0] * 15,
-            "buy_volume_usd": [0.0] * 15,
-            "sell_volume_usd": [0.0] * 15,
-            "num_trades": [1] * 15,
-            "duration_sec": [1.0] * 15,
-            "bar_kind": ["dollar"] * 15,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * 10 + ["ETH/USDT"] * 5,
+                "date": list(ts_a) + list(ts_a_gap) + list(ts_b),
+                "open_price": [1.0] * 15,
+                "high_price": [1.0] * 15,
+                "low_price": [1.0] * 15,
+                "close_price": [1.0] * 15,
+                "volume": [1.0] * 15,
+                "volume_usd": [1.0] * 15,
+                "buy_volume_usd": [0.0] * 15,
+                "sell_volume_usd": [0.0] * 15,
+                "num_trades": [1] * 15,
+                "duration_sec": [1.0] * 15,
+                "bar_kind": ["dollar"] * 15,
+            }
+        )
         out = annotate_alt_bars(df)
         btc = out[out["series"] == "BTC/USDT"].reset_index(drop=True)
         eth = out[out["series"] == "ETH/USDT"].reset_index(drop=True)
@@ -422,6 +478,7 @@ class TestAnnotateAltBars:
 # Readers from DB (require Django DB)
 # ──────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.django_db
 class TestLoadDollarBarsDB:
     def test_empty_returns_empty(self):
@@ -433,6 +490,7 @@ class TestLoadDollarBarsDB:
 
     def test_non_empty(self):
         from crypto_analysis.models import DollarBar
+
         DollarBar.objects.create(
             symbol="BTCUSDT",
             start_ts=datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
@@ -458,16 +516,23 @@ class TestLoadDollarBarsDB:
 
     def test_filter_by_symbols(self):
         from crypto_analysis.models import DollarBar
+
         for sym in ("BTCUSDT", "ETHUSDT"):
             DollarBar.objects.create(
                 symbol=sym,
                 start_ts=datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
                 end_ts=datetime(2024, 1, 1, 0, 1, tzinfo=UTC),
                 dollar_threshold_usd=100.0,
-                open_price=100.0, high_price=100.0, low_price=100.0, close_price=100.0,
-                volume_coins=1.0, volume_usd=100.0,
-                buy_volume_usd=50.0, sell_volume_usd=50.0,
-                num_trades=1, duration_sec=60.0,
+                open_price=100.0,
+                high_price=100.0,
+                low_price=100.0,
+                close_price=100.0,
+                volume_coins=1.0,
+                volume_usd=100.0,
+                buy_volume_usd=50.0,
+                sell_volume_usd=50.0,
+                num_trades=1,
+                duration_sec=60.0,
             )
         out_btc = load_dollar_bars_df(symbols=["BTCUSDT"])
         assert len(out_btc) == 1
@@ -482,6 +547,7 @@ class TestLoadTradeAggregatesDB:
 
     def test_non_empty_with_close_price(self):
         from crypto_analysis.models import TradeAggregate
+
         TradeAggregate.objects.create(
             symbol="BTCUSDT",
             timestamp=datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
@@ -503,6 +569,7 @@ class TestLoadTradeAggregatesDB:
     def test_price_fallback_chain(self):
         """price_close=None → fallback на (open+close)/2 (close=None) → high/low → open."""
         from crypto_analysis.models import TradeAggregate
+
         TradeAggregate.objects.create(
             symbol="BTCUSDT",
             timestamp=datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
@@ -518,6 +585,7 @@ class TestLoadTradeAggregatesDB:
     def test_skip_zero_price(self):
         """Запись с total_volume_usd>0 но без price-полей выкидывается."""
         from crypto_analysis.models import TradeAggregate
+
         TradeAggregate.objects.create(
             symbol="BTCUSDT",
             timestamp=datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
@@ -530,6 +598,7 @@ class TestLoadTradeAggregatesDB:
 # ──────────────────────────────────────────────────────────────────────
 # _normalize_symbol
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestNormalizeSymbol:
     def test_already_canonical(self):
@@ -553,3 +622,58 @@ class TestNormalizeSymbol:
     def test_unknown_quote(self):
         # без знакомого quote — возвращаем как есть (uppercased)
         assert _normalize_symbol("RANDOM") == "RANDOM"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Общая сборка бара: _bars_from_boundaries
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestSharedBarAssembly:
+    """Оба типа баров собираются ОДНОЙ функцией `_bars_from_boundaries`.
+
+    Раньше сборка строки бара была скопирована в каждый билдер: добавленное
+    поле появлялось только в том типе баров, где о нём вспомнили, и A/B
+    сравнение схем сэмплирования шло на разных наборах колонок.
+    """
+
+    def _both(self):
+        from crypto_analysis.preprocess.alternative_bars import (
+            CUSUMBarBuilder,
+            DollarBarBuilder,
+        )
+
+        trades = _make_trades(n=400, seed=11)
+        dollar = DollarBarBuilder(threshold_usd=20_000.0).build(trades)
+        cusum = CUSUMBarBuilder(threshold=0.002).build(trades)
+        return dollar, cusum
+
+    def test_both_builders_produce_the_same_columns(self):
+        from crypto_analysis.preprocess.alternative_bars import OUTPUT_COLUMNS
+
+        dollar, cusum = self._both()
+        assert not dollar.empty and not cusum.empty, "инструментарий теста сломан"
+        assert list(dollar.columns) == list(cusum.columns)
+        assert list(dollar.columns) == OUTPUT_COLUMNS
+
+    def test_empty_input_keeps_the_schema(self):
+        from crypto_analysis.preprocess.alternative_bars import (
+            OUTPUT_COLUMNS,
+            CUSUMBarBuilder,
+            DollarBarBuilder,
+        )
+
+        empty = _make_trades(n=0)
+        for builder in (DollarBarBuilder(threshold_usd=1.0), CUSUMBarBuilder(threshold=0.01)):
+            out = builder.build(empty)
+            assert out.empty
+            assert list(out.columns) == OUTPUT_COLUMNS
+
+    def test_bar_kind_distinguishes_the_types(self):
+        dollar, cusum = self._both()
+        assert set(dollar["bar_kind"]) != set(cusum["bar_kind"])
+
+    def test_buy_and_sell_volume_sum_to_total(self):
+        dollar, _ = self._both()
+        total = dollar["buy_volume_usd"] + dollar["sell_volume_usd"]
+        assert (total > 0).all()

@@ -1,22 +1,33 @@
-import os
 import gc
 import json
-import torch
-import joblib
-import optuna
 import logging
+import os
 import warnings
-import numpy as np
-import pandas as pd
 from datetime import datetime
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import log_loss
-from crypto_analysis.ml_models.tree_models import DataTransformer, train_model_on_fold
 
+import joblib
+import numpy as np
+import optuna
+import pandas as pd
+import torch
+from sklearn.metrics import log_loss
+from sklearn.model_selection import TimeSeriesSplit
+
+from crypto_analysis.ml_models.paths import (
+    DATA_DIRNAME,
+    HYPERPARAMS_DIRNAME,
+    MODEL_DIR,
+    ensure_model_dir,
+)
+from crypto_analysis.ml_models.seeding import SEED
+from crypto_analysis.ml_models.tree_models import train_model_on_fold
+from crypto_analysis.symbols import to_underscore
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="sklearn")
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="numpy")
-warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost")
+warnings.filterwarnings(
+    "ignore", message=".*Falling back to prediction using DMatrix.*", module="xgboost"
+)
 warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
 # TPESampler(multivariate=True, group=True) — фичи полезные (учёт корреляций
 # гиперпараметров), но помечены experimental → шумит на каждой студии. Глушим.
@@ -24,23 +35,39 @@ warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning
 
 logging.getLogger("lightgbm").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-MODEL_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "models"
-)
-os.makedirs(MODEL_DIR, exist_ok=True)
-DATA_DIR = "data_exports"
 
-feature_cache = {}
+ensure_model_dir()
 
-OPTUNA_STORAGE_URL = "sqlite:///hyperparams/optuna_studies.db?timeout=60"
+# data_exports/ и hyperparams/ намеренно остаются относительными (см. paths):
+# в hyperparams/ живёт SQLite-студия Optuna, которую тесты изолируют через chdir.
+DATA_DIR = DATA_DIRNAME
+OPTUNA_STORAGE_URL = f"sqlite:///{HYPERPARAMS_DIRNAME}/optuna_studies.db?timeout=60"
 EARLY_STOP_PATIENCE = 30
+
+
+def gpu_params(model_type: str) -> dict:
+    """GPU-параметры модели, если CUDA реально доступна, иначе пустой dict.
+
+    Раньше тюнер безусловно проставлял ``device='cuda'`` / ``device='gpu'`` /
+    ``task_type='GPU'``, хотя в этом же файле была заведённая и НИ РАЗУ не
+    использованная переменная ``device`` с проверкой доступности. На машине без
+    GPU обучение (train_models) отрабатывало, а тюнинг падал или тихо
+    деградировал — два соседних модуля отвечали на один вопрос по-разному.
+    """
+    if not torch.cuda.is_available():
+        return {}
+    return {
+        "xgb": {"device": "cuda"},
+        "lgb": {"device": "gpu"},
+        "catboost": {"task_type": "GPU", "devices": "0"},
+    }.get(model_type, {})
 
 
 def build_study_name(currency, horizon, model_type):
     """Единый формат имени Optuna-студии. Версия freeze в имени → смена состава
     фич/таргета создаёт новую студию (см. get_best_params)."""
     from crypto_analysis.ml_models.feature_freeze import FEATURE_FREEZE_VERSION
+
     return f"{currency}__{horizon}__{model_type}__v{FEATURE_FREEZE_VERSION}"
 
 
@@ -52,7 +79,8 @@ def _warmstart_seed_params(current_name: str, prefix: str, storage_url: str):
     Безопасно: любая ошибка storage → None (тюн продолжится без засева)."""
     try:
         summaries = optuna.get_all_study_summaries(storage=storage_url)
-    except Exception:
+    except Exception as e:
+        logger.debug("warm-start: студии-предшественницы недоступны: %s", e)
         return None
     best = None
     for s in summaries:
@@ -80,27 +108,28 @@ def _plateaued(n_trials, best_number, patience):
 def _make_early_stop(patience):
     """Callback для study.optimize: останавливает студию, когда лучший результат
     не улучшался patience триалов подряд (выход на плато → следующая модель)."""
+
     def _callback(study, _trial):
         try:
             best_number = study.best_trial.number
         except ValueError:
-            return
+            return  # ни одного завершённого триала — останавливаться не по чему
         if _plateaued(len(study.trials), best_number, patience):
             study.stop()
+
     return _callback
 
 
-def studies_complete(currency, horizon, model_types, n_trials,
-                     patience=EARLY_STOP_PATIENCE):
+def studies_complete(currency, horizon, model_types, n_trials, patience=EARLY_STOP_PATIENCE):
     """True, если для ВСЕХ моделей пары×горизонта тюнить больше нечего: студия
     добита до n_trials ЛИБО вышла на плато (patience триалов без улучшения).
     Дешёвая проверка по SQLite без загрузки данных → пропуск дорогого FE."""
     try:
         summaries = {
-            s.study_name: s
-            for s in optuna.get_all_study_summaries(storage=OPTUNA_STORAGE_URL)
+            s.study_name: s for s in optuna.get_all_study_summaries(storage=OPTUNA_STORAGE_URL)
         }
-    except Exception:
+    except Exception as e:
+        logger.warning("Не удалось прочитать Optuna-студии (%s) — считаем, что тюнить есть что", e)
         return False
     for m in model_types:
         s = summaries.get(build_study_name(currency, horizon, m))
@@ -116,31 +145,22 @@ def studies_complete(currency, horizon, model_types, n_trials,
 
 
 def _json_safe(obj):
-    try:
-        import numpy as _np
-        import pandas as _pd
-    except Exception:
-        _np = np
-        _pd = pd
-
+    """Рекурсивно приводит numpy/pandas-типы к json-сериализуемым."""
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return obj
-    if isinstance(obj, _np.integer):
+    if isinstance(obj, np.integer):
         return int(obj)
-    if isinstance(obj, _np.floating):
+    if isinstance(obj, np.floating):
         return float(obj)
-    if isinstance(obj, _np.ndarray):
+    if isinstance(obj, np.ndarray):
         return obj.tolist()
-    if isinstance(obj, _pd.Timestamp):
+    if isinstance(obj, pd.Timestamp):
         return obj.isoformat()
     if isinstance(obj, dict):
         return {str(_json_safe(k)): _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
         return [_json_safe(x) for x in obj]
-    try:
-        return obj.__repr__()
-    except Exception:
-        return str(obj)
+    return str(obj)
 
 
 def save_best_params(params, filename):
@@ -149,8 +169,36 @@ def save_best_params(params, filename):
 
 
 def load_best_params(filename):
-    with open(filename, "r") as f:
+    with open(filename) as f:
         return json.load(f)
+
+
+def _read_dated_csv(path: str) -> pd.DataFrame:
+    """Прочитать CSV и привести колонку date к datetime, отсортировав по ней."""
+    df = pd.read_csv(path, low_memory=False)
+    if np.issubdtype(df["date"].dtype, np.number):
+        df["date"] = pd.to_datetime(df["date"], unit="s")
+    else:
+        df["date"] = pd.to_datetime(df["date"])
+    df.sort_values("date", inplace=True)
+    return df
+
+
+def _allowed_pairs(pairs=None) -> tuple[set[str], set[str]]:
+    """Множества разрешённых пар в slash- и underscore-форме.
+
+    Явный список (bulk_tune --pairs) снимает гейт на SIGNAL_PAIRS, чтобы тюнить
+    любую пару общего универсума CRYPTOPAIRS пачками, не теряя список.
+    """
+    from django.conf import settings as django_settings
+
+    if pairs:
+        return {str(p) for p in pairs}, {to_underscore(p) for p in pairs}
+
+    signal_series = set(django_settings.SIGNAL_PAIRS)
+    if signal_series:
+        return signal_series, set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
+    return set(django_settings.CRYPTOPAIRS), set(django_settings.CRYPTOPAIRS_UNDERSCORE)
 
 
 def load_and_preprocess_data_by_currency(pairs=None):
@@ -165,91 +213,41 @@ def load_and_preprocess_data_by_currency(pairs=None):
     Расширение обучения на все CRYPTOPAIRS = достаточно скопировать CRYPTOPAIRS
     в SIGNAL_PAIRS в `.env` (предусмотрено после Фазы 6.0 paper trading).
     """
-    data_by_currency = {}
+    data_by_currency: dict = {}
+    allowed_series, allowed_underscore = _allowed_pairs(pairs)
 
-    from django.conf import settings as django_settings
-
-    if pairs:
-        # Явный список (например, батч bulk_tune --pairs BTC/USDT,ETH/USDT): грузим
-        # ровно его. Снимает гейт на SIGNAL_PAIRS, чтобы можно было тюнить любую
-        # пару из общего универсума (CRYPTOPAIRS) пачками, не теряя список.
-        allowed_series = set(str(p) for p in pairs)
-        allowed_underscore = set(str(p).replace("/", "_") for p in pairs)
-    else:
-        signal_series = set(django_settings.SIGNAL_PAIRS)
-        signal_underscore = set(django_settings.SIGNAL_PAIRS_UNDERSCORE)
-        if signal_series:
-            allowed_series = signal_series
-            allowed_underscore = signal_underscore
-        else:
-            allowed_series = set(django_settings.CRYPTOPAIRS)
-            allowed_underscore = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
-
-    for filename in os.listdir(DATA_DIR):
-        if filename.startswith("processed_data_") and filename.endswith(".csv"):
-            currency = filename[len("processed_data_") : -len(".csv")]
-            processed_file = os.path.join(DATA_DIR, f"processed_data_{currency}.csv")
-            if not os.path.exists(processed_file):
+    # processed_data_* грузим первыми: unified_data_* при наличии перекрывает
+    # ключ "unified", и тогда таргет строится по настоящим unified-данным.
+    for prefix, key in (("processed_data_", "processed"), ("unified_data_", "unified")):
+        for filename in sorted(os.listdir(DATA_DIR)):
+            if not (filename.startswith(prefix) and filename.endswith(".csv")):
                 continue
-
-            df_processed = pd.read_csv(processed_file, low_memory=False)
-
-            if np.issubdtype(df_processed["date"].dtype, np.number):
-                df_processed["date"] = pd.to_datetime(df_processed["date"], unit="s")
-            else:
-                df_processed["date"] = pd.to_datetime(df_processed["date"])
-
-            df_processed.sort_values("date", inplace=True)
-            current_currency = (
-                df_processed["series"].iloc[0]
-                if "series" in df_processed.columns
-                else currency
-            )
+            path = os.path.join(DATA_DIR, filename)
+            df = _read_dated_csv(path)
+            currency = filename[len(prefix) : -len(".csv")]
+            current_currency = df["series"].iloc[0] if "series" in df.columns else currency
 
             if allowed_series:
                 cur_series = str(current_currency)
-                cur_underscore = cur_series.replace("/", "_")
                 if (cur_series not in allowed_series) and (
-                    cur_underscore not in allowed_underscore
+                    to_underscore(cur_series) not in allowed_underscore
                 ):
                     continue
 
-            data_by_currency[current_currency] = {
-                "unified": df_processed,
-                "processed": df_processed,
-            }
+            bucket = data_by_currency.setdefault(current_currency, {})
+            bucket[key] = df
+            if key == "processed":
+                # Плейсхолдер: если unified_data_* для пары нет, таргет будет
+                # построен по processed — молча это делать нельзя (см. warning ниже).
+                bucket.setdefault("unified", df)
 
-        elif filename.startswith("unified_data_") and filename.endswith(".csv"):
-            currency = filename[len("unified_data_") : -len(".csv")]
-            unified_file = os.path.join(DATA_DIR, f"unified_data_{currency}.csv")
-            if not os.path.exists(unified_file):
-                continue
-
-            df_unified = pd.read_csv(unified_file, low_memory=False)
-            if np.issubdtype(df_unified["date"].dtype, np.number):
-                df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
-            else:
-                df_unified["date"] = pd.to_datetime(df_unified["date"])
-            df_unified.sort_values("date", inplace=True)
-
-            current_currency = (
-                df_unified["series"].iloc[0]
-                if "series" in df_unified.columns
-                else currency
+    for currency, bucket in data_by_currency.items():
+        if bucket.get("unified") is bucket.get("processed"):
+            logger.warning(
+                "%s: нет unified_data_* — path-aware таргет будет построен по "
+                "processed-данным. Проверьте экспорт, метки могут отличаться.",
+                currency,
             )
-
-            if allowed_series:
-                cur_series = str(current_currency)
-                cur_underscore = cur_series.replace("/", "_")
-                if (cur_series not in allowed_series) and (
-                    cur_underscore not in allowed_underscore
-                ):
-                    continue
-
-            if current_currency in data_by_currency:
-                data_by_currency[current_currency]["unified"] = df_unified
-            else:
-                data_by_currency[current_currency] = {"unified": df_unified}
 
     return data_by_currency
 
@@ -267,21 +265,23 @@ def remove_low_variance_features(X, variance_threshold=1e-6):
         logger.info(f"⚠️ Обнаружено {len(nan_cols)} полностью пустых признаков. Удаляем.")
         X = X.drop(columns=nan_cols)
         X_num = X_num.drop(columns=nan_cols)
-        
+
     variances = X_num.var()
     low_variance_cols = variances[variances < variance_threshold].index.tolist()
-    
+
     if low_variance_cols:
-        logger.info(f"⚠️ Обнаружено {len(low_variance_cols)} низковариативных признаков. Удаляем: {low_variance_cols[:10]}...")
+        logger.info(
+            f"⚠️ Обнаружено {len(low_variance_cols)} низковариативных признаков. Удаляем: {low_variance_cols[:10]}..."
+        )
         X = X.drop(columns=low_variance_cols)
-    
+
     return X
 
 
-def remove_collinear_features(X, threshold=0.98, method='correlation'):
+def remove_collinear_features(X, threshold=0.98, method="correlation"):
     """
     Улучшенное удаление мультиколлинеарных признаков.
-    
+
     Parameters:
     -----------
     X : pd.DataFrame
@@ -296,25 +296,28 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
     if X_num.empty:
         return X
 
-    if method == 'vif':
+    if method == "vif":
         try:
             from statsmodels.stats.outliers_influence import variance_inflation_factor
 
             vif_data = pd.DataFrame()
             vif_data["Feature"] = X_num.columns
-            vif_data["VIF"] = [variance_inflation_factor(X_num.values, i) 
-                              for i in range(len(X_num.columns))]
+            vif_data["VIF"] = [
+                variance_inflation_factor(X_num.values, i) for i in range(len(X_num.columns))
+            ]
 
             high_vif = vif_data[vif_data["VIF"] > 10]["Feature"].tolist()
-            
+
             if high_vif:
-                logger.info(f"⚠️ Обнаружено {len(high_vif)} признаков с высоким VIF. Удаляем: {high_vif[:10]}...")
+                logger.info(
+                    f"⚠️ Обнаружено {len(high_vif)} признаков с высоким VIF. Удаляем: {high_vif[:10]}..."
+                )
                 return X.drop(columns=high_vif)
         except ImportError:
             logger.warning("statsmodels не установлен, используем метод корреляции")
-            method = 'correlation'
+            method = "correlation"
 
-    if method == 'correlation':
+    if method == "correlation":
         corr_matrix = X_num.corr().abs()
         upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
 
@@ -329,22 +332,23 @@ def remove_collinear_features(X, threshold=0.98, method='correlation'):
                 if X_num[col].var() < X_num[other_col].var():
                     to_drop.add(col)
                     break
-                else:
-                    to_drop.add(other_col)
-        
+                to_drop.add(other_col)
+
         to_drop = list(to_drop)
 
         if to_drop:
-            logger.info(f"⚠️ Обнаружено {len(to_drop)} мультиколлинеарных признаков. Удаляем: {to_drop[:10]}...")
+            logger.info(
+                f"⚠️ Обнаружено {len(to_drop)} мультиколлинеарных признаков. Удаляем: {to_drop[:10]}..."
+            )
             return X.drop(columns=to_drop)
-    
+
     return X
 
 
 def remove_unstable_features(X, y, stability_threshold=0.1, window_size=100):
     """
     Удаляет признаки с нестабильной корреляцией с целевой переменной.
-    
+
     Parameters:
     -----------
     X : pd.DataFrame
@@ -359,30 +363,30 @@ def remove_unstable_features(X, y, stability_threshold=0.1, window_size=100):
     X_num = X.select_dtypes(include=[np.number])
     if X_num.empty or len(X_num) < window_size * 2:
         return X
-    
+
     unstable_features = []
-    
+
     for col in X_num.columns:
         rolling_corr = X_num[col].rolling(window=window_size).corr(y)
         rolling_corr = rolling_corr.dropna()
-        
+
         if len(rolling_corr) > 0:
             corr_std = rolling_corr.std()
 
             if corr_std > stability_threshold:
                 unstable_features.append(col)
-    
+
     if unstable_features:
-        logger.info(f"⚠️ Обнаружено {len(unstable_features)} нестабильных признаков. Удаляем: {unstable_features[:10]}...")
+        logger.info(
+            f"⚠️ Обнаружено {len(unstable_features)} нестабильных признаков. Удаляем: {unstable_features[:10]}..."
+        )
         return X.drop(columns=unstable_features)
-    
+
     return X
 
 
-def save_model_with_metadata(
-    model, name, currency, data, metrics=None, model_type=None
-):
-    safe_currency = currency.replace("/", "_").replace("\\", "_")
+def save_model_with_metadata(model, name, currency, data, metrics=None, model_type=None):
+    safe_currency = to_underscore(currency)
     model_name_full = f"{name}_{safe_currency}"
 
     if model_type == "pytorch":
@@ -510,6 +514,7 @@ def _lstm_fold_loss(X_train_fold, y_train_fold, X_val_fold, y_val_fold, params):
     """Один LSTM-фолд: scale → make_sequences → fit → log_loss. Возвращает inf
     если фолд короче seq_len (не хватает окон)."""
     from sklearn.preprocessing import StandardScaler
+
     from crypto_analysis.ml_models.lstm_model import LSTMClassifier
 
     seq_len = int(params["seq_len"])
@@ -521,8 +526,8 @@ def _lstm_fold_loss(X_train_fold, y_train_fold, X_val_fold, y_val_fold, params):
     xva = LSTMClassifier.make_sequences(xva2d, seq_len)
     if len(xtr) < 10 or len(xva) < 5:
         return float("inf")
-    ytr = y_train_fold.to_numpy()[seq_len - 1:]
-    yva = y_val_fold.to_numpy()[seq_len - 1:]
+    ytr = y_train_fold.to_numpy()[seq_len - 1 :]
+    yva = y_val_fold.to_numpy()[seq_len - 1 :]
 
     clf = LSTMClassifier(
         n_classes=3,
@@ -533,7 +538,7 @@ def _lstm_fold_loss(X_train_fold, y_train_fold, X_val_fold, y_val_fold, params):
         lr=float(params["lr"]),
         max_epochs=LSTM_TUNE_EPOCHS,
         patience=LSTM_TUNE_PATIENCE,
-        seed=42,
+        seed=SEED,
     )
     clf.fit(xtr, ytr)
     proba = _expand_proba_to_3(clf.predict_proba(xva), clf.classes_)
@@ -552,21 +557,27 @@ def get_best_params(
     horizon,
     n_splits=5,
     n_iter=100,
-    nn_params=None,
     param_grids=None,
-    class_weights_tensor=None,
     force_retune=False,
     patience=EARLY_STOP_PATIENCE,
 ):
-    safe_currency = currency.replace("/", "_")
-    params_dir = os.path.join("hyperparams", safe_currency)
+    from crypto_analysis.ml_models.feature_freeze import FEATURE_FREEZE_VERSION
+
+    safe_currency = to_underscore(currency)
+    params_dir = os.path.join(HYPERPARAMS_DIRNAME, safe_currency)
     os.makedirs(params_dir, exist_ok=True)
     model_name_full = f"{model_type}_{horizon}"
-    params_file = os.path.join(params_dir, f"{model_name_full}_best_params.json")
+    # Версия freeze в ИМЕНИ кэша — иначе после bump'а версии создавалась новая
+    # пустая студия, но get_best_params до неё не доходил и возвращал старый
+    # JSON, подобранный под прежний набор фич: механизм feature freeze в части
+    # гиперпараметров был чисто декоративным.
+    params_file = os.path.join(
+        params_dir, f"{model_name_full}_v{FEATURE_FREEZE_VERSION}_best_params.json"
+    )
 
     if os.path.exists(params_file) and not force_retune:
-        logging.info(f"✅ Загрузка лучших параметров из {params_file}")
-        with open(params_file, "r") as f:
+        logger.info(f"✅ Загрузка лучших параметров из {params_file}")
+        with open(params_file) as f:
             return json.load(f)
 
     logging.info(f"⏳ Оптимизация с Optuna для {model_name_full}...")
@@ -601,25 +612,28 @@ def get_best_params(
             }
         elif model_type == "logreg":
             params["C"] = trial.suggest_float(
-                "C", grid_for_model["C"][0], grid_for_model["C"][1], log=True)
-            params["penalty"] = trial.suggest_categorical(
-                "penalty", grid_for_model["penalty"])
+                "C", grid_for_model["C"][0], grid_for_model["C"][1], log=True
+            )
+            params["penalty"] = trial.suggest_categorical("penalty", grid_for_model["penalty"])
         elif model_type == "lstm":
             g = grid_for_model
             params["hidden_size"] = trial.suggest_categorical("hidden_size", g["hidden_size"])
-            params["num_layers"] = trial.suggest_int("num_layers", g["num_layers"][0], g["num_layers"][1])
+            params["num_layers"] = trial.suggest_int(
+                "num_layers", g["num_layers"][0], g["num_layers"][1]
+            )
             params["dropout"] = trial.suggest_float("dropout", g["dropout"][0], g["dropout"][1])
             params["lr"] = trial.suggest_float("lr", g["lr"][0], g["lr"][1], log=True)
-            params["attention_heads"] = trial.suggest_categorical("attention_heads", g["attention_heads"])
+            params["attention_heads"] = trial.suggest_categorical(
+                "attention_heads", g["attention_heads"]
+            )
             params["seq_len"] = trial.suggest_categorical("seq_len", g["seq_len"])
 
-        params['random_state'] = 42
+        params["random_state"] = SEED
 
         if model_type == "xgb":
             params.update(
                 {
                     "tree_method": "hist",
-                    "device": "cuda",
                     "objective": "multi:softprob",
                     "eval_metric": "mlogloss",
                     "num_class": 3,
@@ -628,7 +642,6 @@ def get_best_params(
         elif model_type == "lgb":
             params.update(
                 {
-                    "device": "gpu",
                     "objective": "multiclass",
                     "num_class": 3,
                     "metric": "multi_logloss",
@@ -639,23 +652,27 @@ def get_best_params(
         elif model_type == "catboost":
             params.update(
                 {
-                    "task_type": "GPU",
-                    "devices": "0",
                     "loss_function": "MultiClass",
                     "eval_metric": "MultiClass",
                 }
             )
+        params.update(gpu_params(model_type))
 
         tscv = TimeSeriesSplit(n_splits=n_splits)
         loss_scores = []
 
         for i, (train_idx, val_idx) in enumerate(tscv.split(X_objective)):
-            logging.info(f"  - Фолд {i+1}/{n_splits}: Подготовка данных...")
-            X_train_fold, X_val_fold = X_objective.iloc[train_idx].copy(), X_objective.iloc[val_idx].copy()
+            logging.info(f"  - Фолд {i + 1}/{n_splits}: Подготовка данных...")
+            X_train_fold, X_val_fold = (
+                X_objective.iloc[train_idx].copy(),
+                X_objective.iloc[val_idx].copy(),
+            )
             y_train_fold, y_val_fold = y_objective.iloc[train_idx], y_objective.iloc[val_idx]
 
             if model_type == "xgb":
-                categorical_cols = X_train_fold.select_dtypes(include=['object', 'category']).columns
+                categorical_cols = X_train_fold.select_dtypes(
+                    include=["object", "category"]
+                ).columns
                 if len(categorical_cols) > 0:
                     X_train_fold = pd.get_dummies(X_train_fold, drop_first=True)
                     X_val_fold = pd.get_dummies(X_val_fold, drop_first=True)
@@ -667,32 +684,34 @@ def get_best_params(
                 val_cols = X_val_fold.columns
 
                 if len(train_cols) == 0:
-                    raise ValueError(f"После обработки данных не осталось признаков для обучения. Исходное количество: {X_objective.shape[1]}")
+                    raise ValueError(
+                        f"После обработки данных не осталось признаков для обучения. Исходное количество: {X_objective.shape[1]}"
+                    )
 
                 missing_in_val = set(train_cols) - set(val_cols)
                 if missing_in_val:
-                    add_df = pd.DataFrame({col: 0 for col in missing_in_val}, index=X_val_fold.index)
+                    add_df = pd.DataFrame(dict.fromkeys(missing_in_val, 0), index=X_val_fold.index)
                     X_val_fold = pd.concat([X_val_fold, add_df], axis=1)
 
                 missing_in_train = set(val_cols) - set(train_cols)
                 if missing_in_train:
-                    add_df = pd.DataFrame({col: 0 for col in missing_in_train}, index=X_train_fold.index)
+                    add_df = pd.DataFrame(
+                        dict.fromkeys(missing_in_train, 0), index=X_train_fold.index
+                    )
                     X_train_fold = pd.concat([X_train_fold, add_df], axis=1)
-                
+
                 X_val_fold = X_val_fold[X_train_fold.columns]
 
-            logging.info(f"  - Фолд {i+1}/{n_splits}: Обучение модели...")
+            logging.info(f"  - Фолд {i + 1}/{n_splits}: Обучение модели...")
             if model_type == "lstm":
-                loss = _lstm_fold_loss(
-                    X_train_fold, y_train_fold, X_val_fold, y_val_fold, params
-                )
+                loss = _lstm_fold_loss(X_train_fold, y_train_fold, X_val_fold, y_val_fold, params)
             else:
                 model = train_model_on_fold(
                     X_train_fold, y_train_fold, model_type=model_type.split("_")[0], params=params
                 )
                 y_pred_proba = model.predict_proba(X_val_fold)
                 loss = log_loss(y_val_fold, y_pred_proba, labels=[0, 1, 2])
-            logging.info(f"  - Фолд {i+1}/{n_splits}: Loss = {loss:.4f}")
+            logging.info(f"  - Фолд {i + 1}/{n_splits}: Loss = {loss:.4f}")
             loss_scores.append(loss)
             trial.report(loss, i)
             if trial.should_prune():
@@ -706,7 +725,9 @@ def get_best_params(
                 torch.cuda.empty_cache()
 
         mean_loss = np.mean(loss_scores) if loss_scores else float("inf")
-        logging.info(f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---")
+        logging.info(
+            f"--- ✅ Испытание #{trial.number} завершено. Средний Loss: {mean_loss:.4f} ---"
+        )
         return mean_loss
 
     # SQLite storage для инкрементального накопления (Фаза 3.0.5). Имя студии и
@@ -719,11 +740,11 @@ def get_best_params(
         study_name=study_name,
         storage=storage_url,
         direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=42, multivariate=True, group=True),
+        sampler=optuna.samplers.TPESampler(seed=SEED, multivariate=True, group=True),
         pruner=optuna.pruners.MedianPruner(),
         load_if_exists=True,
     )
-    
+
     # Резюм по ТОТАЛУ триалов (все состояния — complete/pruned/fail, «с прунами»):
     # студия SQLite = источник истины. n_iter = целевое ЧИСЛО ТРИАЛОВ ВСЕГО
     # (warmup=50, полный=110). Прунинг идёт в бюджет → прогрев глушится ровно на
@@ -733,13 +754,16 @@ def get_best_params(
     existing = len(study.trials)
     if existing == 0:
         seed = _warmstart_seed_params(
-            study_name, study_name.rsplit("__v", 1)[0] + "__v", storage_url,
+            study_name,
+            study_name.rsplit("__v", 1)[0] + "__v",
+            storage_url,
         )
         if seed:
             try:
                 study.enqueue_trial(seed, skip_if_exists=True)
-                logging.info(f"🌱 {study_name}: warm-start от прошлого оптимума "
-                             f"({len(seed)} параметров).")
+                logging.info(
+                    f"🌱 {study_name}: warm-start от прошлого оптимума ({len(seed)} параметров)."
+                )
             except Exception as exc:
                 logging.debug(f"warm-start enqueue пропущен: {exc}")
     n_trials_to_run = max(0, n_iter - existing)
@@ -748,22 +772,30 @@ def get_best_params(
     except ValueError:
         best_number = None
     if n_trials_to_run > 0 and _plateaued(existing, best_number, patience):
-        logging.info(f"⏹️ {study_name}: плато — лучший #{best_number}, "
-                     f"{existing - 1 - best_number} триалов без улучшения "
-                     f"(≥ patience={patience}). Стоп на {existing} триалах.")
+        logging.info(
+            f"⏹️ {study_name}: плато — лучший #{best_number}, "
+            f"{existing - 1 - best_number} триалов без улучшения "
+            f"(≥ patience={patience}). Стоп на {existing} триалах."
+        )
     elif n_trials_to_run > 0:
-        logging.info(f"⏳ {study_name}: есть {existing} триалов, докручиваем "
-                     f"до {n_iter} (early-stop patience={patience})...")
-        study.optimize(objective, n_trials=n_trials_to_run,
-                       callbacks=[_make_early_stop(patience)] if patience else None)
+        logging.info(
+            f"⏳ {study_name}: есть {existing} триалов, докручиваем "
+            f"до {n_iter} (early-stop patience={patience})..."
+        )
+        study.optimize(
+            objective,
+            n_trials=n_trials_to_run,
+            callbacks=[_make_early_stop(patience)] if patience else None,
+        )
     else:
         logging.info(f"✅ {study_name}: уже {existing} ≥ {n_iter} триалов — пропуск.")
 
     try:
         best_params = study.best_params
     except ValueError:
-        logging.warning(f"⚠️ {study_name}: нет завершённых триалов (все pruned/fail) — "
-                        f"дефолтные параметры.")
+        logging.warning(
+            f"⚠️ {study_name}: нет завершённых триалов (все pruned/fail) — дефолтные параметры."
+        )
         return {}
     save_best_params(best_params, params_file)
     logging.info(f"✅ Лучшие параметры для {model_name_full}: {best_params}")

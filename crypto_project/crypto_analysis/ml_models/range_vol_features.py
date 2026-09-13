@@ -23,6 +23,7 @@ Yang-Zhang НЕ берём: в 24/7 крипте нет overnight gap → его
 chunk-aware (rolling не пересекает границы chunk_id — non-24/7). Зависимости —
 только numpy/pandas.
 """
+
 from __future__ import annotations
 
 import logging
@@ -30,19 +31,23 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import (
+    MIN_PERIODS_FRAC_DEFAULT as MIN_PERIODS_FRAC,
+)
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_WINDOW = 24            # 1 день при 1h-барах
-MIN_PERIODS_FRAC = 1.0 / 3.0   # доля окна для первого валидного значения
+DEFAULT_WINDOW = 24  # 1 день при 1h-барах
 _LN2 = float(np.log(2.0))
-_EPS = 1e-12
 
 RANGE_VOL_FEATURE_COLUMNS = (
-    "rv_parkinson",          # rolling vol по Parkinson
-    "rv_garman_klass",       # rolling vol по Garman-Klass
-    "rv_rogers_satchell",    # rolling vol по Rogers-Satchell (drift-independent)
+    "rv_parkinson",  # rolling vol по Parkinson
+    "rv_garman_klass",  # rolling vol по Garman-Klass
+    "rv_rogers_satchell",  # rolling vol по Rogers-Satchell (drift-independent)
     "rv_gk_to_close_ratio",  # GK-vol / close-to-close std (intrabar activity)
-    "rv_vol_of_vol",         # rolling std Parkinson-вариации (vol-of-vol)
+    "rv_vol_of_vol",  # rolling std Parkinson-вариации (vol-of-vol)
 )
 
 
@@ -75,16 +80,16 @@ def add_range_vol_features(
 
     o = out[open_col]
     h = out[high_col]
-    l = out[low_col]
+    low = out[low_col]
     c = out[close_col]
 
     # ── per-bar variance estimators (single-bar → look-ahead-safe сами по себе) ──
-    hl = _safe_log_ratio(h, l)            # ln(H/L)
-    co = _safe_log_ratio(c, o)            # ln(C/O)
-    hc = _safe_log_ratio(h, c)            # ln(H/C)
-    ho = _safe_log_ratio(h, o)            # ln(H/O)
-    lc = _safe_log_ratio(l, c)            # ln(L/C)
-    lo = _safe_log_ratio(l, o)            # ln(L/O)
+    hl = _safe_log_ratio(h, low)  # ln(H/L)
+    co = _safe_log_ratio(c, o)  # ln(C/O)
+    hc = _safe_log_ratio(h, c)  # ln(H/C)
+    ho = _safe_log_ratio(h, o)  # ln(H/O)
+    lc = _safe_log_ratio(low, c)  # ln(L/C)
+    lo = _safe_log_ratio(low, o)  # ln(L/O)
 
     var_park = (hl * hl) / (4.0 * _LN2)
     var_gk = 0.5 * (hl * hl) - (2.0 * _LN2 - 1.0) * (co * co)
@@ -95,14 +100,10 @@ def add_range_vol_features(
     park = pd.Series(np.nan, index=out.index)
     gk = pd.Series(np.nan, index=out.index)
     rs = pd.Series(np.nan, index=out.index)
-    cc = pd.Series(np.nan, index=out.index)   # close-to-close std
+    cc = pd.Series(np.nan, index=out.index)  # close-to-close std
     vov = pd.Series(np.nan, index=out.index)  # vol-of-vol
 
-    group_cols: list[str] = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     def _apply(idx: pd.Index) -> None:
         pv = var_park.loc[idx]
@@ -112,23 +113,13 @@ def add_range_vol_features(
         # пересекал границу chunk/series (иначе первый бар чанка = leak).
         logret = np.log(c.loc[idx].clip(lower=_EPS).astype("float64")).diff()
 
-        park.loc[idx] = np.sqrt(
-            pv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0)
-        )
-        gk.loc[idx] = np.sqrt(
-            gv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0)
-        )
-        rs.loc[idx] = np.sqrt(
-            rv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0)
-        )
+        park.loc[idx] = np.sqrt(pv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0))
+        gk.loc[idx] = np.sqrt(gv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0))
+        rs.loc[idx] = np.sqrt(rv.rolling(window, min_periods=min_periods).mean().clip(lower=0.0))
         cc.loc[idx] = logret.rolling(window, min_periods=min_periods).std()
         vov.loc[idx] = pv.rolling(window, min_periods=min_periods).std()
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
     out["rv_parkinson"] = park
     out["rv_garman_klass"] = gk

@@ -1,5 +1,5 @@
 """
-Phase 2.1c — Cross-Asset / Intermarket Feature Engineering.
+Cross-Asset / Intermarket Feature Engineering.
 
 Тесты для `FeatureEngineer.create_cross_asset_features`. Проверяем:
 
@@ -16,38 +16,30 @@ Phase 2.1c — Cross-Asset / Intermarket Feature Engineering.
 * Integration in engineer_features pipeline
 * Chunk-aware rolling для VIX z-score (reset через границу отключения ПК)
 """
+
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import UTC, timedelta
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Helpers
 # ───────────────────────────────────────────────────────────────
 
-def _skeleton(n_hours: int = 24 * 100, series: str = "BTC/USDT") -> pd.DataFrame:
-    """Hourly-bar skeleton без cross-asset колонок."""
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
-
 
 # ───────────────────────────────────────────────────────────────
 # No cross columns → no-op
 # ───────────────────────────────────────────────────────────────
+
 
 class TestCrossAssetNoop:
     def test_empty_df_returns_empty(self):
@@ -56,7 +48,7 @@ class TestCrossAssetNoop:
 
     def test_no_cross_cols_returns_unchanged(self):
         fe = FeatureEngineer()
-        base = _skeleton()
+        base = _skeleton(2400)
         out = fe.create_cross_asset_features(base)
         # Никаких новых cross_*/fear_greed_* колонок
         new_cols = set(out.columns) - set(base.columns)
@@ -67,6 +59,7 @@ class TestCrossAssetNoop:
 # ───────────────────────────────────────────────────────────────
 # BTC dominance
 # ───────────────────────────────────────────────────────────────
+
 
 class TestBtcDominance:
     def test_dominance_change_24h(self):
@@ -102,6 +95,7 @@ class TestBtcDominance:
 # ETH/BTC ratio
 # ───────────────────────────────────────────────────────────────
 
+
 class TestEthBtcRatio:
     def test_eth_btc_change(self):
         fe = FeatureEngineer()
@@ -117,6 +111,7 @@ class TestEthBtcRatio:
 # ───────────────────────────────────────────────────────────────
 # SPX / DXY / Gold
 # ───────────────────────────────────────────────────────────────
+
 
 class TestTraditionalReturns:
     def test_spx_return_24h(self):
@@ -152,6 +147,7 @@ class TestTraditionalReturns:
 # ───────────────────────────────────────────────────────────────
 # VIX
 # ───────────────────────────────────────────────────────────────
+
 
 class TestVixSignals:
     def test_vix_flags(self):
@@ -193,6 +189,7 @@ class TestVixSignals:
 # US10Y
 # ───────────────────────────────────────────────────────────────
 
+
 class TestUs10y:
     def test_us10y_diff_in_basis_points(self):
         fe = FeatureEngineer()
@@ -203,13 +200,15 @@ class TestUs10y:
         out = fe.create_cross_asset_features(df)
         # diff(24) ≈ 0.25 percentage points в конце
         assert out["cross_us10y_change_24h"].iloc[-1] == pytest.approx(
-            0.255, rel=0.05,
+            0.255,
+            rel=0.05,
         )
 
 
 # ───────────────────────────────────────────────────────────────
 # Rolling correlations
 # ───────────────────────────────────────────────────────────────
+
 
 class TestRollingCorrelations:
     def test_pair_spx_correlation_approx_one_for_parallel(self):
@@ -256,22 +255,18 @@ class TestRollingCorrelations:
 # Fear & Greed
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFearGreed:
     def test_fng_flags(self):
         fe = FeatureEngineer()
         n = 10
         df = _skeleton(n_hours=n)
-        df["fear_greed_index"] = [10.0, 20.0, 30.0, 40.0, 50.0,
-                                  60.0, 70.0, 80.0, 90.0, 100.0]
+        df["fear_greed_index"] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
         out = fe.create_cross_asset_features(df)
         # <25 → extreme_fear
-        assert list(out["fear_greed_extreme_fear"]) == (
-            [1, 1] + [0] * 8
-        )
+        assert list(out["fear_greed_extreme_fear"]) == ([1, 1] + [0] * 8)
         # >75 → extreme_greed
-        assert list(out["fear_greed_extreme_greed"]) == (
-            [0] * 7 + [1, 1, 1]
-        )
+        assert list(out["fear_greed_extreme_greed"]) == ([0] * 7 + [1, 1, 1])
 
     def test_fng_change_3d(self):
         fe = FeatureEngineer()
@@ -294,6 +289,7 @@ class TestFearGreed:
 # ───────────────────────────────────────────────────────────────
 # Composite regime score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestRegimeComposite:
     def test_all_bullish_gives_risk_on(self):
@@ -350,6 +346,7 @@ class TestRegimeComposite:
 # Chunk-aware rolling (VIX z-score)
 # ───────────────────────────────────────────────────────────────
 
+
 class TestChunkAwareRolling:
     def test_vix_zscore_resets_across_chunks(self):
         """
@@ -365,16 +362,20 @@ class TestChunkAwareRolling:
 
         dates2 = pd.date_range(
             df1["date"].iloc[-1] + timedelta(days=5),
-            periods=n2, freq="h", tz=UTC,
+            periods=n2,
+            freq="h",
+            tz=UTC,
         )
-        df2 = pd.DataFrame({
-            "series": ["BTC/USDT"] * n2,
-            "date": dates2,
-            "close_price": np.linspace(200, 250, n2),
-            "volume": np.ones(n2) * 1000,
-            "chunk_id": [1] * n2,
-            "cross_vix_price": 15.0,
-        })
+        df2 = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n2,
+                "date": dates2,
+                "close_price": np.linspace(200, 250, n2),
+                "volume": np.ones(n2) * 1000,
+                "chunk_id": [1] * n2,
+                "cross_vix_price": 15.0,
+            }
+        )
 
         df = pd.concat([df1, df2], ignore_index=True)
         out = fe.create_cross_asset_features(df)
@@ -388,24 +389,27 @@ class TestChunkAwareRolling:
 # Integration in engineer_features pipeline
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFullPipelineIntegration:
     def test_engineer_features_calls_cross_block(self):
         fe = FeatureEngineer()
         n = 24 * 30
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-            "cross_btc_dominance": np.linspace(50, 55, n),
-            "cross_vix_price": np.full(n, 14.0),
-            "cross_spx_price": np.linspace(5000, 5100, n),
-            "cross_dxy_price": np.full(n, 103.0),
-            "fear_greed_index": np.linspace(30, 70, n),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+                "cross_btc_dominance": np.linspace(50, 55, n),
+                "cross_vix_price": np.full(n, 14.0),
+                "cross_spx_price": np.linspace(5000, 5100, n),
+                "cross_dxy_price": np.full(n, 103.0),
+                "fear_greed_index": np.linspace(30, 70, n),
+            }
+        )
         out = fe.engineer_features(df)
         # cross-asset фичи должны появиться в итоговой wide-таблице.
         for col in (
@@ -422,15 +426,55 @@ class TestFullPipelineIntegration:
         """Regression guard: старый unified без cross_* не ломает pipeline."""
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+            }
+        )
         out = fe.engineer_features(df)
         assert not any(c.startswith("cross_") for c in out.columns)
         assert not any(c.startswith("fear_greed_") for c in out.columns)
+
+
+# ───────────────────────────────────────────────────────────────
+# Look-ahead
+# ───────────────────────────────────────────────────────────────
+
+
+class TestLookAhead:
+    """Здесь окна самые длинные в проекте (до 30d/90d) — и теста не было."""
+
+    def _cross_frame(self, n: int) -> pd.DataFrame:
+        rng = np.random.default_rng(14)
+        df = _skeleton(n_hours=n)
+        df["cross_btc_dominance"] = 50.0 + np.cumsum(rng.normal(0.0, 0.05, n))
+        df["cross_eth_btc_ratio"] = 0.05 + np.cumsum(rng.normal(0.0, 1e-4, n))
+        df["cross_spx_price"] = 5000.0 + np.cumsum(rng.normal(0.0, 1.0, n))
+        df["cross_dxy_price"] = 104.0 + np.cumsum(rng.normal(0.0, 0.02, n))
+        df["cross_gold_price"] = 2000.0 + np.cumsum(rng.normal(0.0, 0.5, n))
+        df["cross_vix_price"] = 16.0 + np.abs(rng.normal(0.0, 0.3, n))
+        df["cross_us10y_yield"] = 4.0 + np.cumsum(rng.normal(0.0, 0.005, n))
+        df["fear_greed_index"] = rng.integers(10, 90, n).astype(float)
+        return df
+
+    def test_value_stable_when_future_appended(self):
+        fe = FeatureEngineer()
+        n, cut = 24 * 60, 24 * 45
+        full = fe.create_cross_asset_features(self._cross_frame(n))
+        partial = fe.create_cross_asset_features(self._cross_frame(n).iloc[: cut + 1].copy())
+
+        base_cols = set(self._cross_frame(4).columns)
+        new_cols = [c for c in full.columns if c not in base_cols]
+        assert new_cols, "не нашли ни одной новой колонки — тест потерял смысл"
+        for c in new_cols:
+            a, b = full[c].iloc[cut], partial[c].iloc[cut]
+            if isinstance(a, str) or isinstance(b, str):
+                assert a == b, c
+                continue
+            assert np.isclose(float(a), float(b), atol=1e-9, equal_nan=True), c

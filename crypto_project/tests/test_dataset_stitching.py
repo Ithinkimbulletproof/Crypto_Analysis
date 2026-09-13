@@ -1,13 +1,14 @@
 """
-Phase 2.1 — Dataset stitching helpers.
+Dataset stitching helpers.
 
 Тесты для `preprocess/dataset_stitching.py` — чистые утилиты
 (gap detection, chunk IDs, rolling-by-chunk, forward-fill-with-max-gap).
 Без DB и без Django — только pandas.
 """
+
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -23,13 +24,13 @@ from crypto_analysis.preprocess.dataset_stitching import (
     rolling_by_chunk,
 )
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # detect_time_gaps
 # ───────────────────────────────────────────────────────────────
+
 
 class TestDetectTimeGaps:
     def test_empty_series_returns_empty(self):
@@ -43,11 +44,15 @@ class TestDetectTimeGaps:
         assert not result.any(), "Нет дыр при ровном hourly bar"
 
     def test_single_gap_detected(self):
-        ts = pd.to_datetime([
-            "2024-01-01T00:00", "2024-01-01T01:00",
-            "2024-01-01T05:00",  # пропущено 3 часа
-            "2024-01-01T06:00",
-        ], utc=True).to_series()
+        ts = pd.to_datetime(
+            [
+                "2024-01-01T00:00",
+                "2024-01-01T01:00",
+                "2024-01-01T05:00",  # пропущено 3 часа
+                "2024-01-01T06:00",
+            ],
+            utc=True,
+        ).to_series()
         result = detect_time_gaps(ts.reset_index(drop=True), threshold=timedelta(minutes=90))
         assert list(result) == [False, False, True, False]
 
@@ -58,17 +63,29 @@ class TestDetectTimeGaps:
 
     def test_threshold_boundary_exclusive(self):
         # gap ровно 90 мин (= threshold) НЕ считается gap'ом (строгое >).
-        ts = pd.to_datetime([
-            "2024-01-01T00:00",
-            "2024-01-01T01:30",
-        ], utc=True).to_series().reset_index(drop=True)
+        ts = (
+            pd.to_datetime(
+                [
+                    "2024-01-01T00:00",
+                    "2024-01-01T01:30",
+                ],
+                utc=True,
+            )
+            .to_series()
+            .reset_index(drop=True)
+        )
         result = detect_time_gaps(ts, threshold=timedelta(minutes=90))
         assert not result.any()
 
     def test_accepts_naive_datetimes(self):
-        ts = pd.Series(pd.to_datetime([
-            "2024-01-01T00:00", "2024-01-01T04:00",
-        ]))
+        ts = pd.Series(
+            pd.to_datetime(
+                [
+                    "2024-01-01T00:00",
+                    "2024-01-01T04:00",
+                ]
+            )
+        )
         result = detect_time_gaps(ts, threshold=timedelta(minutes=90))
         assert result.iloc[1]
 
@@ -76,6 +93,7 @@ class TestDetectTimeGaps:
 # ───────────────────────────────────────────────────────────────
 # assign_chunk_ids
 # ───────────────────────────────────────────────────────────────
+
 
 class TestAssignChunkIds:
     def test_empty_series(self):
@@ -90,19 +108,37 @@ class TestAssignChunkIds:
         assert out.dtype == np.int64
 
     def test_increments_on_chunk_threshold_exceeded(self):
-        ts = pd.to_datetime([
-            "2024-01-01T00:00", "2024-01-01T01:00", "2024-01-01T02:00",
-            "2024-01-02T00:00",  # gap = 22h > 4h threshold
-            "2024-01-02T01:00",
-            "2024-01-05T00:00",  # ещё gap
-        ], utc=True).to_series().reset_index(drop=True)
+        ts = (
+            pd.to_datetime(
+                [
+                    "2024-01-01T00:00",
+                    "2024-01-01T01:00",
+                    "2024-01-01T02:00",
+                    "2024-01-02T00:00",  # gap = 22h > 4h threshold
+                    "2024-01-02T01:00",
+                    "2024-01-05T00:00",  # ещё gap
+                ],
+                utc=True,
+            )
+            .to_series()
+            .reset_index(drop=True)
+        )
         out = assign_chunk_ids(ts, gap_threshold=timedelta(hours=4))
         assert list(out) == [0, 0, 0, 1, 1, 2]
 
     def test_monotonic_non_decreasing(self):
-        ts = pd.to_datetime([
-            "2024-01-01T00:00", "2024-01-05T00:00", "2024-01-10T00:00",
-        ], utc=True).to_series().reset_index(drop=True)
+        ts = (
+            pd.to_datetime(
+                [
+                    "2024-01-01T00:00",
+                    "2024-01-05T00:00",
+                    "2024-01-10T00:00",
+                ],
+                utc=True,
+            )
+            .to_series()
+            .reset_index(drop=True)
+        )
         out = assign_chunk_ids(ts, gap_threshold=timedelta(hours=4))
         diff = out.diff().dropna()
         assert (diff >= 0).all()
@@ -112,12 +148,12 @@ class TestAssignChunkIds:
 # annotate_time_structure
 # ───────────────────────────────────────────────────────────────
 
+
 def _toy_df(series_blocks: dict[str, list[str]]) -> pd.DataFrame:
     """``{"BTC/USDT": ["...T00:00", "...T01:00"]}`` → DataFrame."""
     rows = []
     for sym, timestamps in series_blocks.items():
-        for t in timestamps:
-            rows.append({"series": sym, "date": t, "close_price": 100.0})
+        rows.extend({"series": sym, "date": t, "close_price": 100.0} for t in timestamps)
     df = pd.DataFrame(rows)
     df["date"] = pd.to_datetime(df["date"], utc=True)
     return df
@@ -136,17 +172,23 @@ class TestAnnotateTimeStructure:
             annotate_time_structure(df, time_col="date")
 
     def test_per_series_independent_chunk_ids(self):
-        df = _toy_df({
-            "BTC/USDT": [
-                "2024-01-01T00:00", "2024-01-01T01:00",
-                "2024-01-02T00:00",  # gap → chunk 1
-            ],
-            "ETH/USDT": [
-                "2024-01-01T00:00", "2024-01-01T01:00", "2024-01-01T02:00",
-            ],
-        })
+        df = _toy_df(
+            {
+                "BTC/USDT": [
+                    "2024-01-01T00:00",
+                    "2024-01-01T01:00",
+                    "2024-01-02T00:00",  # gap → chunk 1
+                ],
+                "ETH/USDT": [
+                    "2024-01-01T00:00",
+                    "2024-01-01T01:00",
+                    "2024-01-01T02:00",
+                ],
+            }
+        )
         out = annotate_time_structure(
-            df, gap_threshold=timedelta(minutes=90),
+            df,
+            gap_threshold=timedelta(minutes=90),
             chunk_threshold=timedelta(hours=4),
         )
         btc = out[out["series"] == "BTC/USDT"].reset_index(drop=True)
@@ -155,10 +197,12 @@ class TestAnnotateTimeStructure:
         assert list(eth["chunk_id"]) == [0, 0, 0]
 
     def test_has_gap_per_series(self):
-        df = _toy_df({
-            "BTC/USDT": ["2024-01-01T00:00", "2024-01-01T05:00"],
-            "ETH/USDT": ["2024-01-01T00:00", "2024-01-01T01:00"],
-        })
+        df = _toy_df(
+            {
+                "BTC/USDT": ["2024-01-01T00:00", "2024-01-01T05:00"],
+                "ETH/USDT": ["2024-01-01T00:00", "2024-01-01T01:00"],
+            }
+        )
         out = annotate_time_structure(df)
         btc = out[out["series"] == "BTC/USDT"].sort_values("date").reset_index(drop=True)
         eth = out[out["series"] == "ETH/USDT"].sort_values("date").reset_index(drop=True)
@@ -166,9 +210,15 @@ class TestAnnotateTimeStructure:
         assert not eth.iloc[1]["has_gap"]
 
     def test_time_since_last_bar_minutes(self):
-        df = _toy_df({"BTC/USDT": [
-            "2024-01-01T00:00", "2024-01-01T01:00", "2024-01-01T04:30",
-        ]})
+        df = _toy_df(
+            {
+                "BTC/USDT": [
+                    "2024-01-01T00:00",
+                    "2024-01-01T01:00",
+                    "2024-01-01T04:30",
+                ]
+            }
+        )
         out = annotate_time_structure(df).sort_values("date").reset_index(drop=True)
         assert pd.isna(out.iloc[0]["time_since_last_bar_minutes"])
         assert out.iloc[1]["time_since_last_bar_minutes"] == pytest.approx(60.0)
@@ -179,22 +229,23 @@ class TestAnnotateTimeStructure:
 # rolling_by_chunk — критичный тест на отсутствие leakage через gap
 # ───────────────────────────────────────────────────────────────
 
+
 class TestRollingByChunk:
     def _mk(self, values: list[float], gaps_at: list[int]) -> pd.DataFrame:
         base = datetime(2024, 1, 1, tzinfo=UTC)
         ts = []
         cur = base
         for i in range(len(values)):
-            if i in gaps_at:
-                cur = cur + timedelta(hours=10)  # большой gap → новый chunk
-            else:
-                cur = cur + timedelta(hours=1)
+            # большой gap (10 часов) → новый chunk_id
+            cur += timedelta(hours=10) if i in gaps_at else timedelta(hours=1)
             ts.append(cur)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * len(values),
-            "date": pd.to_datetime(ts, utc=True),
-            "x": values,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * len(values),
+                "date": pd.to_datetime(ts, utc=True),
+                "x": values,
+            }
+        )
         return annotate_time_structure(df)
 
     def test_rolling_does_not_cross_chunk_boundary(self):
@@ -208,7 +259,9 @@ class TestRollingByChunk:
         assert list(result) == pytest.approx(expected)
 
     def test_missing_chunk_col_raises(self):
-        df = pd.DataFrame({"series": ["X"], "date": [pd.Timestamp("2024-01-01", tz=UTC)], "x": [1.0]})
+        df = pd.DataFrame(
+            {"series": ["X"], "date": [pd.Timestamp("2024-01-01", tz=UTC)], "x": [1.0]}
+        )
         with pytest.raises(KeyError):
             rolling_by_chunk(df, "x", window=2)
 
@@ -222,33 +275,46 @@ class TestRollingByChunk:
 # forward_fill_with_max_gap
 # ───────────────────────────────────────────────────────────────
 
+
 class TestForwardFillWithMaxGap:
     def test_basic_ffill_within_gap(self):
-        df = pd.DataFrame({
-            "date": pd.to_datetime([
-                "2024-01-01T00:00",
-                "2024-01-01T01:00",
-                "2024-01-01T02:00",
-            ], utc=True),
-            "fear_greed_index": [50.0, np.nan, np.nan],
-        })
+        df = pd.DataFrame(
+            {
+                "date": pd.to_datetime(
+                    [
+                        "2024-01-01T00:00",
+                        "2024-01-01T01:00",
+                        "2024-01-01T02:00",
+                    ],
+                    utc=True,
+                ),
+                "fear_greed_index": [50.0, np.nan, np.nan],
+            }
+        )
         out = forward_fill_with_max_gap(
-            df, value_cols=["fear_greed_index"],
+            df,
+            value_cols=["fear_greed_index"],
             max_gap=timedelta(days=2),
         )
         assert list(out["fear_greed_index"]) == [50.0, 50.0, 50.0]
 
     def test_stops_ffill_after_max_gap(self):
-        df = pd.DataFrame({
-            "date": pd.to_datetime([
-                "2024-01-01T00:00",
-                "2024-01-03T00:00",  # 2 дня после последнего известного
-                "2024-01-04T00:00",  # 3 дня → > 2d лимита
-            ], utc=True),
-            "sent_score": [0.5, np.nan, np.nan],
-        })
+        df = pd.DataFrame(
+            {
+                "date": pd.to_datetime(
+                    [
+                        "2024-01-01T00:00",
+                        "2024-01-03T00:00",  # 2 дня после последнего известного
+                        "2024-01-04T00:00",  # 3 дня → > 2d лимита
+                    ],
+                    utc=True,
+                ),
+                "sent_score": [0.5, np.nan, np.nan],
+            }
+        )
         out = forward_fill_with_max_gap(
-            df, value_cols=["sent_score"],
+            df,
+            value_cols=["sent_score"],
             max_gap=timedelta(days=2),
         )
         # Бар в 00:00 01-03 = 2 дня, это НЕ больше 2 дней → ffill
@@ -258,16 +324,25 @@ class TestForwardFillWithMaxGap:
         assert pd.isna(out.iloc[2]["sent_score"])
 
     def test_group_col_isolates_series(self):
-        df = pd.DataFrame({
-            "date": pd.to_datetime([
-                "2024-01-01", "2024-01-02",
-                "2024-01-01", "2024-01-02",
-            ], utc=True),
-            "series": ["BTC/USDT", "BTC/USDT", "ETH/USDT", "ETH/USDT"],
-            "val": [1.0, np.nan, 5.0, np.nan],
-        })
+        df = pd.DataFrame(
+            {
+                "date": pd.to_datetime(
+                    [
+                        "2024-01-01",
+                        "2024-01-02",
+                        "2024-01-01",
+                        "2024-01-02",
+                    ],
+                    utc=True,
+                ),
+                "series": ["BTC/USDT", "BTC/USDT", "ETH/USDT", "ETH/USDT"],
+                "val": [1.0, np.nan, 5.0, np.nan],
+            }
+        )
         out = forward_fill_with_max_gap(
-            df, value_cols=["val"], max_gap=timedelta(days=2),
+            df,
+            value_cols=["val"],
+            max_gap=timedelta(days=2),
             group_col="series",
         )
         btc = out[out["series"] == "BTC/USDT"].sort_values("date")
@@ -284,6 +359,7 @@ class TestForwardFillWithMaxGap:
 # ───────────────────────────────────────────────────────────────
 # Default constants sanity
 # ───────────────────────────────────────────────────────────────
+
 
 def test_default_thresholds_are_sensible():
     assert DEFAULT_GAP_THRESHOLD < DEFAULT_CHUNK_THRESHOLD, (

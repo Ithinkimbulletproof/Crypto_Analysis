@@ -13,18 +13,18 @@ JSON-файл не импортируется дважды.
     python manage.py import_wf_reports --dry-run
     python manage.py import_wf_reports --dir models/wf_reports
 """
+
 from __future__ import annotations
 
 import json
-import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from django.core.management.base import BaseCommand
 
 from crypto_analysis.models import WalkForwardResult
-
+from crypto_analysis.symbols import to_slash
 
 WF_FILENAME_RE = re.compile(
     r"^wf_(?P<currency>.+?)_(?P<horizon>\d+[hd])_"
@@ -44,9 +44,9 @@ class Command(BaseCommand):
         dry_run = opts["dry_run"]
 
         if not report_dir.exists():
-            self.stdout.write(self.style.WARNING(
-                f"Директория {report_dir} не найдена — нечего импортировать"
-            ))
+            self.stdout.write(
+                self.style.WARNING(f"Директория {report_dir} не найдена — нечего импортировать")
+            )
             return
 
         files = sorted(report_dir.glob("wf_*.json"))
@@ -56,9 +56,7 @@ class Command(BaseCommand):
 
         self.stdout.write(f"Найдено {len(files)} JSON-отчётов в {report_dir}")
 
-        existing_paths = set(
-            WalkForwardResult.objects.values_list("report_path", flat=True)
-        )
+        existing_paths = set(WalkForwardResult.objects.values_list("report_path", flat=True))
 
         created = 0
         skipped_existing = 0
@@ -71,7 +69,7 @@ class Command(BaseCommand):
                 continue
 
             try:
-                with open(fpath, "r", encoding="utf-8") as f:
+                with open(fpath, encoding="utf-8") as f:
                     report = json.load(f)
             except Exception as e:
                 self.stderr.write(self.style.ERROR(f"Read error {fpath}: {e}"))
@@ -79,7 +77,7 @@ class Command(BaseCommand):
                 continue
 
             currency = report.get("currency") or _parse_currency_from_name(fpath.name)
-            horizon  = report.get("horizon")  or _parse_horizon_from_name(fpath.name)
+            horizon = report.get("horizon") or _parse_horizon_from_name(fpath.name)
             if not currency or not horizon:
                 skipped_error += 1
                 continue
@@ -121,22 +119,26 @@ class Command(BaseCommand):
                 gate_reasons=gate_reasons,
                 recommendation=recommendation,
                 report_path=path_str,
-                raw_metrics={k: v for k, v in report.items()
-                             if isinstance(v, (int, float, str, bool, list, dict, type(None)))},
+                raw_metrics={
+                    k: v
+                    for k, v in report.items()
+                    if isinstance(v, (int, float, str, bool, list, dict, type(None)))
+                },
             )
             created += 1
 
-        self.stdout.write(self.style.SUCCESS(
-            f"Импортировано: {created} | уже было: {skipped_existing} | "
-            f"ошибок: {skipped_error}"
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Импортировано: {created} | уже было: {skipped_existing} | ошибок: {skipped_error}"
+            )
+        )
 
 
 def _parse_currency_from_name(name: str) -> str:
     m = WF_FILENAME_RE.match(name)
     if not m:
         return ""
-    return m.group("currency").replace("_", "/")
+    return to_slash(m.group("currency"))
 
 
 def _parse_horizon_from_name(name: str) -> str:
@@ -153,9 +155,7 @@ def _parse_report_timestamp(ts_raw, fname: str) -> datetime:
     m = WF_FILENAME_RE.match(fname)
     if m:
         try:
-            return datetime.strptime(m.group("ts"), "%Y%m%d_%H%M%S").replace(
-                tzinfo=timezone.utc
-            )
+            return datetime.strptime(m.group("ts"), "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
         except Exception:
             pass
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)

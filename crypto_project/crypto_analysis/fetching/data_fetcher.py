@@ -1,33 +1,33 @@
-import os
-import time
+"""
+Первичная загрузка рыночных данных: OHLCV с биржи (ccxt/Bybit), традиционные
+активы (yfinance), Fear & Greed и деривативы Bybit (funding / OI / long-short).
+
+Логирование настраивается централизованно в settings.LOGGING, .env читает
+settings.py — здесь ни того, ни другого не делаем.
+"""
+
 import asyncio
-import platform
 import logging
-from datetime import datetime, timezone, timedelta
-
+import os
+import platform
+import time
 import warnings
-
-warnings.filterwarnings("ignore", category=RuntimeWarning, module="yfinance")
-
-if platform.system() == "Windows":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 
 import ccxt
 import ccxt.async_support as ccxt_async
-import yfinance as yf
 import pandas as pd
-import requests
-from dotenv import load_dotenv
-from django.db.models import Max
-from django.db import close_old_connections
+import yfinance as yf
 from asgiref.sync import sync_to_async
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from django.db import close_old_connections
+from django.db.models import Max
 
+from crypto_analysis.fetching import _http
+from crypto_analysis.fetching._db import bulk_save_with_fallback
 from crypto_analysis.models import MarketData
+from crypto_analysis.symbols import to_exchange_symbol, to_underscore
 
-load_dotenv()
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 HISTORY_DAYS = 365 * 6
@@ -35,10 +35,23 @@ DERIV_REQUEST_PAUSE_SEC = 0.2
 DERIV_MAX_RETRIES = 5
 DERIV_RETRY_BACKOFF_BASE = 3.0
 DERIV_SESSION_TIMEOUT = 30
+DERIV_PAGE_LOG_EVERY = 50  # каждые N страниц бэкфилла пишем прогресс
+YF_DOWNLOAD_RETRIES = 3
+YF_RETRY_PAUSE_SEC = 1
+YF_PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
+
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="yfinance")
+
+# Политику event loop нужно выставить ДО создания цикла (asyncio.run вызывает
+# management-команда, импортируя этот модуль), поэтому вызов на импорте:
+# на Windows ccxt/aiohttp требуют Selector-политику вместо Proactor.
+if platform.system() == "Windows":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 def get_default_start_date():
-    start_date = datetime.now() - timedelta(days=HISTORY_DAYS)
+    """Нижняя граница загрузки OHLCV в миллисекундах (UTC, как и весь модуль)."""
+    start_date = datetime.now(UTC) - timedelta(days=HISTORY_DAYS)
     return int(start_date.timestamp() * 1000)
 
 
@@ -63,79 +76,63 @@ def get_since(last_date, default_start_date):
 @sync_to_async
 def get_last_date(symbol):
     try:
-        last_date = MarketData.objects.filter(cryptocurrency=symbol).aggregate(
-            Max("date")
-        )["date__max"]
+        last_date = MarketData.objects.filter(cryptocurrency=symbol).aggregate(Max("date"))[
+            "date__max"
+        ]
         logger.info(f"Последняя дата для {symbol}: {last_date}")
         return last_date
     except Exception as e:
-        logger.error(f"Ошибка при получении последней даты: {str(e)}")
+        logger.error(f"Ошибка при получении последней даты: {e!s}")
         return None
 
 
 @sync_to_async
 def store_data_bulk(all_data):
+    """
+    Сохранить свечи в MarketData.
+
+    all_data: [(symbol, exchange_id, ts_ms, open, high, low, close, volume), …].
+    Источник ровно один (Bybit), поэтому усреднения OHLCV между биржами нет:
+    повтор одной и той же свечи внутри пачки (перекрытие страниц) схлопывается
+    по последнему значению, а уже сохранённые строки отсекаются проверкой
+    существующих.
+    """
     close_old_connections()
     if not all_data:
         return
 
-    grouped_data = {}
-    for item in all_data:
-        symbol, exchange, timestamp = item[0], item[1], item[2]
-        key = (symbol, timestamp)
-        if key not in grouped_data:
-            grouped_data[key] = []
-        grouped_data[key].append(item)
+    candles: dict[tuple[str, datetime], tuple] = {}
+    for symbol, _exchange_id, ts_ms, open_p, high_p, low_p, close_p, volume in all_data:
+        dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC)
+        candles[(symbol, dt)] = (open_p, high_p, low_p, close_p, volume)
 
-    averaged_records = []
-    for key in grouped_data:
-        symbol, timestamp = key
-        group = grouped_data[key]
-
-        opens = [x[3] for x in group]
-        highs = [x[4] for x in group]
-        lows = [x[5] for x in group]
-        closes = [x[6] for x in group]
-        volumes = [x[7] for x in group]
-
-        avg_open = sum(opens) / len(opens)
-        max_high = max(highs)
-        min_low = min(lows)
-        avg_close = sum(closes) / len(closes)
-        total_volume = sum(volumes)
-
-        averaged_records.append(
-            (symbol, timestamp, avg_open, max_high, min_low, avg_close, total_volume)
-        )
-
+    dates = [dt for _, dt in candles]
+    # Диапазон вместо декартова date__in: список IN на десятки тысяч дат
+    # превращал первую полную загрузку в многоминутную паузу без единого лога.
     existing = set(
         MarketData.objects.filter(
-            cryptocurrency__in=[d[0] for d in averaged_records],
-            date__in=[
-                datetime.fromtimestamp(d[1] / 1000, tz=timezone.utc)
-                for d in averaged_records
-            ],
+            cryptocurrency__in={symbol for symbol, _ in candles},
+            date__range=(min(dates), max(dates)),
         ).values_list("cryptocurrency", "date")
     )
 
     new_data = [
         MarketData(
             cryptocurrency=symbol,
-            date=datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc),
-            open_price=open,
-            high_price=high,
-            low_price=low,
-            close_price=close,
+            date=dt,
+            open_price=open_p,
+            high_price=high_p,
+            low_price=low_p,
+            close_price=close_p,
             volume=volume,
         )
-        for (symbol, timestamp, open, high, low, close, volume) in averaged_records
-        if (symbol, datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc))
-        not in existing
+        for (symbol, dt), (open_p, high_p, low_p, close_p, volume) in candles.items()
+        if (symbol, dt) not in existing
     ]
 
     if new_data:
         MarketData.objects.bulk_create(new_data, batch_size=1000)
-        logger.info(f"Сохранено {len(new_data)} агрегированных записей")
+        logger.info(f"Сохранено {len(new_data)} записей")
     else:
         logger.info("Нет новых данных для сохранения")
 
@@ -186,7 +183,7 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe, las
         await asyncio.gather(*tasks)
 
     except Exception as e:
-        logger.error(f"Ошибка на бирже {exchange.id}: {str(e)}")
+        logger.error(f"Ошибка на бирже {exchange.id}: {e!s}")
     finally:
         await exchange.close()
 
@@ -194,6 +191,7 @@ async def process_exchange(exchange, symbols, default_start_date, timeframe, las
 async def fetch_crypto_data():
     exchanges = [ccxt_async.bybit()]
     from django.conf import settings as django_settings
+
     # Объединяем CRYPTOPAIRS и SIGNAL_PAIRS без дублей, т.к. обучение/данные
     # должны покрывать как фоновые, так и сигнальные пары.
     symbols_set = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
@@ -203,7 +201,7 @@ async def fetch_crypto_data():
 
     logger.info(f"Загрузка криптовалютных данных для пар: {symbols}")
 
-    # Последняя дата по каждой паре — один раз (иначе лог x2 из-за двух бирж)
+    # Последняя дата по каждой паре — один раз, до раздачи задач по биржам.
     last_dates = {}
     for symbol in symbols:
         last_dates[symbol] = await get_last_date(symbol)
@@ -218,47 +216,18 @@ async def fetch_crypto_data():
     logger.info("Загрузка криптовалютных данных завершена")
 
 
-def get_scalar(val, colname, ticker, i, logger):
-    if isinstance(val, (list, tuple)):
-        if len(val) == 0:
-            return None
-        val = val[0]
-    if (
-        hasattr(val, "shape")
-        and hasattr(val, "__getitem__")
-        and getattr(val, "shape", None)
-        and val.shape != ()
-    ):
-        # Дубликаты столбцов (напр. два Open) → берём первый элемент
-        try:
-            val = val.iloc[0] if hasattr(val, "iloc") else val.flat[0]
-        except Exception:
-            logger.error(f"{ticker} строка {i}: {colname} — массив: {val}")
-            return None
-    if hasattr(val, "item"):
-        try:
-            val = val.item()
-        except Exception as e:
-            logger.error(
-                f"{ticker} строка {i}: {colname} — ошибка .item(): {e}, значение: {val}"
-            )
-            return None
-    try:
-        return float(val)
-    except Exception as e:
-        logger.error(
-            f"{ticker} строка {i}: {colname} — не удалось привести к float: {e}, значение: {val}"
-        )
-        return None
-
-
-def _yf_download_safe(ticker, interval, period="max", retries=3):
+def _yf_download_safe(ticker, interval, period="max", retries=YF_DOWNLOAD_RETRIES):
     """Download with retry and MultiIndex flattening."""
     for attempt in range(retries):
         try:
             df = yf.download(
-                ticker, interval=interval, period=period,
-                auto_adjust=True, repair=True, threads=False, progress=False,
+                ticker,
+                interval=interval,
+                period=period,
+                auto_adjust=True,
+                repair=True,
+                threads=False,
+                progress=False,
             )
             if df is None or not hasattr(df, "empty"):
                 continue
@@ -268,9 +237,45 @@ def _yf_download_safe(ticker, interval, period="max", retries=3):
                 continue
             return df
         except Exception as e:
-            logger.warning(f"yfinance {ticker} ({interval}) attempt {attempt+1}/{retries}: {e}")
-            time.sleep(1)
+            logger.warning(f"yfinance {ticker} ({interval}) attempt {attempt + 1}/{retries}: {e}")
+            time.sleep(YF_RETRY_PAUSE_SEC)
     return None
+
+
+def _normalize_yf_frame(df: pd.DataFrame, ticker: str) -> pd.DataFrame | None:
+    """
+    Привести выгрузку yfinance к колонкам ``dt, Open, High, Low, Close, Volume``.
+
+    Весь разбор делается над фреймом целиком: yfinance иногда отдаёт MultiIndex
+    (разворачивается в _yf_download_safe) и дубликаты колонок, а даты приходят
+    и наивными, и с чужой таймзоной. Строки с непарсящейся датой или ценой
+    отбрасываются — как и раньше, но без защитного разбора каждой ячейки.
+    """
+    df = df.reset_index()
+    # Дубликаты колонок (два 'Open') — берём первый.
+    df = df.loc[:, ~df.columns.duplicated()]
+
+    date_col = next((c for c in ("Datetime", "Date", "index") if c in df.columns), None)
+    if date_col is None:
+        logger.warning(f"Не найден столбец даты для {ticker}")
+        return None
+
+    missing = [c for c in YF_PRICE_COLUMNS if c not in df.columns]
+    if missing:
+        logger.warning(f"{ticker}: нет колонок {missing} в выгрузке yfinance")
+        return None
+
+    frame = df[[date_col, *YF_PRICE_COLUMNS]].rename(columns={date_col: "dt"})
+    frame["dt"] = pd.to_datetime(frame["dt"], utc=True, errors="coerce")
+    frame[YF_PRICE_COLUMNS] = frame[YF_PRICE_COLUMNS].apply(pd.to_numeric, errors="coerce")
+    frame["Volume"] = frame["Volume"].fillna(0.0)
+
+    before = len(frame)
+    frame = frame.dropna(subset=["dt", "Open", "High", "Low", "Close"])
+    dropped = before - len(frame)
+    if dropped:
+        logger.warning(f"{ticker}: отброшено {dropped} строк с некорректной датой или ценой")
+    return frame
 
 
 def fetch_and_save_ticker_data(args):
@@ -285,73 +290,31 @@ def fetch_and_save_ticker_data(args):
                 logger.warning(f"Нет данных для {ticker} даже на дневном интервале.")
                 return f"{ticker}: нет данных"
         logger.info(f"Загружено {len(df)} записей для {ticker}")
-        df = df.reset_index()
-        date_col = None
-        for candidate in ["Datetime", "Date", "index"]:
-            if candidate in df.columns:
-                date_col = candidate
-                break
-        if date_col is None:
-            logger.warning(f"Не найден столбец даты для {ticker}")
-            return f"{ticker}: нет столбца даты"
+        frame = _normalize_yf_frame(df, ticker)
+        if frame is None:
+            return f"{ticker}: нет пригодных данных"
+
         logger.info(f"Получение существующих дат для {ticker}...")
         existing_dates = set(
-            MarketData.objects.filter(cryptocurrency=name).values_list(
-                "date", flat=True
-            )
+            MarketData.objects.filter(cryptocurrency=name).values_list("date", flat=True)
         )
         logger.info(f"Найдено {len(existing_dates)} существующих записей для {ticker}.")
+
         new_records = []
         skipped = 0
-        for i, (_, row) in enumerate(df.iterrows()):
-            try:
-                dt = row[date_col]
-                if hasattr(dt, "item"):
-                    dt = dt.item()
-            except Exception as e:
-                logger.error(f"Ошибка извлечения даты для {ticker} на строке {i}: {e}")
-                continue
-            if pd.isna(dt) or dt is None:
-                continue
-            if not isinstance(dt, pd.Timestamp):
-                try:
-                    dt = pd.to_datetime(dt)
-                except Exception as e:
-                    logger.error(
-                        f"Ошибка преобразования даты для {ticker} на строке {i}: {e}"
-                    )
-                    continue
-            if pd.isna(dt):
-                continue
-            try:
-                if dt.tz is None:
-                    dt = dt.tz_localize("UTC")
-                elif str(dt.tz) != "UTC":
-                    dt = dt.tz_convert("UTC")
-            except Exception as e:
-                logger.error(f"Ошибка локализации даты для {ticker} на строке {i}: {e}")
-                continue
-            if dt in existing_dates:
+        for row in frame.itertuples(index=False):
+            if row.dt in existing_dates:
                 skipped += 1
                 continue
-            open_price = get_scalar(row["Open"], "Open", ticker, i, logger)
-            high_price = get_scalar(row["High"], "High", ticker, i, logger)
-            low_price = get_scalar(row["Low"], "Low", ticker, i, logger)
-            close_price = get_scalar(row["Close"], "Close", ticker, i, logger)
-            volume_value = get_scalar(row["Volume"], "Volume", ticker, i, logger)
-            if None in (open_price, high_price, low_price, close_price, volume_value):
-                continue
-            if pd.isna(volume_value):
-                volume_value = 0.0
             new_records.append(
                 MarketData(
                     cryptocurrency=name,
-                    date=dt,
-                    open_price=open_price,
-                    high_price=high_price,
-                    low_price=low_price,
-                    close_price=close_price,
-                    volume=volume_value,
+                    date=row.dt,
+                    open_price=row.Open,
+                    high_price=row.High,
+                    low_price=row.Low,
+                    close_price=row.Close,
+                    volume=row.Volume,
                 )
             )
         if new_records:
@@ -359,16 +322,14 @@ def fetch_and_save_ticker_data(args):
             logger.info(f"Сохранено {len(new_records)} новых записей для {ticker}.")
         return f"{ticker}: сохранено {len(new_records)}, пропущено {skipped}"
     except Exception as e:
-        logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {str(e)}")
-        return f"{ticker}: ошибка - {str(e)}"
+        logger.error(f"Непредвиденная ошибка при загрузке {ticker}: {e!s}")
+        return f"{ticker}: ошибка - {e!s}"
 
 
 def fetch_traditional_assets():
     traditional_assets = get_traditional_assets()
     if not traditional_assets:
-        logger.info(
-            "Традиционные активы не настроены в переменной окружения TRADITIONAL_ASSETS"
-        )
+        logger.info("Традиционные активы не настроены в переменной окружения TRADITIONAL_ASSETS")
         return
     logger.info(f"Загрузка традиционных активов: {list(traditional_assets.keys())}")
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -397,70 +358,73 @@ def fetch_fear_greed_index():
         from crypto_analysis.models import SentimentData
 
         url = "https://api.alternative.me/fng/?limit=0&format=json"
-        resp = requests.get(url, timeout=30)
+        # Ретраи, обработка 429 и мягкая деградация — в общем HTTP-слое.
+        payload = _http.get_json(url, label="F&G", log=logger) or {}
 
-        if resp.status_code != 200:
-            logger.error(f"Ошибка загрузки F&G Index: {resp.status_code}")
-            return
-
-        data = resp.json().get("data", [])
+        data = payload.get("data", [])
         if not data:
             logger.warning("F&G API вернул пустой список данных")
             return
 
         existing_dates = set(
-            SentimentData.objects
-            .filter(source="fear_greed", symbol="GLOBAL")
-            .values_list("timestamp__date", flat=True)
+            SentimentData.objects.filter(source="fear_greed", symbol="GLOBAL").values_list(
+                "timestamp__date", flat=True
+            )
         )
 
         objs = []
         for entry in data:
             ts_unix = int(entry["timestamp"])
             value = float(entry["value"])
-            dt = datetime.fromtimestamp(ts_unix, tz=timezone.utc).replace(
+            dt = datetime.fromtimestamp(ts_unix, tz=UTC).replace(
                 hour=12, minute=0, second=0, microsecond=0
             )
             if dt.date() in existing_dates:
                 continue
             normalized = (value - 50) / 50.0
-            objs.append(SentimentData(
-                symbol="GLOBAL",
-                timestamp=dt,
-                source="fear_greed",
-                sentiment_score=round(normalized, 4),
-                raw_value=value,
-                volume_score=None,
-            ))
+            objs.append(
+                SentimentData(
+                    symbol="GLOBAL",
+                    timestamp=dt,
+                    source="fear_greed",
+                    sentiment_score=round(normalized, 4),
+                    raw_value=value,
+                    volume_score=None,
+                )
+            )
             existing_dates.add(dt.date())
 
-        if objs:
-            SentimentData.objects.bulk_create(objs, ignore_conflicts=True)
-        logger.info(
-            f"Fear & Greed Index: загружено {len(objs)} записей в SentimentData"
-        )
+        saved = bulk_save_with_fallback(SentimentData, objs, log=logger, label="Fear&Greed")
+        logger.info(f"Fear & Greed Index: загружено {saved} записей в SentimentData")
 
     except Exception as e:
-        logger.error(f"Ошибка при загрузке индекса страха и жадности: {str(e)}")
+        logger.error(f"Ошибка при загрузке индекса страха и жадности: {e!s}")
 
 
 # =====================================================================
 # Деривативные данные Bybit: funding, OI, long/short ratio
 # =====================================================================
 
+
 def _get_bybit_http_session():
     """Публичная сессия pybit (без ключей) для market-эндпоинтов."""
     from pybit.unified_trading import HTTP
+
     return HTTP(testnet=False, timeout=DERIV_SESSION_TIMEOUT)
 
 
 def _bybit_symbol(pair: str) -> str:
-    """BTC/USDT → BTCUSDT, BTC_USDT → BTCUSDT."""
-    return pair.replace("/", "").replace("_", "")
+    """BTC/USDT → BTCUSDT, BTC_USDT → BTCUSDT.
+
+    Алиас общего :func:`crypto_analysis.symbols.to_exchange_symbol`; имя
+    оставлено, потому что на него ссылаются вызовы ниже по файлу.
+    """
+    return to_exchange_symbol(pair)
 
 
 def _get_signal_pairs():
     from django.conf import settings as django_settings
+
     pairs = set(django_settings.CRYPTOPAIRS) | set(django_settings.SIGNAL_PAIRS)
     return sorted(pairs)
 
@@ -476,7 +440,7 @@ def fetch_derivatives_data():
     tasks = []
     for pair in pairs:
         symbol = _bybit_symbol(pair)
-        safe_pair = pair.replace("/", "_")
+        safe_pair = to_underscore(pair)
         tasks.append(("funding", _fetch_funding_history, symbol, safe_pair))
         tasks.append(("oi", _fetch_oi_history, symbol, safe_pair))
         tasks.append(("ls", _fetch_ls_ratio_history, symbol, safe_pair))
@@ -495,8 +459,9 @@ def fetch_derivatives_data():
     logger.info("Загрузка деривативных данных завершена")
 
 
-def _backfill_pages(fetch_fn, symbol, safe_pair, end_ms, stop_ms,
-                    parse_fn, save_fn, page_limit, ts_field, label):
+def _backfill_pages(
+    fetch_fn, symbol, safe_pair, end_ms, stop_ms, save_fn, page_limit, ts_field, label
+):
     """
     Универсальная обратная пагинация для Bybit V5 market-эндпоинтов.
 
@@ -504,6 +469,7 @@ def _backfill_pages(fetch_fn, symbol, safe_pair, end_ms, stop_ms,
     endTime → min(timestamps) - 1 → ... → stop_ms.
 
     Грузит всё до конца (без лимита страниц), с ретраями и паузами.
+    Возвращает число сохранённых записей.
     """
     saved = 0
     end_cursor = end_ms
@@ -520,8 +486,7 @@ def _backfill_pages(fetch_fn, symbol, safe_pair, end_ms, stop_ms,
             except Exception as e:
                 if attempt >= DERIV_MAX_RETRIES:
                     logger.warning(
-                        f"{label} API {symbol}: {e} "
-                        f"(все {DERIV_MAX_RETRIES} попыток исчерпаны)"
+                        f"{label} API {symbol}: {e} (все {DERIV_MAX_RETRIES} попыток исчерпаны)"
                     )
                     consecutive_errors += 1
                     resp = None
@@ -554,275 +519,248 @@ def _backfill_pages(fetch_fn, symbol, safe_pair, end_ms, stop_ms,
         timestamps = [int(item[ts_field]) for item in items]
         end_cursor = min(timestamps) - 1
 
-        if pages % 50 == 0:
-            logger.info(
-                f"  {label} {safe_pair}: страниц={pages}, записей=+{saved}..."
-            )
+        if pages % DERIV_PAGE_LOG_EVERY == 0:
+            logger.info(f"  {label} {safe_pair}: страниц={pages}, записей=+{saved}...")
 
         if len(items) < page_limit:
             break
 
         time.sleep(DERIV_REQUEST_PAUSE_SEC)
 
-    return saved, pages
+    return saved
+
+
+def _backfill_both_directions(
+    fetch_page,
+    save_batch,
+    symbol,
+    safe_pair,
+    *,
+    now_ms,
+    floor_ms,
+    earliest_ms,
+    latest_ms,
+    page_limit,
+    ts_field,
+    label,
+):
+    """
+    Докачать историю метрики в обе стороны от того, что уже лежит в БД.
+
+    Вперёд — от последней сохранённой записи до now; назад — от самой ранней
+    до floor_ms; если в БД пусто, грузим весь диапазон целиком. Алгоритм один
+    на funding / OI / long-short: раньше он был трижды переписан вручную, и
+    расхождение в одной копии дало бы дыру в истории ровно по одной метрике.
+    """
+
+    def _pages(end_ms, stop_ms):
+        return _backfill_pages(
+            fetch_page,
+            symbol,
+            safe_pair,
+            end_ms=end_ms,
+            stop_ms=stop_ms,
+            save_fn=save_batch,
+            page_limit=page_limit,
+            ts_field=ts_field,
+            label=label,
+        )
+
+    total = 0
+    if latest_ms is not None:
+        total += _pages(now_ms, latest_ms)
+
+    if earliest_ms is not None:
+        if earliest_ms > floor_ms:
+            total += _pages(earliest_ms - 1, floor_ms)
+    elif latest_ms is None:
+        total += _pages(now_ms, floor_ms)
+
+    if total:
+        logger.info(f"  {label} {safe_pair}: +{total} записей")
+    return total
+
+
+def _save_deriv_records(safe_pair: str, records: list[tuple], *, update_existing: bool) -> int:
+    """
+    Записать пачку деривативных значений одной метрики; вернуть число НОВЫХ строк.
+
+    ``records`` — ``[(date, {поле: значение}), …]``. Для funding строки только
+    добавляются (``update_existing=False``), для OI и long-short уже лежащая
+    в БД строка на тот же момент дополняется значением метрики.
+
+    Раньше это тело было переписано в трёх ``_save_batch`` подряд, отличаясь
+    только именами полей и наличием ветки обновления — ровно та копипаста,
+    из-за которой правка одной метрики не доезжала до двух остальных.
+    """
+    from crypto_analysis.models import DerivativesData
+
+    existing = set(
+        DerivativesData.objects.filter(
+            cryptocurrency=safe_pair, date__in=[dt for dt, _ in records]
+        ).values_list("date", flat=True)
+    )
+
+    to_create = [
+        DerivativesData(cryptocurrency=safe_pair, date=dt, **values)
+        for dt, values in records
+        if dt not in existing
+    ]
+    if to_create:
+        DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
+
+    if update_existing:
+        for dt, values in records:
+            if dt in existing:
+                DerivativesData.objects.filter(cryptocurrency=safe_pair, date=dt).update(**values)
+
+    return len(to_create)
 
 
 def _fetch_funding_history(symbol: str, safe_pair: str):
     from crypto_analysis.models import DerivativesData
 
     session = _get_bybit_http_session()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    floor_ms = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    floor_ms = int((datetime.now(UTC) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
 
     earliest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
-        .order_by("date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
+        .order_by("date")
+        .first()
     )
     latest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
-        .order_by("-date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, funding_rate__isnull=False)
+        .order_by("-date")
+        .first()
     )
 
     def _fetch_page(**kwargs):
-        return session.get_funding_rate_history(
-            category="linear", symbol=symbol, **kwargs)
+        return session.get_funding_rate_history(category="linear", symbol=symbol, **kwargs)
 
     def _save_batch(items):
-        records = []
-        for item in items:
-            ts_ms = int(item["fundingRateTimestamp"])
-            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            records.append((dt, float(item["fundingRate"])))
-
-        existing = set(
-            DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
-            .values_list("date", flat=True)
-        )
-        new = [
-            DerivativesData(cryptocurrency=safe_pair, date=dt, funding_rate=rate)
-            for dt, rate in records if dt not in existing
-        ]
-        if new:
-            DerivativesData.objects.bulk_create(new, ignore_conflicts=True)
-        return len(new)
-
-    total = 0
-
-    if latest:
-        n, _ = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=int(latest.date.timestamp() * 1000),
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
-        )
-        total += n
-
-    if earliest:
-        earliest_ms = int(earliest.date.timestamp() * 1000)
-        if earliest_ms > floor_ms:
-            n, p = _backfill_pages(
-                _fetch_page, symbol, safe_pair,
-                end_ms=earliest_ms - 1,
-                stop_ms=floor_ms,
-                parse_fn=None, save_fn=_save_batch,
-                page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
+        records = [
+            (
+                datetime.fromtimestamp(int(item["fundingRateTimestamp"]) / 1000, tz=UTC),
+                {"funding_rate": float(item["fundingRate"])},
             )
-            total += n
-    elif not latest:
-        n, p = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=floor_ms,
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=200, ts_field="fundingRateTimestamp", label="Funding",
-        )
-        total += n
+            for item in items
+        ]
+        # Уже сохранённый funding не переписываем: значение цикла неизменно.
+        return _save_deriv_records(safe_pair, records, update_existing=False)
 
-    if total:
-        logger.info(f"  Funding {safe_pair}: +{total} записей")
+    _backfill_both_directions(
+        _fetch_page,
+        _save_batch,
+        symbol,
+        safe_pair,
+        now_ms=now_ms,
+        floor_ms=floor_ms,
+        earliest_ms=int(earliest.date.timestamp() * 1000) if earliest else None,
+        latest_ms=int(latest.date.timestamp() * 1000) if latest else None,
+        page_limit=200,
+        ts_field="fundingRateTimestamp",
+        label="Funding",
+    )
 
 
 def _fetch_oi_history(symbol: str, safe_pair: str):
     from crypto_analysis.models import DerivativesData
 
     session = _get_bybit_http_session()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    floor_ms = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    floor_ms = int((datetime.now(UTC) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
 
     earliest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, open_interest__isnull=False)
-        .order_by("date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, open_interest__isnull=False)
+        .order_by("date")
+        .first()
     )
     latest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, open_interest__isnull=False)
-        .order_by("-date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, open_interest__isnull=False)
+        .order_by("-date")
+        .first()
     )
 
     def _fetch_page(**kwargs):
         return session.get_open_interest(
-            category="linear", symbol=symbol, intervalTime="1h", **kwargs)
+            category="linear", symbol=symbol, intervalTime="1h", **kwargs
+        )
 
     def _save_batch(items):
-        records = []
-        for item in items:
-            ts_ms = int(item["timestamp"])
-            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            records.append((dt, float(item["openInterest"])))
-
-        existing = set(
-            DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
-            .values_list("date", flat=True)
-        )
-
-        to_create = [
-            DerivativesData(cryptocurrency=safe_pair, date=dt, open_interest=oi)
-            for dt, oi in records if dt not in existing
-        ]
-        to_update = [(dt, oi) for dt, oi in records if dt in existing]
-
-        if to_create:
-            DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
-        for dt, oi in to_update:
-            DerivativesData.objects.filter(
-                cryptocurrency=safe_pair, date=dt
-            ).update(open_interest=oi)
-
-        return len(to_create)
-
-    total = 0
-
-    if latest:
-        n, _ = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=int(latest.date.timestamp() * 1000),
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=200, ts_field="timestamp", label="OI",
-        )
-        total += n
-
-    if earliest:
-        earliest_ms = int(earliest.date.timestamp() * 1000)
-        if earliest_ms > floor_ms:
-            n, p = _backfill_pages(
-                _fetch_page, symbol, safe_pair,
-                end_ms=earliest_ms - 1,
-                stop_ms=floor_ms,
-                parse_fn=None, save_fn=_save_batch,
-                page_limit=200, ts_field="timestamp", label="OI",
+        records = [
+            (
+                datetime.fromtimestamp(int(item["timestamp"]) / 1000, tz=UTC),
+                {"open_interest": float(item["openInterest"])},
             )
-            total += n
-    elif not latest:
-        n, p = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=floor_ms,
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=200, ts_field="timestamp", label="OI",
-        )
-        total += n
+            for item in items
+        ]
+        return _save_deriv_records(safe_pair, records, update_existing=True)
 
-    if total:
-        logger.info(f"  OI {safe_pair}: +{total} записей")
+    _backfill_both_directions(
+        _fetch_page,
+        _save_batch,
+        symbol,
+        safe_pair,
+        now_ms=now_ms,
+        floor_ms=floor_ms,
+        earliest_ms=int(earliest.date.timestamp() * 1000) if earliest else None,
+        latest_ms=int(latest.date.timestamp() * 1000) if latest else None,
+        page_limit=200,
+        ts_field="timestamp",
+        label="OI",
+    )
 
 
 def _fetch_ls_ratio_history(symbol: str, safe_pair: str):
     from crypto_analysis.models import DerivativesData
 
     session = _get_bybit_http_session()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    ls_floor = int(datetime(2020, 7, 20, tzinfo=timezone.utc).timestamp() * 1000)
-    history_floor = int((datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    ls_floor = int(datetime(2020, 7, 20, tzinfo=UTC).timestamp() * 1000)
+    history_floor = int((datetime.now(UTC) - timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
     floor_ms = max(ls_floor, history_floor)
 
     earliest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
-        .order_by("date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
+        .order_by("date")
+        .first()
     )
     latest = (
-        DerivativesData.objects
-        .filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
-        .order_by("-date").first()
+        DerivativesData.objects.filter(cryptocurrency=safe_pair, long_ratio__isnull=False)
+        .order_by("-date")
+        .first()
     )
 
     def _fetch_page(**kwargs):
-        return session.get_long_short_ratio(
-            category="linear", symbol=symbol, period="1h", **kwargs)
+        return session.get_long_short_ratio(category="linear", symbol=symbol, period="1h", **kwargs)
 
     def _save_batch(items):
-        records = []
-        for item in items:
-            ts_ms = int(item["timestamp"])
-            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            records.append((dt, float(item["buyRatio"]), float(item["sellRatio"])))
-
-        existing = set(
-            DerivativesData.objects
-            .filter(cryptocurrency=safe_pair, date__in=[r[0] for r in records])
-            .values_list("date", flat=True)
-        )
-
-        to_create = [
-            DerivativesData(
-                cryptocurrency=safe_pair, date=dt,
-                long_ratio=buy_r, short_ratio=sell_r,
+        records = [
+            (
+                datetime.fromtimestamp(int(item["timestamp"]) / 1000, tz=UTC),
+                {
+                    "long_ratio": float(item["buyRatio"]),
+                    "short_ratio": float(item["sellRatio"]),
+                },
             )
-            for dt, buy_r, sell_r in records if dt not in existing
+            for item in items
         ]
-        to_update = [(dt, buy_r, sell_r) for dt, buy_r, sell_r in records if dt in existing]
+        return _save_deriv_records(safe_pair, records, update_existing=True)
 
-        if to_create:
-            DerivativesData.objects.bulk_create(to_create, ignore_conflicts=True)
-        for dt, buy_r, sell_r in to_update:
-            DerivativesData.objects.filter(
-                cryptocurrency=safe_pair, date=dt
-            ).update(long_ratio=buy_r, short_ratio=sell_r)
-
-        return len(to_create)
-
-    total = 0
-
-    if latest:
-        n, _ = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=int(latest.date.timestamp() * 1000),
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=500, ts_field="timestamp", label="L/S",
-        )
-        total += n
-
-    if earliest:
-        earliest_ms = int(earliest.date.timestamp() * 1000)
-        if earliest_ms > floor_ms:
-            n, p = _backfill_pages(
-                _fetch_page, symbol, safe_pair,
-                end_ms=earliest_ms - 1,
-                stop_ms=floor_ms,
-                parse_fn=None, save_fn=_save_batch,
-                page_limit=500, ts_field="timestamp", label="L/S",
-            )
-            total += n
-    elif not latest:
-        n, p = _backfill_pages(
-            _fetch_page, symbol, safe_pair,
-            end_ms=now_ms,
-            stop_ms=floor_ms,
-            parse_fn=None, save_fn=_save_batch,
-            page_limit=500, ts_field="timestamp", label="L/S",
-        )
-        total += n
-
-    if total:
-        logger.info(f"  L/S {safe_pair}: +{total} записей")
+    _backfill_both_directions(
+        _fetch_page,
+        _save_batch,
+        symbol,
+        safe_pair,
+        now_ms=now_ms,
+        floor_ms=floor_ms,
+        earliest_ms=int(earliest.date.timestamp() * 1000) if earliest else None,
+        latest_ms=int(latest.date.timestamp() * 1000) if latest else None,
+        page_limit=500,
+        ts_field="timestamp",
+        label="L/S",
+    )
 
 
 async def run_complete_data_fetch():
@@ -840,7 +778,7 @@ async def run_complete_data_fetch():
         logger.info("Полная загрузка данных завершена успешно!")
 
     except Exception as e:
-        logger.error(f"Ошибка при загрузке данных: {str(e)}")
+        logger.error(f"Ошибка при загрузке данных: {e!s}")
         raise
 
 

@@ -7,55 +7,129 @@
   спред        — половина спреда за сделку, по модели, откалиброванной на
                  настоящих котировках bookTicker (оценки из high/low
                  забракованы: Corwin-Schultz завышает спред BTC в сто раз);
+  фондирование — сумма начислений за неделю удержания, по календарю;
   проскальзыв. — корень из доли дневного оборота, съедаемой позицией;
-  делистинг    — удвоенный спред в неделю исчезновения пары.
+  делистинг    — утроенный спред в неделю исчезновения пары.
 
 Оборачиваемость берётся фактическая: сравнивается состав портфеля соседних
 недель, а не предполагается равной единице.
 
-Отдельно считается long-only, как требует раздел 6, и прогоняются стоп-краны
-раздела 7: разделение выборки на бычью и медвежью фазы.
+Отдельно считается long-only, как требует раздел 6 протокола (README), и
+прогоняется стоп-кран раздела 7: разделение выборки на бычью и медвежью фазы.
+
+Вход:  data/universe/universe_survivorship_free.parquet (build_universe),
+       data/universe/perp_calendar.parquet (check_shortability),
+       data/costs/spread_model.json (calibrate_spread),
+       data/costs/funding.parquet (fetch_funding, необязательно).
+Выход: data/costs/weekly_<сигнал>.csv.
 """
+
 import argparse
 import json
 import sys
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import factors as fx
-from build_universe import add_rolling_features, load_panel
+from . import factors as fx
+from .build_universe import add_rolling_features, load_panel
+from .common import (
+    DATA_DIR,
+    N_BUCKETS,
+    TAKER_FEE,
+    annualized_sharpe,
+    assign_buckets,
+    attach_shortable,
+    tstat,
+    winsorize_within_date,
+)
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 UNIVERSE = DATA_DIR / "universe" / "universe_survivorship_free.parquet"
 PERP = DATA_DIR / "universe" / "perp_calendar.parquet"
 SPREAD_MODEL = DATA_DIR / "costs" / "spread_model.json"
 FUNDING = DATA_DIR / "costs" / "funding.parquet"
 
-TAKER_FEE = 0.00055
-N_BUCKETS = 5
-WEEKS_PER_YEAR = 52
+# Спред платится половиной за сделку, а сделок на неделе две: вход и выход.
+TRADES_PER_REBALANCE = 2
+
+# Неделя удержания в календарных днях, с даты входа включительно.
+FUNDING_WEEK_DAYS = 7
+
+# Делистинг — не пропуск, а вынужденный выход по расширившемуся рынку.
+# Множитель к модельному спреду выбран пессимистично.
 DELISTING_SPREAD_MULTIPLIER = 3.0
+
+# Проскальзывание: k * дневная волатильность * sqrt(доля дневного оборота).
+# Форма square-root-impact стандартна, но коэффициент на собственных
+# исполнениях НЕ калиброван: k = 1 — это нормировка «съесть весь дневной
+# оборот стоит одну дневную сигму». Единственная величина модели издержек без
+# внешнего источника, поэтому выбрана заведомо пессимистично.
 SLIPPAGE_K = 1.0
+
+# Порог бычьей фазы: 90-дневное изменение BTC. Фаза с числом недель меньше
+# MIN_PHASE_WEEKS не показывается — Sharpe на ней нечитаем.
+TREND_WINDOW_DAYS = 90
+MIN_PHASE_WEEKS = 20
+
+# Доля капитала ноги в дневном обороте монеты, выше которой участие считается
+# нереалистичным: дальше модель проскальзывания всё равно не работает.
+MAX_PARTICIPATION = 0.5
+
+# Границы, в которых модельный спред остаётся осмысленным: 0.001% снизу
+# (уже лучшего наблюдавшегося) и 5% сверху.
+SPREAD_FLOOR = 1e-5
+SPREAD_CAP = 0.05
+
+# Нижняя отсечка дневного размаха перед логарифмом: нулевой размах бывает у
+# монет, простоявших день без сделок.
+RANGE_FLOOR = 1e-5
+
+# Волатильность по умолчанию там, где rvol_30 ещё не набралась.
+DEFAULT_RVOL = 0.05
 
 
 def spread_estimate(data: pd.DataFrame) -> pd.Series:
     """Спред по модели log(spread) ~ log(оборот) + log(размах)."""
     params = json.loads(SPREAD_MODEL.read_text())
     log_adv = np.log(data["adv_30"].clip(lower=1.0))
-    log_range = np.log(data["range"].clip(lower=1e-5))
-    predicted = (params["const"]
-                 + params["log_adv"] * log_adv
-                 + params["log_range"] * log_range)
-    return np.exp(predicted).clip(lower=1e-5, upper=0.05)
+    log_range = np.log(data["range"].clip(lower=RANGE_FLOOR))
+    predicted = params["const"] + params["log_adv"] * log_adv + params["log_range"] * log_range
+    return np.exp(predicted).clip(lower=SPREAD_FLOOR, upper=SPREAD_CAP)
+
+
+def weekly_funding(funding: pd.DataFrame) -> pd.DataFrame:
+    """Сумма фондирования за неделю удержания вперёд, с даты входа включительно.
+
+    Окно КАЛЕНДАРНОЕ, а не по строкам: ряд начислений сначала переиндексируется
+    на сплошные дни с нулями в пропусках. Окно по строкам растягивалось бы на
+    дыры (остановка торгов, пробел в архиве) и захватывало больше недели.
+
+    У последних дней истории символа окно неполное, и сумма считается по тому,
+    что есть. Это не обрезка: если перп перестал торговаться, дальше начислений
+    и не было.
+    """
+    daily = (
+        funding.set_index("date")
+        .groupby("symbol")["funding_daily"]
+        .resample("1D")
+        .sum()
+        .reset_index()
+    )
+    # rolling смотрит назад, поэтому ряд разворачивается; присваивание идёт по
+    # индексу, так что порядок строк восстанавливать не нужно.
+    daily["week"] = (
+        daily.iloc[::-1]
+        .groupby("symbol", sort=False)["funding_daily"]
+        .rolling(FUNDING_WEEK_DAYS, min_periods=1)
+        .sum()
+        .reset_index(level=0, drop=True)
+    )
+    return daily[["symbol", "date", "week"]]
 
 
 def forward_funding(data: pd.DataFrame) -> pd.Series:
-    """Суммарное фондирование за неделю удержания, с даты входа включительно.
+    """Фондирование за неделю удержания для каждой строки вселенной.
 
-    Перп начисляет фондирование каждые 8 часов, то есть 21 раз за неделю.
     Положительная ставка означает, что лонги платят шортам: для длинной ноги
     это издержка, для короткой доход. Знак применяется в run(), здесь только
     величина.
@@ -65,17 +139,40 @@ def forward_funding(data: pd.DataFrame) -> pd.Series:
 
     funding = pd.read_parquet(FUNDING)
     funding["date"] = pd.to_datetime(funding["date"], utc=True)
-    funding = funding.sort_values(["symbol", "date"])
-    funding["week"] = (
-        funding.groupby("symbol")["funding_daily"]
-        .transform(lambda s: s[::-1].rolling(7, min_periods=1).sum()[::-1])
-    )
-    merged = data[["symbol", "date"]].merge(
-        funding[["symbol", "date", "week"]], on=["symbol", "date"], how="left")
-    return merged["week"].fillna(0.0).values
+
+    # fetch_funding пишет файл уже сгруппированным по (symbol, date), поэтому
+    # дубль здесь означает порчу файла. Проверять обязательно: weekly_funding
+    # начинает с resample().sum(), который сложил бы дубли молча и удвоил
+    # дневную ставку. Фондирование — самая крупная статья издержек в оценке,
+    # так что такая ошибка исказила бы итоговый вывод, ничем себя не выдав.
+    dupes = int(funding.duplicated(subset=["symbol", "date"]).sum())
+    if dupes:
+        raise ValueError(
+            f"календарь фондирования размножил строки: {dupes} дублей пары "
+            f"(symbol, date) в {FUNDING.name} — дневные ставки сложились бы дважды"
+        )
+
+    weekly = weekly_funding(funding)
+
+    merged = data[["symbol", "date"]].merge(weekly, on=["symbol", "date"], how="left")
+    if len(merged) != len(data):
+        raise ValueError(
+            f"календарь фондирования размножил строки: {len(merged)} против {len(data)} — "
+            f"пара (symbol, date) в нём не уникальна"
+        )
+    return pd.Series(merged["week"].fillna(0.0).to_numpy(), index=data.index)
 
 
-def load(signal: str) -> pd.DataFrame:
+def prepare() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Вселенная с факторами, издержками и фондированием — БЕЗ ранжирования.
+
+    Ранжирование и отбор строк под конкретный сигнал делает вызывающий: иначе
+    вся выборка молча обрезалась бы по наличию одного произвольного фактора.
+
+    Возвращает (наблюдения вселенной, дневная панель). Панель отдаётся, чтобы
+    её не пришлось собирать второй раз ради одного ряда цен — load_panel
+    печатает диагностику, и повторный вызов дублировал бы её в выводе.
+    """
     panel = add_rolling_features(load_panel())
     panel["range"] = (panel["high"] - panel["low"]) / panel["close"]
     computed = fx.compute(panel)
@@ -85,13 +182,8 @@ def load(signal: str) -> pd.DataFrame:
     data = universe.merge(computed, on=["symbol", "date"], how="left")
     data = data.merge(panel[["symbol", "date", "range"]], on=["symbol", "date"], how="left")
 
-    perp = pd.read_parquet(PERP)
-    live = set(zip(perp["symbol"], perp["month"]))
-    month = data["date"].dt.strftime("%Y-%m")
-    data["shortable"] = [(s, m) in live for s, m in zip(data["symbol"], month)]
-
-    grouped = data.groupby("date", sort=False)["fwd_ret_7d"]
-    data["ret"] = grouped.transform(lambda s: s.clip(s.quantile(0.01), s.quantile(0.99)))
+    data["shortable"] = attach_shortable(data, PERP)
+    data["ret"] = winsorize_within_date(data, "fwd_ret_7d")
     data["spread"] = spread_estimate(data)
 
     # Модель издержек считает участие в обороте и проскальзывание от СЫРЫХ
@@ -103,49 +195,43 @@ def load(signal: str) -> pd.DataFrame:
     data["rvol_raw"] = data["rvol_30"]
     data["funding_week"] = forward_funding(data)
 
-    ranked = fx.cross_sectional_rank(data, [signal])
-    return ranked.dropna(subset=[signal, "ret"])
-
-
-def assign_buckets(data: pd.DataFrame, signal: str) -> pd.DataFrame:
-    def bucket(group):
-        if group[signal].nunique() < N_BUCKETS:
-            return pd.Series(np.nan, index=group.index)
-        return pd.qcut(group[signal], N_BUCKETS, labels=False, duplicates="drop")
-
-    return data.assign(
-        bucket=data.groupby("date", sort=False, group_keys=False).apply(
-            bucket, include_groups=False)
-    ).dropna(subset=["bucket"])
+    return data, panel
 
 
 def turnover(legs: dict[pd.Timestamp, set]) -> pd.Series:
-    dates = sorted(legs)
+    """Доля состава ноги, обновившаяся с прошлого ребаланса.
+
+    Первая неделя — полный вход, поэтому оборачиваемость на ней единица.
+    """
     values = {}
-    previous = set()
-    for date in dates:
+    previous: set = set()
+    for date in sorted(legs):
         current = legs[date]
-        if not current:
-            continue
         values[date] = 1.0 if not previous else len(current - previous) / len(current)
         previous = current
     return pd.Series(values)
 
 
-def leg_costs(rows: pd.DataFrame, capital_per_coin: float,
-              turnover_rate: float) -> pd.Series:
+def leg_costs(rows: pd.DataFrame, capital_per_coin: float, turnover_rate: float) -> pd.Series:
     """Издержки ноги за неделю, в долях капитала ноги."""
-    fee = 2.0 * TAKER_FEE * turnover_rate
-    half_spread = rows["spread"] / 2.0 * 2.0 * turnover_rate
-    participation = (capital_per_coin / rows["adv_raw"].clip(lower=1.0)).clip(upper=0.5)
-    slippage = SLIPPAGE_K * rows["rvol_raw"].fillna(0.05) * np.sqrt(participation) * 2.0 * turnover_rate
-    delisting = np.where(rows.get("delisted", False),
-                         rows["spread"] * DELISTING_SPREAD_MULTIPLIER, 0.0)
-    return pd.Series(fee + half_spread + slippage + delisting, index=rows.index)
+    fee = TRADES_PER_REBALANCE * TAKER_FEE * turnover_rate
+    half_spread = rows["spread"] / 2.0
+    spread_cost = half_spread * TRADES_PER_REBALANCE * turnover_rate
+    participation = (capital_per_coin / rows["adv_raw"].clip(lower=1.0)).clip(
+        upper=MAX_PARTICIPATION
+    )
+    slippage = (
+        SLIPPAGE_K
+        * rows["rvol_raw"].fillna(DEFAULT_RVOL)
+        * np.sqrt(participation)
+        * TRADES_PER_REBALANCE
+        * turnover_rate
+    )
+    delisting = np.where(rows["delisted"], rows["spread"] * DELISTING_SPREAD_MULTIPLIER, 0.0)
+    return pd.Series(fee + spread_cost + slippage + delisting, index=rows.index)
 
 
-def run(data: pd.DataFrame, signal: str, capital: float,
-        long_only: bool = False) -> pd.DataFrame:
+def run(data: pd.DataFrame, signal: str, capital: float, long_only: bool = False) -> pd.DataFrame:
     table = assign_buckets(data, signal)
     top, bottom = N_BUCKETS - 1, 0
 
@@ -172,21 +258,29 @@ def run(data: pd.DataFrame, signal: str, capital: float,
             # поэтому длинной ноге это издержка, короткой — доход.
             funding = direction * group["funding_week"].mean()
             trading = leg_costs(group, per_coin, rate).mean()
-            records.append({
-                "date": date, "leg": name, "gross": gross,
-                "fee": 2.0 * TAKER_FEE * rate,
-                "spread": (group["spread"] * rate).mean(),
-                "funding": funding,
-                "total_cost": trading + funding,
-                "n": n, "turnover": rate,
-            })
+            records.append(
+                {
+                    "date": date,
+                    "leg": name,
+                    "gross": gross,
+                    "fee": TRADES_PER_REBALANCE * TAKER_FEE * rate,
+                    "spread": (group["spread"] * rate).mean(),
+                    "funding": funding,
+                    "total_cost": trading + funding,
+                    "n": n,
+                    "turnover": rate,
+                }
+            )
 
     legs = pd.DataFrame(records)
     weekly = legs.groupby("date").agg(
-        gross=("gross", "sum"), fee=("fee", "sum"),
-        spread=("spread", "sum"), funding=("funding", "sum"),
+        gross=("gross", "sum"),
+        fee=("fee", "sum"),
+        spread=("spread", "sum"),
+        funding=("funding", "sum"),
         cost=("total_cost", "sum"),
-        turnover=("turnover", "mean"), n=("n", "sum"),
+        turnover=("turnover", "mean"),
+        n=("n", "sum"),
     )
     weekly["net"] = weekly["gross"] - weekly["cost"]
     return weekly
@@ -194,19 +288,19 @@ def run(data: pd.DataFrame, signal: str, capital: float,
 
 def describe(name: str, weekly: pd.DataFrame) -> dict:
     net = weekly["net"]
-    gross = weekly["gross"]
+    other = weekly["cost"] - weekly["fee"] - weekly["spread"] - weekly["funding"]
     return {
         "вариант": name,
         "недель": len(weekly),
         "оборачив.": f"{weekly['turnover'].mean():.0%}",
-        "gross/нед": f"{gross.mean():.3%}",
+        "gross/нед": f"{weekly['gross'].mean():.3%}",
         "комиссии": f"{-weekly['fee'].mean():.3%}",
         "спред": f"{-weekly['spread'].mean():.3%}",
         "фондирование": f"{-weekly['funding'].mean():.3%}",
-        "проскальз.+": f"{-(weekly['cost'] - weekly['fee'] - weekly['spread'] - weekly['funding']).mean():.3%}",
+        "проскальз.+": f"{-other.mean():.3%}",
         "net/нед": f"{net.mean():.3%}",
-        "net Sharpe": f"{net.mean() / net.std(ddof=1) * np.sqrt(WEEKS_PER_YEAR):.2f}",
-        "net t": f"{net.mean() / (net.std(ddof=1) / np.sqrt(len(net))):.2f}",
+        "net Sharpe": f"{annualized_sharpe(net):.2f}",
+        "net t": f"{tstat(net):.2f}",
     }
 
 
@@ -216,10 +310,14 @@ def main() -> int:
     parser.add_argument("--capital", type=float, default=100_000.0)
     args = parser.parse_args()
 
-    data = load(args.signal)
+    data, panel = prepare()
+    data = fx.cross_sectional_rank(data, [args.signal]).dropna(subset=[args.signal, "ret"])
+
     print(f"сигнал: {args.signal}, капитал: ${args.capital:,.0f}")
-    print(f"модельный спред: медиана {data['spread'].median():.4%}, "
-          f"90-й перцентиль {data['spread'].quantile(0.9):.4%}\n")
+    print(
+        f"модельный спред: медиана {data['spread'].median():.4%}, "
+        f"90-й перцентиль {data['spread'].quantile(0.9):.4%}\n"
+    )
 
     ls = run(data, args.signal, args.capital, long_only=False)
     lo = run(data, args.signal, args.capital, long_only=True)
@@ -228,18 +326,22 @@ def main() -> int:
     print(report.to_string(index=False))
 
     print("\n=== стоп-кран: бычья против медвежьей фазы ===")
-    btc = load_panel()
-    btc = btc[btc.symbol == "BTCUSDT"].set_index("date")["close"]
-    trend = (btc / btc.shift(90) - 1.0).reindex(ls.index, method="ffill")
+    btc = panel.loc[panel["symbol"] == "BTCUSDT"].set_index("date")["close"]
+    trend = (btc / btc.shift(TREND_WINDOW_DAYS) - 1.0).reindex(ls.index, method="ffill")
     for label, mask in [("бычья", trend > 0), ("медвежья", trend <= 0)]:
         part = ls.loc[mask.fillna(False)]
-        if len(part) < 20:
+        if len(part) < MIN_PHASE_WEEKS:
             continue
         net = part["net"]
-        print(f"  {label:<9} недель {len(part):>3}  net/нед {net.mean():>8.3%}  "
-              f"Sharpe {net.mean() / net.std(ddof=1) * np.sqrt(WEEKS_PER_YEAR):>6.2f}")
+        print(
+            f"  {label:<9} недель {len(part):>3}  net/нед {net.mean():>8.3%}  "
+            f"Sharpe {annualized_sharpe(net):>6.2f}"
+        )
 
-    ls.to_csv(DATA_DIR / "costs" / f"weekly_{args.signal}.csv", encoding="utf-8")
+    out_path = DATA_DIR / "costs" / f"weekly_{args.signal}.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ls.to_csv(out_path, encoding="utf-8")
+    print(f"\nнедельный ряд: {out_path}")
     return 0
 
 

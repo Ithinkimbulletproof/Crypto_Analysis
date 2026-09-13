@@ -15,50 +15,35 @@ Free, 60 req/h без токена, 5000 req/h с токеном (env GITHUB_TOK
 Access Token → classic, без scope, только public_repo read) и положить
 в .env как GITHUB_TOKEN=...
 """
-import signal
-import sys
-import time
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.github_activity_collector import collect_all_coins
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "GitHub dev-activity collector (commits, stars, contributors)"
 
     def add_arguments(self, parser):
-        parser.add_argument("--loop", action="store_true")
-        parser.add_argument("--interval-hours", type=int, default=12)
+        self.add_loop_argument(parser)
+        self.add_interval_argument(parser, flag="--interval-hours", default=12)
 
     def handle(self, *args, **options):
         loop = options["loop"]
         interval_hours = max(options["interval_hours"], 1)
 
-        running = True
+        flag = self.install_shutdown("\nОстановка GitHub collector…", exit_process=True)
 
-        def _shutdown(signum, frame):
-            nonlocal running
-            self.stdout.write(self.style.WARNING("\nОстановка GitHub collector…"))
-            running = False
-            sys.exit(0)
+        self.announce_loop("GitHub activity", loop=loop, interval_hours=interval_hours)
 
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        def _cycle():
+            n = collect_all_coins()
+            self.stdout.write(f"Cycle: wrote {n} rows")
 
-        self.stdout.write(self.style.SUCCESS(
-            f"GitHub activity: loop={loop} interval={interval_hours}h"
-        ))
-
-        while running:
-            try:
-                n = collect_all_coins()
-                self.stdout.write(f"Cycle: wrote {n} rows")
-            except Exception as e:
-                self.stderr.write(self.style.ERROR(f"Cycle error: {e}"))
-
-            if not loop:
-                break
-
-            self.stdout.write(f"Next cycle in {interval_hours}h")
-            time.sleep(interval_hours * 3600)
+        self.run_periodic(
+            _cycle,
+            flag=flag,
+            loop=loop,
+            interval_sec=interval_hours * 3600,
+            next_message=f"Next cycle in {interval_hours}h",
+            error_prefix="Cycle error",
+        )

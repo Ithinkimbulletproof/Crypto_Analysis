@@ -1,4 +1,5 @@
 """Тесты correlation-regime + BTC-hedge (Фаза 4.4) — чистый evaluator."""
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,11 +16,13 @@ class TestAvgCorr:
     def test_highly_correlated_near_one(self):
         rng = np.random.default_rng(0)
         base = rng.normal(size=1000)
-        df = pd.DataFrame({
-            "a": base + rng.normal(0, 0.01, 1000),
-            "b": base + rng.normal(0, 0.01, 1000),
-            "c": base + rng.normal(0, 0.01, 1000),
-        })
+        df = pd.DataFrame(
+            {
+                "a": base + rng.normal(0, 0.01, 1000),
+                "b": base + rng.normal(0, 0.01, 1000),
+                "c": base + rng.normal(0, 0.01, 1000),
+            }
+        )
         assert average_pairwise_correlation(df) > 0.9
 
     def test_independent_near_zero(self):
@@ -32,12 +35,15 @@ class TestAvgCorr:
 
 
 class TestRegime:
-    @pytest.mark.parametrize("corr,expected", [
-        (0.3, "decorrelated"),
-        (0.6, "accumulation"),
-        (0.78, "rally"),
-        (0.9, "crash"),
-    ])
+    @pytest.mark.parametrize(
+        "corr,expected",
+        [
+            (0.3, "decorrelated"),
+            (0.6, "accumulation"),
+            (0.78, "rally"),
+            (0.9, "crash"),
+        ],
+    )
     def test_thresholds(self, corr, expected):
         assert correlation_regime(corr) == expected
 

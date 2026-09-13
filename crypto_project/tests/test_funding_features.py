@@ -1,5 +1,5 @@
 """
-Phase 2.2 — Funding Rate Feature Engineering.
+Funding Rate Feature Engineering.
 
 Тесты для `FeatureEngineer.create_funding_features`. Покрываем:
 
@@ -15,32 +15,26 @@ Phase 2.2 — Funding Rate Feature Engineering.
 * ❌ `funding_carry_edge` отсутствует (явный запрет Phase 2.3)
 * Pipeline integration через `engineer_features`
 """
+
 from __future__ import annotations
 
-from datetime import timezone
+import logging
+from datetime import UTC
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-UTC = timezone.utc
-
-
-def _skeleton(n_hours: int = 24 * 14, series: str = "BTC/USDT") -> pd.DataFrame:
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # No-op / backward-compat
 # ───────────────────────────────────────────────────────────────
+
 
 class TestFundingNoop:
     def test_empty_df(self):
@@ -49,7 +43,7 @@ class TestFundingNoop:
 
     def test_no_funding_rate_col(self):
         fe = FeatureEngineer()
-        base = _skeleton()
+        base = _skeleton(336)
         out = fe.create_funding_features(base)
         new_cols = set(out.columns) - set(base.columns)
         assert not any(c.startswith("funding_") for c in new_cols)
@@ -68,6 +62,7 @@ class TestFundingNoop:
 # Direction
 # ───────────────────────────────────────────────────────────────
 
+
 class TestDirection:
     def test_signs_correct(self):
         fe = FeatureEngineer()
@@ -80,6 +75,7 @@ class TestDirection:
 # ───────────────────────────────────────────────────────────────
 # Z-score (7d / 168h)
 # ───────────────────────────────────────────────────────────────
+
 
 class TestZScore7d:
     def test_constant_funding_z_zero_or_nan(self):
@@ -121,6 +117,7 @@ class TestZScore7d:
 # ───────────────────────────────────────────────────────────────
 # Streak
 # ───────────────────────────────────────────────────────────────
+
 
 class TestStreak:
     def test_signed_consecutive(self):
@@ -169,6 +166,7 @@ class TestStreak:
 # Expected cost projections
 # ───────────────────────────────────────────────────────────────
 
+
 class TestExpectedCost:
     def test_24h_factor(self):
         fe = FeatureEngineer()
@@ -197,6 +195,7 @@ class TestExpectedCost:
 # Crowding flags (refined)
 # ───────────────────────────────────────────────────────────────
 
+
 class TestCrowding:
     def test_long_crowded_at_threshold(self):
         fe = FeatureEngineer()
@@ -220,31 +219,60 @@ class TestCrowding:
 # Payment imminent flag
 # ───────────────────────────────────────────────────────────────
 
+
 class TestPaymentImminent:
     def test_flags_at_cutoff_hours(self):
         fe = FeatureEngineer()
         # Покрытие сутки часов 0..23
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * 24,
-            "date": pd.date_range("2024-01-01", periods=24, freq="h", tz=UTC),
-            "close_price": np.linspace(100, 200, 24),
-            "funding_rate": [0.0001] * 24,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * 24,
+                "date": pd.date_range("2024-01-01", periods=24, freq="h", tz=UTC),
+                "close_price": np.linspace(100, 200, 24),
+                "funding_rate": [0.0001] * 24,
+            }
+        )
         out = fe.create_funding_features(df)
         flagged = out.loc[out["funding_payment_imminent"] == 1, "date"].dt.hour
         assert set(flagged.tolist()) == {0, 8, 16}
 
-    def test_no_date_no_flag(self):
-        """Без `date` колонки фича не создаётся (silent skip)."""
+    def test_no_date_column_still_creates_flag(self):
+        """Без `date` колонка всё равно есть и равна нулю.
+
+        Раньше при отсутствии/непарсибельности `date` признак молча
+        не создавался — схема X расходилась между обучением и инференсом,
+        а `DataTransformer` добивал дырку нулём уже без предупреждения.
+        """
         fe = FeatureEngineer()
         df = pd.DataFrame({"funding_rate": [0.0001, 0.0002, 0.0]})
         out = fe.create_funding_features(df)
-        assert "funding_payment_imminent" not in out.columns
+        assert "funding_payment_imminent" in out.columns
+        assert list(out["funding_payment_imminent"]) == [0, 0, 0]
+
+    def test_unparsable_date_keeps_flag_and_warns(self, caplog):
+        """Неразбираемая `date` → колонка есть (нули) + WARNING в лог."""
+        fe = FeatureEngineer()
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * 3,
+                "date": ["не дата", "тоже не дата", "и не дата"],
+                "close_price": [100.0, 101.0, 102.0],
+                "funding_rate": [0.0001, 0.0002, 0.0],
+            }
+        )
+        with caplog.at_level(logging.WARNING):
+            out = fe.create_funding_features(df)
+        assert "funding_payment_imminent" in out.columns
+        assert list(out["funding_payment_imminent"]) == [0, 0, 0]
+        assert any("funding_payment_imminent" in r.message for r in caplog.records), (
+            "ожидали warning про неразобранную дату вместо молчаливого except"
+        )
 
 
 # ───────────────────────────────────────────────────────────────
 # Composite signal score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestSignalScore:
     def test_contrarian_sign(self):
@@ -272,21 +300,24 @@ class TestSignalScore:
 # Pipeline integration
 # ───────────────────────────────────────────────────────────────
 
+
 class TestPipelineIntegration:
     def test_engineer_features_produces_phase_2_2_columns(self):
         fe = FeatureEngineer()
         n = 24 * 14
         rng = np.random.default_rng(0)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.full(n, 1000.0),
-            "funding_rate": rng.normal(0.0001, 0.00005, n),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.full(n, 1000.0),
+                "funding_rate": rng.normal(0.0001, 0.00005, n),
+            }
+        )
         out = fe.engineer_features(df)
         for col in (
             "funding_rate_direction",
@@ -304,15 +335,17 @@ class TestPipelineIntegration:
     def test_pipeline_without_funding_works(self):
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.full(n, 1000.0),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.full(n, 1000.0),
+            }
+        )
         out = fe.engineer_features(df)
         # Базовые funding-фичи (создаются _только_ при наличии funding_rate)
         # должны отсутствовать.

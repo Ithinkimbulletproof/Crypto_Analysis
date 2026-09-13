@@ -13,21 +13,27 @@
 а не дырка, которую надо чинить: ffill протащил бы мёртвую цену вперёд, а
 bfill — будущее в прошлое. Данные остаются сырыми, решения о пропусках
 принимаются на уровне построения вселенной.
+
+Вход:  data/universe/listing_calendar_usdt.parquet (build_listing_calendar).
+Выход: data/panel/daily_ohlcv_usdt.parquet — основа всего дальнейшего.
+Код возврата 1, если проверки качества не прошли или доля неудачных загрузок
+превысила допуск. Пропущенные бары проверками качества НЕ ловятся: они не
+дубли, не NaN и не битый OHLC, а просто отсутствующие строки, неотличимые от
+делистинга, — поэтому отказы считаются отдельно.
 """
+
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binance_archive import fetch_klines
+from .binance_archive import fetch_klines
+from .common import DATA_DIR, failures_within_tolerance
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 CALENDAR = DATA_DIR / "universe" / "listing_calendar_usdt.parquet"
 OUT_PATH = DATA_DIR / "panel" / "daily_ohlcv_usdt.parquet"
 
@@ -36,8 +42,7 @@ INTERVAL = "1d"
 MARKET = "spot"
 WORKERS = 32
 
-KEEP = ["symbol", "date", "open", "high", "low", "close",
-        "volume", "quote_volume", "trades"]
+KEEP = ["symbol", "date", "open", "high", "low", "close", "volume", "quote_volume", "trades"]
 
 _local = threading.local()
 
@@ -54,18 +59,25 @@ def get_session() -> requests.Session:
     return session
 
 
-def fetch_one(task: tuple[str, str]) -> pd.DataFrame:
+def fetch_one(task: tuple[str, str]) -> tuple[pd.DataFrame, bool]:
+    """Один месячный файл плюс признак, удалось ли его получить.
+
+    fetch_klines отдаёт пустую таблицу только на 404 — это законный ответ
+    («такого месяца у символа нет»). Любой другой код и любая сетевая ошибка
+    поднимают исключение, и вот его молча съедать нельзя: серия 5xx дала бы
+    урезанную панель с дырами, неотличимыми от делистинга.
+    """
     symbol, month = task
     session = get_session()
     try:
         df = fetch_klines(symbol, month, INTERVAL, MARKET, session)
     except Exception:
-        return pd.DataFrame()
+        return pd.DataFrame(), False
     if df.empty:
-        return df
+        return df, True
     df = df.rename(columns={"open_time": "date"})
     df["date"] = df["date"].dt.floor("D")
-    return df[KEEP]
+    return df[KEEP], True
 
 
 def quality_report(panel: pd.DataFrame) -> list[str]:
@@ -84,11 +96,13 @@ def quality_report(panel: pd.DataFrame) -> list[str]:
     if nonpositive:
         problems.append(f"строк с ценой <= 0: {nonpositive:,}")
 
-    broken = int((
-        (panel["high"] < panel["low"])
-        | (panel["high"] < panel[["open", "close"]].max(axis=1))
-        | (panel["low"] > panel[["open", "close"]].min(axis=1))
-    ).sum())
+    broken = int(
+        (
+            (panel["high"] < panel["low"])
+            | (panel["high"] < panel[["open", "close"]].max(axis=1))
+            | (panel["low"] > panel[["open", "close"]].min(axis=1))
+        ).sum()
+    )
     if broken:
         problems.append(f"строк с несогласованным OHLC: {broken:,}")
 
@@ -101,23 +115,27 @@ def quality_report(panel: pd.DataFrame) -> list[str]:
 
 def main() -> int:
     calendar = pd.read_parquet(CALENDAR)
-    tasks = [
-        (row.symbol, row.month)
-        for row in calendar.itertuples()
-        if row.month >= START_MONTH
-    ]
+    tasks = [(row.symbol, row.month) for row in calendar.itertuples() if row.month >= START_MONTH]
     symbols = calendar.loc[calendar.month >= START_MONTH, "symbol"].nunique()
-    print(f"файлов к загрузке: {len(tasks):,} по {symbols} символам, "
-          f"с {START_MONTH}")
+    print(f"файлов к загрузке: {len(tasks):,} по {symbols} символам, с {START_MONTH}")
 
     frames = []
+    failed = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for df in tqdm(pool.map(fetch_one, tasks), total=len(tasks), desc="klines"):
-            if not df.empty:
+        for df, ok in tqdm(pool.map(fetch_one, tasks), total=len(tasks), desc="klines"):
+            if not ok:
+                failed += 1
+            elif not df.empty:
                 frames.append(df)
 
     if not frames:
         print("Ничего не загрузилось.")
+        return 1
+
+    # До записи: панель с дырами от сетевых отказов внешне выглядит здоровой,
+    # и ниже по пайплайну эти дыры читаются как делистинги.
+    if not failures_within_tolerance("архив klines", failed, len(tasks)):
+        print("СТОП: панель получилась бы урезанной, файл не записан")
         return 1
 
     panel = pd.concat(frames, ignore_index=True)
@@ -133,13 +151,17 @@ def main() -> int:
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     panel.to_parquet(OUT_PATH, index=False, compression="zstd")
 
-    print(f"\nпанель: {len(panel):,} строк, {panel.symbol.nunique()} символов, "
-          f"{panel.date.min():%Y-%m-%d} .. {panel.date.max():%Y-%m-%d}")
+    print(
+        f"\nпанель: {len(panel):,} строк, {panel.symbol.nunique()} символов, "
+        f"{panel.date.min():%Y-%m-%d} .. {panel.date.max():%Y-%m-%d}"
+    )
     print(f"файл: {OUT_PATH.stat().st_size / 1024 / 1024:.1f} МБ")
 
     per_day = panel.groupby("date")["symbol"].nunique()
-    print(f"символов в день: медиана {per_day.median():.0f}, "
-          f"минимум {per_day.min()}, максимум {per_day.max()}")
+    print(
+        f"символов в день: медиана {per_day.median():.0f}, "
+        f"минимум {per_day.min()}, максимум {per_day.max()}"
+    )
 
     problems = quality_report(panel)
     if problems:
@@ -148,8 +170,10 @@ def main() -> int:
             print(f"  {p}")
         return 1
 
-    print("\nПроверки качества пройдены: дублей нет, OHLC согласован, "
-          "пропусков нет, цены положительные.")
+    print(
+        "\nПроверки качества пройдены: дублей нет, OHLC согласован, "
+        "пропусков нет, цены положительные."
+    )
     return 0
 
 

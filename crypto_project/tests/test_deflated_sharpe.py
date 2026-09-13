@@ -6,6 +6,7 @@ D2 (16.06.2026) — Deflated Sharpe Ratio (Bailey & López de Prado).
 * DSR: много trials с разбросом → benchmark выше → DSR ниже
 * sharpe_from_returns корректен
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -80,11 +81,11 @@ class TestSharpeFromReturns:
     def test_known_sharpe(self):
         rng = np.random.default_rng(5)
         r = rng.normal(0.01, 0.05, 5000)
-        sr, n, skew, kurt = sharpe_from_returns(r)
+        sr, n, _skew, kurt = sharpe_from_returns(r)
         assert abs(sr - 0.01 / 0.05) < 0.05
         assert n == 5000
         assert abs(kurt - 3.0) < 0.5  # нормаль → ~3
 
     def test_degenerate(self):
-        sr, n, skew, kurt = sharpe_from_returns([1.0])
+        sr, _n, _skew, _kurt = sharpe_from_returns([1.0])
         assert np.isnan(sr)

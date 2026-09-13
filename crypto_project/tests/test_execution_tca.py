@@ -1,4 +1,5 @@
 """Тесты post-trade TCA / markout (E4) / maker-vs-taker (Фаза 5.1)."""
+
 import numpy as np
 import pytest
 
@@ -14,7 +15,7 @@ from crypto_analysis.trading.execution_tca import (
 
 
 def _rec(**kw):
-    base = dict(side="Buy", arrival_price=100.0, exec_price=100.0, qty_usd=10_000.0)
+    base = {"side": "Buy", "arrival_price": 100.0, "exec_price": 100.0, "qty_usd": 10_000.0}
     base.update(kw)
     return ExecutionRecord(**base)
 
@@ -102,3 +103,25 @@ class TestAggregate:
         assert np.isfinite(out["avg_slippage_bps"])
         assert np.isfinite(out["avg_markout_bps"])
         assert np.isfinite(out["avg_realized_cost_bps"])
+
+
+class TestFeesMatchStrategyConfig:
+    """Сторож: TCA обязан считать теми же комиссиями, что и стратегия.
+
+    Ставки в execution_tca — собственные константы (их можно переопределить
+    через ENV под конкретную биржу/уровень VIP). Дефолт обязан совпадать
+    со strategy_config, иначе post-trade отчёт меряет издержки не той
+    стратегии, которая торговала.
+    """
+
+    def test_tca_fees_match_strategy_config(self):
+        from crypto_analysis.trading import execution_tca as tca
+        from crypto_analysis.trading.strategy_config import MAKER_FEE, TAKER_FEE
+
+        assert pytest.approx(MAKER_FEE * 1e4) == tca.MAKER_FEE_BPS
+        assert pytest.approx(TAKER_FEE * 1e4) == tca.TAKER_FEE_BPS
+
+    def test_taker_is_not_cheaper_than_maker(self):
+        from crypto_analysis.trading import execution_tca as tca
+
+        assert tca.TAKER_FEE_BPS >= tca.MAKER_FEE_BPS

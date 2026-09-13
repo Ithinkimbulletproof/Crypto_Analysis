@@ -17,29 +17,21 @@ Pearson-корреляция СИММЕТРИЧНА и не различает �
 Модуль — ЧИСТЫЙ evaluator. Сбор returns, выбор оценщика, врезка в Kelly (4.3) —
 слой live/6.0. Активация — ENABLE_TAIL_AWARE_SIZING.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 
 import numpy as np
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-TAIL_Q = _env_float("TAIL_DEP_Q", 0.05)
-TAIL_DEP_THRESHOLD = _env_float("TAIL_DEP_THRESHOLD", 0.3)
-TAIL_DEP_MAX_PENALTY = _env_float("TAIL_DEP_MAX_PENALTY", 0.5)
+TAIL_Q = env_float("TAIL_DEP_Q", 0.05)
+TAIL_DEP_THRESHOLD = env_float("TAIL_DEP_THRESHOLD", 0.3)
+TAIL_DEP_MAX_PENALTY = env_float("TAIL_DEP_MAX_PENALTY", 0.5)
 _MIN_TAIL_POINTS = 100
 
 
@@ -88,7 +80,8 @@ def student_t_lambda(rho: float, nu: float) -> float:
 
 
 def tail_aware_adjustment(
-    max_lambda_l: float, threshold: float = TAIL_DEP_THRESHOLD,
+    max_lambda_l: float,
+    threshold: float = TAIL_DEP_THRESHOLD,
     max_penalty: float = TAIL_DEP_MAX_PENALTY,
 ) -> float:
     """Sizing-множитель по макс. λ_L с открытыми позициями: λ_L≤threshold → 1.0;

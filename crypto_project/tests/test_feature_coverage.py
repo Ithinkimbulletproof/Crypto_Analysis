@@ -1,5 +1,5 @@
 """
-Phase 3.5.1 — Feature Coverage Audit.
+Feature Coverage Audit.
 
 Гарантия перед bulk-tune (Фаза 3.6): каждый mandatory-блок фич реально доходит
 до обучающей матрицы и до live-пути. Покрываем:
@@ -11,6 +11,7 @@ Phase 3.5.1 — Feature Coverage Audit.
 * build_audit_sample содержит все source-колонки registry
 * management command отрабатывает без падений
 """
+
 from __future__ import annotations
 
 import io
@@ -18,15 +19,15 @@ import io
 import pytest
 from django.core.management import call_command
 
+from crypto_analysis.management.commands.audit_feature_coverage import (
+    build_audit_sample,
+    run_audit,
+)
 from crypto_analysis.ml_models import feature_registry as reg
 from crypto_analysis.ml_models.feature_registry import (
     BLOCK_SOURCE_COLUMNS,
     FeatureSpec,
     mandatory_features,
-)
-from crypto_analysis.management.commands.audit_feature_coverage import (
-    build_audit_sample,
-    run_audit,
 )
 
 
@@ -76,9 +77,9 @@ class TestFaultInjection:
     def test_phantom_mandatory_feature_is_critical(self, monkeypatch):
         phantom = "liq_does_not_exist_xyz"
         monkeypatch.setitem(
-            reg.FEATURE_REGISTRY, phantom,
-            FeatureSpec(name=phantom, block="liquidation", phase="2.1a",
-                        mandatory=True),
+            reg.FEATURE_REGISTRY,
+            phantom,
+            FeatureSpec(name=phantom, block="liquidation", phase="2.1a", mandatory=True),
         )
         result = run_audit(n=24 * 40)
         assert result["status"] == "CRITICAL"

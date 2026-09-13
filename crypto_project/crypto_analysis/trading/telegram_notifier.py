@@ -14,31 +14,61 @@ Telegram-уведомления для торговой системы.
 
 import logging
 import os
-from typing import Optional
 
 from django.conf import settings
 
+from crypto_analysis.trading.strategy_config import env_bool
+from crypto_analysis.trading.strategy_utils import format_price
+
 logger = logging.getLogger(__name__)
 
-TELEGRAM_ENABLED = False
+# Канал включается переменной окружения, как остальные флаги проекта.
+# Раньше здесь стояло жёсткое False, из-за чего молчали все алерты
+# («оба ключа Bybit не прошли», «торговля приостановлена», деградация моделей),
+# а диагностика при этом жаловалась на отсутствие токена в .env.
+TELEGRAM_ENABLED = env_bool("TELEGRAM_ENABLED", False)
 
-TELEGRAM_BOT_TOKEN = settings.TELEGRAM_BOT_TOKEN
-TELEGRAM_CHAT_ID = settings.TELEGRAM_CHAT_ID
+
+def _credentials() -> tuple[str, str]:
+    """Токен и chat_id из Django settings (читаются при каждом вызове)."""
+    return (
+        getattr(settings, "TELEGRAM_BOT_TOKEN", "") or "",
+        str(getattr(settings, "TELEGRAM_CHAT_ID", "") or ""),
+    )
 
 
-def _is_configured() -> bool:
+def is_configured() -> bool:
+    """Канал включён флагом И есть токен с chat_id."""
     if not TELEGRAM_ENABLED:
         return False
-    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+    token, chat_id = _credentials()
+    return bool(token and chat_id)
+
+
+def has_credentials() -> bool:
+    """Есть ли токен и chat_id (независимо от флага TELEGRAM_ENABLED).
+
+    Нужна диагностике, чтобы отличить «выключен флагом» от «нет токена».
+    """
+    token, chat_id = _credentials()
+    return bool(token and chat_id)
+
+
+# Историческое приватное имя: импортируется из make_predictions.
+_is_configured = is_configured
 
 
 async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
-    if not _is_configured():
+    if not is_configured():
         return False
     import asyncio
+
     from telegram import Bot
+
+    token, chat_id = _credentials()
     try:
         from telegram.request import HTTPXRequest
+
         connect_timeout = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT", "20.0"))
         read_timeout = float(os.getenv("TELEGRAM_READ_TIMEOUT", "60.0"))
         write_timeout = float(os.getenv("TELEGRAM_WRITE_TIMEOUT", "60.0"))
@@ -47,20 +77,18 @@ async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
             read_timeout=read_timeout,
             write_timeout=write_timeout,
         )
-        bot = Bot(token=TELEGRAM_BOT_TOKEN, request=request)
+        bot = Bot(token=token, request=request)
     except ImportError:
-        bot = Bot(token=TELEGRAM_BOT_TOKEN)
-    last_err = None
+        bot = Bot(token=token)
     for attempt in range(3):
         try:
             await bot.send_message(
-                chat_id=TELEGRAM_CHAT_ID,
+                chat_id=chat_id,
                 text=text,
                 parse_mode=parse_mode,
             )
             return True
         except Exception as e:
-            last_err = e
             err_name = type(e).__name__.lower()
             msg = str(e).lower()
             is_timeout = "timeout" in err_name or "timed out" in msg
@@ -75,14 +103,22 @@ async def _send_message_async(text: str, parse_mode: str = "HTML") -> bool:
     return False
 
 
+# Ссылки на фоновые задачи отправки: без них задача может быть собрана GC
+# до завершения (asyncio хранит только слабые ссылки).
+_pending_sends: set = set()
+
+
 def send_message(text: str, parse_mode: str = "HTML") -> bool:
-    if not _is_configured():
+    if not is_configured():
         return False
     try:
         import asyncio
+
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(_send_message_async(text, parse_mode))
+            task = loop.create_task(_send_message_async(text, parse_mode))
+            _pending_sends.add(task)
+            task.add_done_callback(_pending_sends.discard)
             return True
         except RuntimeError:
             return asyncio.run(_send_message_async(text, parse_mode))
@@ -97,6 +133,7 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
 # ============================================================
 # 1. Старт системы
 # ============================================================
+
 
 def notify_startup(
     balance_usdt: float,
@@ -126,11 +163,7 @@ def notify_startup(
 
     if model_health:
         for name, info in model_health.items():
-            status = None
-            if isinstance(info, dict):
-                status = info.get("status")
-            else:
-                status = str(info)
+            status = info.get("status") if isinstance(info, dict) else str(info)
 
             if status == "warning":
                 warning_models.append(name)
@@ -157,12 +190,10 @@ def notify_startup(
         lines.append("<b>Модели с просадкой:</b>")
         if warning_models:
             lines.append("Жёлтая зона:")
-            for name in sorted(warning_models):
-                lines.append(f"• {name}")
+            lines.extend(f"• {name}" for name in sorted(warning_models))
         if critical_models:
             lines.append("Красная зона:")
-            for name in sorted(critical_models):
-                lines.append(f"• {name}")
+            lines.extend(f"• {name}" for name in sorted(critical_models))
 
     text = "\n".join(lines)
     return send_message(text)
@@ -171,6 +202,7 @@ def notify_startup(
 # ============================================================
 # 2. Heartbeat (каждые 6ч)
 # ============================================================
+
 
 def notify_heartbeat(
     balance_usdt: float,
@@ -196,7 +228,9 @@ def notify_heartbeat(
             else:
                 status = val
                 pct_str = ""
-            icon = {"ok": "ok", "warning": "warn", "critical": "CRIT", "stopped": "STOP"}.get(status, "?")
+            icon = {"ok": "ok", "warning": "warn", "critical": "CRIT", "stopped": "STOP"}.get(
+                status, "?"
+            )
             text += f"\n  {name}:{pct_str} [{icon}]"
     return send_message(text)
 
@@ -204,6 +238,7 @@ def notify_heartbeat(
 # ============================================================
 # 3. Ордер выставлен
 # ============================================================
+
 
 def notify_order_placed(
     currency: str,
@@ -225,9 +260,9 @@ def notify_order_placed(
 
     text = (
         f"{strength_emoji} <b>{dir_emoji} {currency}</b>\n\n"
-        f"💰 Вход: {entry_price:.2f}\n"
-        f"🛑 SL: {sl_price:.2f} ({sl_percent*100:.1f}%)\n"
-        f"🎯 TP: {tp_price:.2f} ({tp_percent*100:.1f}%)\n"
+        f"💰 Вход: {format_price(entry_price)}\n"
+        f"🛑 SL: {format_price(sl_price)} ({sl_percent * 100:.1f}%)\n"
+        f"🎯 TP: {format_price(tp_price)} ({tp_percent * 100:.1f}%)\n"
         f"📊 Размер: ${order_size_usd:.0f} x{leverage}\n"
         f"🔍 Уверенность: {confidence:.0%}"
     )
@@ -237,6 +272,7 @@ def notify_order_placed(
 # ============================================================
 # 4. Сделка закрыта
 # ============================================================
+
 
 def notify_trade_closed(
     currency: str,
@@ -259,7 +295,7 @@ def notify_trade_closed(
         f"{emoji} <b>Закрыта: {dir_emoji} {currency}</b>\n\n"
         f"💹 PnL: {pnl_percent:+.2f}%\n"
         f"📌 Причина: {reason}\n"
-        f"💰 Вход: {entry_price:.2f} → Выход: {exit_price:.2f}\n"
+        f"💰 Вход: {format_price(entry_price)} → Выход: {format_price(exit_price)}\n"
         f"⏱ Удержание: {bars_held} свечей"
     )
     return send_message(text)
@@ -268,6 +304,7 @@ def notify_trade_closed(
 # ============================================================
 # 4.1 Trailing stop обновлён
 # ============================================================
+
 
 def notify_trailing_update(
     currency: str,
@@ -284,7 +321,7 @@ def notify_trailing_update(
     text = (
         f"🔁 <b>Trailing обновлён</b>\n"
         f"{dir_emoji} {currency}\n"
-        f"SL: {old_sl:.4f} → {new_sl:.4f}\n"
+        f"SL: {format_price(old_sl)} → {format_price(new_sl)}\n"
         f"Lock: {lock:.0%} | Progress: {progress:.1%}"
     )
     return send_message(text)
@@ -293,6 +330,7 @@ def notify_trailing_update(
 # ============================================================
 # 5. Фоновая стратегия
 # ============================================================
+
 
 def notify_background_strategy(
     strategy: str,
@@ -305,6 +343,7 @@ def notify_background_strategy(
 # ============================================================
 # 6. Здоровье моделей
 # ============================================================
+
 
 def notify_health_alert(
     currency: str,
@@ -324,20 +363,18 @@ def notify_health_alert(
     }
     icon, title = level_map.get(alert_level, ("❓", alert_level))
 
-    text = (
-        f"{icon} <b>{title}: {currency}/{horizon}</b>\n\n"
-        f"📉 Score: {degradation_score:.2f}"
-    )
+    text = f"{icon} <b>{title}: {currency}/{horizon}</b>\n\n📉 Score: {degradation_score:.2f}"
     if reason:
         text += f"\n{reason}"
     if retrain_recommended:
-        text += f"\n\nНужно переобучение"
+        text += "\n\nНужно переобучение"
     return send_message(text)
 
 
 # ============================================================
 # 7. Bybit недоступен
 # ============================================================
+
 
 def notify_bybit_both_keys_failed(errors: list) -> bool:
     parts = "\n".join(f"  {e}" for e in (errors or [])[:5])
@@ -348,6 +385,7 @@ def notify_bybit_both_keys_failed(errors: list) -> bool:
 # ============================================================
 # 8. Торговля остановлена / возобновлена
 # ============================================================
+
 
 def notify_trading_paused(reason: str, degradation_details: dict | None = None) -> bool:
     text = f"⏸ <b>Торговля приостановлена</b>\n\n{reason}"
@@ -367,6 +405,7 @@ def notify_trading_resumed(model_version: str, balance: str | None = None) -> bo
 # ============================================================
 # Legacy aliases (backward compat)
 # ============================================================
+
 
 def notify_status_report(**kwargs) -> bool:
     """Перенаправляем старые вызовы в heartbeat или startup."""

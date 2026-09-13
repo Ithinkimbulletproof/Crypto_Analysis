@@ -4,6 +4,7 @@
 (compute_shap_report) не покрыт: требует пакет shap + tuned-модель (снимается
 ПОСЛЕ bulk-tune), проверяется отдельно на этапе врезки.
 """
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -57,7 +58,7 @@ class TestRollingIC:
         out = rolling_information_coefficient(preds, rets, window=w)
         assert len(out) == n
         assert out.iloc[: w - 1].isna().all()
-        assert out.iloc[w - 1:].notna().all()
+        assert out.iloc[w - 1 :].notna().all()
         assert out.iloc[-1] > 0.5
 
     def test_invalid_window_raises(self):
@@ -83,14 +84,18 @@ class TestPSI:
     def test_report_max_and_worst(self):
         rng = np.random.default_rng(4)
         n = 3000
-        expected = pd.DataFrame({
-            "stable": rng.normal(0, 1, n),
-            "drifted": rng.normal(0, 1, n),
-        })
-        actual = pd.DataFrame({
-            "stable": rng.normal(0, 1, n),
-            "drifted": rng.normal(3, 1, n),
-        })
+        expected = pd.DataFrame(
+            {
+                "stable": rng.normal(0, 1, n),
+                "drifted": rng.normal(0, 1, n),
+            }
+        )
+        actual = pd.DataFrame(
+            {
+                "stable": rng.normal(0, 1, n),
+                "drifted": rng.normal(3, 1, n),
+            }
+        )
         rep = population_stability_report(expected, actual)
         assert rep["worst"] == "drifted"
         assert rep["max"] > rep["per_feature"]["stable"]
@@ -118,14 +123,17 @@ class TestMDA:
         y = (informative > 0).astype(int)
         X = pd.DataFrame({"informative": informative, "noise": noise})
         idx = np.arange(n)
-        splits = [(idx[: n // 2], idx[n // 2:]), (idx[n // 2:], idx[: n // 2])]
+        splits = [(idx[: n // 2], idx[n // 2 :]), (idx[n // 2 :], idx[: n // 2])]
         return X, y, splits
 
     def test_informative_beats_noise(self):
         X, y, splits = self._data()
         mda = permutation_importance_mda(
             lambda: DecisionTreeClassifier(max_depth=3, random_state=0),
-            X, y, splits, n_repeats=5,
+            X,
+            y,
+            splits,
+            n_repeats=5,
         )
         assert mda["informative"] > mda["noise"]
         assert mda["noise"] < 0.05
@@ -184,9 +192,7 @@ class TestAlphaDecayMonitor:
         n = 3000
         base = pd.DataFrame({"f": rng.normal(0, 1, n)})
         recent = pd.DataFrame({"f": rng.normal(3, 1, n)})
-        verdict = AlphaDecayMonitor().evaluate(
-            baseline_features=base, recent_features=recent
-        )
+        verdict = AlphaDecayMonitor().evaluate(baseline_features=base, recent_features=recent)
         assert verdict.severity is DriftSeverity.ALARM
         assert verdict.psi_worst_feature == "f"
 

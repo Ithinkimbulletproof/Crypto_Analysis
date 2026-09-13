@@ -38,20 +38,15 @@ backfill + 1 req/day на refresh, не рискуем.
 Модель OnchainData уже универсальна (symbol, source, metric_name, value),
 миграции не нужны.
 """
+
 from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Iterable
+from datetime import UTC, datetime, timedelta
 
-import requests
-from requests.adapters import HTTPAdapter
-
-try:
-    from urllib3.util.retry import Retry
-except ImportError:
-    Retry = None  # type: ignore
+from crypto_analysis.fetching._db import save_onchain_objs
+from crypto_analysis.fetching._http import build_session, get_json
 
 logger = logging.getLogger("coinmetrics_collector")
 
@@ -59,33 +54,11 @@ CM_BASE = "https://community-api.coinmetrics.io/v4"
 REQUEST_TIMEOUT = 45
 REQUEST_PAUSE = 3.0
 SOURCE = "coinmetrics_community"
+MAX_PAGES_PER_METRIC = 10  # страховка от бесконечной пагинации
+REFRESH_DAYS = 7  # окно короткого обновления в рабочем цикле
 
-
-def _build_session() -> requests.Session:
-    """
-    Сессия с HTTP-retry на 5xx и force-close connection'ов —
-    CoinMetrics community обрывает keep-alive соединения.
-    """
-    s = requests.Session()
-    if Retry is not None:
-        retry = Retry(
-            total=4, backoff_factor=2.0,
-            status_forcelist=[500, 502, 503, 504],
-            allowed_methods=frozenset(["GET"]),
-            raise_on_status=False,
-        )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
-        s.mount("https://", adapter)
-        s.mount("http://", adapter)
-    s.headers.update({
-        "User-Agent":  "Mozilla/5.0 (compatible; CryptoAnalysis/1.0)",
-        "Accept":      "application/json",
-        "Connection":  "close",  # избегаем aborted keep-alive
-    })
-    return s
-
-
-_SESSION = _build_session()
+# Сессия закрывает keep-alive: CoinMetrics community обрывает долгие соединения.
+_SESSION = build_session()
 
 # Asset → upper-case symbol, как мы сохраняем в OnchainData.
 ASSETS: dict[str, str] = {
@@ -100,63 +73,51 @@ ASSETS: dict[str, str] = {
 # batch-запросе возвращает 403 на весь запрос и теряет данные для остальных.
 # Per-metric запросы надёжнее: не доступна → skip, остальные собираются.
 METRICS: list[str] = [
-    "CapMVRVCur",       # MVRV = Market Cap / Realized Cap (ключевой bottom/top indicator)
-    "CapMrktCurUSD",    # Market Cap (для валидации и NUPL если realized когда-то откроют)
-    "AdrActCnt",        # Active addresses per day (network health proxy)
-    "TxCnt",            # Transactions per day (network usage)
-    "FlowInExNtv",      # Exchange inflow (native units) — sell pressure
-    "FlowOutExNtv",     # Exchange outflow (native units) — accumulation signal
-    "PriceUSD",         # Reference price (для cross-check против наших MarketData)
+    "CapMVRVCur",  # MVRV = Market Cap / Realized Cap (ключевой bottom/top indicator)
+    "CapMrktCurUSD",  # Market Cap (для валидации и NUPL если realized когда-то откроют)
+    "AdrActCnt",  # Active addresses per day (network health proxy)
+    "TxCnt",  # Transactions per day (network usage)
+    "FlowInExNtv",  # Exchange inflow (native units) — sell pressure
+    "FlowOutExNtv",  # Exchange outflow (native units) — accumulation signal
+    "PriceUSD",  # Reference price (для cross-check против наших MarketData)
 ]
 
 BACKFILL_DAYS_DEFAULT = 365 * 3  # 3 года истории по умолчанию
-BACKFILL_THRESHOLD_ROWS = 30     # если меньше — считаем что backfill не сделан
+BACKFILL_THRESHOLD_ROWS = 30  # если меньше — считаем что backfill не сделан
 
 
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 
+
+def _on_forbidden(resp):
+    """403: метрика недоступна в community-тарифе — не ретраим, caller пропустит."""
+    return {"_forbidden": True}
+
+
+def _on_bad_request(resp):
+    logger.warning("CoinMetrics 400 on %s: %s", resp.url, resp.text[:300])
+
+
 def _get_json(url: str, params: dict | None = None, max_retries: int = 4) -> dict | None:
-    """Robust GET с ретраями при 429 / сетевых ошибках + force-close connection."""
-    for attempt in range(1, max_retries + 1):
-        try:
-            resp = _SESSION.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            if resp.status_code == 429:
-                backoff = 30 * attempt
-                logger.warning(
-                    "CoinMetrics 429 on %s (attempt %d/%d), sleep %ds",
-                    url, attempt, max_retries, backoff,
-                )
-                time.sleep(backoff)
-                continue
-            if resp.status_code == 403:
-                # Метрика недоступна в community — не retry, пусть caller пропустит.
-                return {"_forbidden": True}
-            if resp.status_code == 400:
-                logger.warning(
-                    "CoinMetrics 400 on %s params=%s: %s",
-                    url, params, resp.text[:300],
-                )
-                return None
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.RequestException as e:
-            logger.warning(
-                "GET %s failed (attempt %d/%d): %s",
-                url, attempt, max_retries, e,
-            )
-            time.sleep(3 * attempt)
-        except Exception:
-            logger.exception("GET %s unexpected error", url)
-            return None
-    logger.error("GET %s: all %d retries exhausted", url, max_retries)
-    return None
+    """Robust GET с ретраями при 429 / сетевых ошибках."""
+    return get_json(
+        url,
+        session=_SESSION,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=max_retries,
+        label="CoinMetrics",
+        log=logger,
+        status_handlers={403: _on_forbidden, 400: _on_bad_request},
+    )
 
 
 # ---------------------------------------------------------------------------
 # Core
 # ---------------------------------------------------------------------------
+
 
 def _parse_datetime(s: str) -> datetime | None:
     """CoinMetrics timestamps — ISO 8601 UTC, '2024-01-01T00:00:00.000000000Z'."""
@@ -175,7 +136,7 @@ def _parse_datetime(s: str) -> datetime | None:
         return datetime.fromisoformat(s)
     except Exception:
         try:
-            return datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=UTC)
         except Exception:
             return None
 
@@ -207,8 +168,8 @@ def _fetch_single_metric(
         "metrics": metric,
         "frequency": "1d",
         "start_time": start.strftime("%Y-%m-%d"),
-        "end_time":   end.strftime("%Y-%m-%d"),
-        "page_size":  10000,
+        "end_time": end.strftime("%Y-%m-%d"),
+        "page_size": 10000,
     }
     url = f"{CM_BASE}/timeseries/asset-metrics"
 
@@ -217,7 +178,7 @@ def _fetch_single_metric(
     next_params: dict | None = params
     pages = 0
 
-    while next_url and pages < 10:
+    while next_url and pages < MAX_PAGES_PER_METRIC:
         data = _get_json(next_url, params=next_params)
         if not data:
             break
@@ -252,7 +213,9 @@ def _fetch_asset_metrics(
         rows = _fetch_single_metric(asset, metric, start, end)
         if not rows:
             logger.debug(
-                "CoinMetrics %s/%s: empty (not in tier or no data)", asset, metric,
+                "CoinMetrics %s/%s: empty (not in tier or no data)",
+                asset,
+                metric,
             )
             continue
         fetched_metrics.add(metric)
@@ -267,8 +230,11 @@ def _fetch_asset_metrics(
 
     logger.info(
         "CoinMetrics %s: fetched %d/%d metrics (%s), %d daily points",
-        asset, len(fetched_metrics), len(metrics),
-        sorted(fetched_metrics), len(merged),
+        asset,
+        len(fetched_metrics),
+        len(metrics),
+        sorted(fetched_metrics),
+        len(merged),
     )
     return list(merged.values())
 
@@ -299,45 +265,39 @@ def _rows_to_onchain_objs(asset: str, rows: list[dict]):
             val = _to_float(r.get(metric_key))
             if val is None:
                 continue
-            objs.append(OnchainData(
-                symbol=symbol,
-                timestamp=ts,
-                source=SOURCE,
-                metric_name=metric_key,
-                value=val,
-            ))
+            objs.append(
+                OnchainData(
+                    symbol=symbol,
+                    timestamp=ts,
+                    source=SOURCE,
+                    metric_name=metric_key,
+                    value=val,
+                )
+            )
 
         if nupl is not None:
-            objs.append(OnchainData(
-                symbol=symbol,
-                timestamp=ts,
-                source=SOURCE,
-                metric_name="NUPL",
-                value=nupl,
-            ))
+            objs.append(
+                OnchainData(
+                    symbol=symbol,
+                    timestamp=ts,
+                    source=SOURCE,
+                    metric_name="NUPL",
+                    value=nupl,
+                )
+            )
 
     return objs
 
 
 def _save_objs(objs) -> int:
     """bulk_create с ignore_conflicts (уникальность по symbol+timestamp+source+metric_name)."""
-    if not objs:
-        return 0
-    from crypto_analysis.models import OnchainData
-    from django.db import close_old_connections
-
-    close_old_connections()
-    try:
-        OnchainData.objects.bulk_create(objs, ignore_conflicts=True, batch_size=1000)
-        return len(objs)
-    except Exception:
-        logger.exception("OnchainData bulk_create failed (coinmetrics)")
-        return 0
+    return save_onchain_objs(objs, log=logger, label="coinmetrics")
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def backfill_history(days: int = BACKFILL_DAYS_DEFAULT) -> int:
     """
@@ -350,24 +310,29 @@ def backfill_history(days: int = BACKFILL_DAYS_DEFAULT) -> int:
     """
     from crypto_analysis.models import OnchainData
 
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start = end - timedelta(days=days)
 
     total = 0
     for asset in ASSETS:
         existing = OnchainData.objects.filter(
-            symbol=ASSETS[asset], source=SOURCE,
+            symbol=ASSETS[asset],
+            source=SOURCE,
         ).count()
         if existing >= BACKFILL_THRESHOLD_ROWS * len(METRICS):
             logger.info(
                 "CoinMetrics backfill %s: %d rows already present, skipping",
-                asset, existing,
+                asset,
+                existing,
             )
             continue
 
         logger.info(
             "CoinMetrics backfill %s: %d days (%s → %s)",
-            asset, days, start.date(), end.date(),
+            asset,
+            days,
+            start.date(),
+            end.date(),
         )
         rows = _fetch_asset_metrics(asset, METRICS, start, end)
         if not rows:
@@ -381,12 +346,12 @@ def backfill_history(days: int = BACKFILL_DAYS_DEFAULT) -> int:
     return total
 
 
-def refresh_latest(days: int = 7) -> int:
+def refresh_latest(days: int = REFRESH_DAYS) -> int:
     """
     Короткий дневной refresh: забираем последние N дней (перекрытие, чтобы
     поймать задержки публикации метрик). Идемпотентен.
     """
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start = end - timedelta(days=max(days, 2))
 
     total = 0
@@ -399,24 +364,3 @@ def refresh_latest(days: int = 7) -> int:
 
     logger.info("CoinMetrics refresh: wrote %d rows (last %dd)", total, days)
     return total
-
-
-def collect_coinmetrics_loop(interval_hours: int = 6, backfill_on_start: bool = True):
-    """Основной фоновой цикл для watchdog."""
-    logger.info(
-        "CoinMetrics Community loop start (assets=%s, metrics=%d, interval=%dh)",
-        list(ASSETS.keys()), len(METRICS), interval_hours,
-    )
-    if backfill_on_start:
-        try:
-            backfill_history()
-        except Exception:
-            logger.exception("CoinMetrics backfill on startup failed (continuing loop)")
-
-    sleep_sec = max(interval_hours, 1) * 3600
-    while True:
-        try:
-            refresh_latest(days=7)
-        except Exception:
-            logger.exception("CoinMetrics refresh cycle error")
-        time.sleep(sleep_sec)

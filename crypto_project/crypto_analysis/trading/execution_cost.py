@@ -13,40 +13,42 @@ Execution cost toolkit (Фаза 1.5).
    (Barra-style) без требования к реальному orderbook history: лишь
    "ядерная" глубина top-N и assumed impact-coefficient.
 
-3. **`compute_realistic_pnl`** — единая формула, которая собирает всё
-   вместе: gross P&L − slippage − fees − funding − borrow. Она
-   детерминирована и тестируема (никакого IO).
+3. **`compute_realistic_pnl`** — формула, которая собирает всё вместе:
+   gross P&L − slippage − fees − funding − borrow. Она детерминирована и
+   тестируема (никакого IO). Пока вызывается только из тестов: врезка в
+   backtest — Фаза 6.0.
 
 Дизайн принципиально делит математику и IO:
 * чистые pure-функции остаются здесь;
 * источники данных (OrderbookSnapshot, FundingRateData, TradeJournal)
   остаются в collectors/models.
 """
+
 from __future__ import annotations
 
-import math
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional, Sequence
-
+from datetime import UTC, datetime, timedelta
 
 # ──────────────────────────────────────────────────────────────────
 # Funding cost
 # ──────────────────────────────────────────────────────────────────
 
+
 @dataclass(frozen=True)
 class FundingEvent:
     """Одна выплата funding. `rate` — доля (0.0001 = 0.01%)."""
+
     timestamp: datetime
     rate: float
 
 
 @dataclass(frozen=True)
 class FundingCostResult:
-    total_usd: float                 # итоговая funding cost (для P&L: со знаком)
-    total_rate: float                # суммарная ставка (для логов)
-    events_applied: int              # сколько 8h-выплат прошло через позицию
-    side: str                        # LONG / SHORT
+    total_usd: float  # итоговая funding cost (для P&L: со знаком)
+    total_rate: float  # суммарная ставка (для логов)
+    events_applied: int  # сколько 8h-выплат прошло через позицию
+    side: str  # LONG / SHORT
     size_usd: float
 
 
@@ -79,7 +81,7 @@ def compute_funding_cost(
         return FundingCostResult(0.0, 0.0, 0, side, size_usd)
 
     def _to_utc(t: datetime) -> datetime:
-        return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+        return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
 
     open_utc = _to_utc(open_time)
     close_utc = _to_utc(close_time)
@@ -127,7 +129,7 @@ def synthesize_funding_events(
         raise ValueError("interval_hours must be positive")
     step = timedelta(hours=interval_hours)
     if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
+        start = start.replace(tzinfo=UTC)
 
     out: list[FundingEvent] = []
     t = start
@@ -143,12 +145,13 @@ def synthesize_funding_events(
 # Partial-fill simulator
 # ──────────────────────────────────────────────────────────────────
 
+
 @dataclass(frozen=True)
 class PartialFillResult:
-    avg_fill_price: float       # эффективная VWAP после walk'а по книге
-    slippage_bps_extra: float   # **дополнительный** slippage сверх top-of-book
-    fully_filled: bool          # хватило ли глубины первых N уровней
-    levels_consumed: float      # "уровней" книги съедено (может быть дробным)
+    avg_fill_price: float  # эффективная VWAP после walk'а по книге
+    slippage_bps_extra: float  # **дополнительный** slippage сверх top-of-book
+    fully_filled: bool  # хватило ли глубины первых N уровней
+    levels_consumed: float  # "уровней" книги съедено (может быть дробным)
 
 
 def simulate_partial_fills(
@@ -156,7 +159,7 @@ def simulate_partial_fills(
     order_usd: float,
     ref_price: float,
     top_level_depth_usd: float,
-    levels_depth_usd: Optional[Sequence[float]] = None,
+    levels_depth_usd: Sequence[float] | None = None,
     level_spacing_bps: float = 1.0,
     side: str = "LONG",
 ) -> PartialFillResult:
@@ -184,7 +187,7 @@ def simulate_partial_fills(
     side_sign = 1 if side.upper() == "LONG" else -1
 
     if levels_depth_usd is None:
-        levels_depth_usd = [top_level_depth_usd * (0.7 ** i) for i in range(10)]
+        levels_depth_usd = [top_level_depth_usd * (0.7**i) for i in range(10)]
 
     remaining = float(order_usd)
     cost_usd = 0.0
@@ -230,15 +233,16 @@ def simulate_partial_fills(
 # Realistic P&L
 # ──────────────────────────────────────────────────────────────────
 
+
 @dataclass(frozen=True)
 class RealisticPnL:
-    gross_usd: float              # без учёта ничего
-    net_usd: float                # финальный net P&L
-    fee_usd: float                # entry + exit commissions (maker/taker)
-    slippage_usd: float           # entry + exit slippage в долларах
-    funding_usd: float            # интегрированная funding cost
-    borrow_usd: float             # borrow cost (для inverse perp / margin)
-    return_pct: float             # net_usd / size_usd
+    gross_usd: float  # без учёта ничего
+    net_usd: float  # финальный net P&L
+    fee_usd: float  # entry + exit commissions (maker/taker)
+    slippage_usd: float  # entry + exit slippage в долларах
+    funding_usd: float  # интегрированная funding cost
+    borrow_usd: float  # borrow cost (для inverse perp / margin)
+    return_pct: float  # net_usd / size_usd
 
 
 def compute_realistic_pnl(
@@ -255,7 +259,11 @@ def compute_realistic_pnl(
     borrow_cost_usd: float = 0.0,
 ) -> RealisticPnL:
     """
-    Единственный источник истины для backtest P&L.
+    Полная формула P&L исполнения. НЕ ПОДКЛЮЧЕНА к backtest.
+
+    Статус: модуль не импортируется ни одной командой — backtest считает P&L
+    своей формулой. Врезка (и вместе с ней роль «единственного источника
+    истины») — Фаза 6.0.
 
     gross = (exit - entry) / entry * size_usd         для LONG
     gross = (entry - exit) / entry * size_usd         для SHORT
@@ -289,14 +297,9 @@ def compute_realistic_pnl(
     gross_usd = gross_pct * size_usd
 
     fee_usd = (float(entry_fee_rate) + float(exit_fee_rate)) * size_usd
-    slippage_usd = ((float(entry_slippage_bps) + float(exit_slippage_bps))
-                    / 10_000.0 * size_usd)
+    slippage_usd = (float(entry_slippage_bps) + float(exit_slippage_bps)) / 10_000.0 * size_usd
 
-    net_usd = (gross_usd
-               - fee_usd
-               - slippage_usd
-               - float(funding_cost_usd)
-               - float(borrow_cost_usd))
+    net_usd = gross_usd - fee_usd - slippage_usd - float(funding_cost_usd) - float(borrow_cost_usd)
 
     return RealisticPnL(
         gross_usd=float(gross_usd),

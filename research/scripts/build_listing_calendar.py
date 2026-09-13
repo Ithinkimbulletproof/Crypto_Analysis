@@ -7,46 +7,51 @@
 
 Символ считается живым в месяце M, если файл за M существует. Дыра внутри
 периода означает месяц без сделок и живым не считается.
+
+Вход:  перечисление бакета архива, локальных файлов не требует.
+Выход: data/universe/listing_calendar_usdt.parquet (его читает
+       build_daily_panel).
+Код возврата 1, если ничего не собралось или доля отказов архива превысила
+допуск: потерянный символ выглядит дальше как «пара не торговалась».
 """
+
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from functools import partial
 
 import pandas as pd
-import requests
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binance_archive import list_months, list_symbols
+from .binance_archive import list_symbols
+from .common import DATA_DIR, failures_within_tolerance, months_for
 
-OUT_DIR = Path(__file__).resolve().parent.parent / "data" / "universe"
+OUT_DIR = DATA_DIR / "universe"
 QUOTE = "USDT"
 INTERVAL = "1d"
 MARKET = "spot"
 WORKERS = 12
 
 
-def months_for(symbol: str) -> tuple[str, list[str]]:
-    session = requests.Session()
-    try:
-        return symbol, list_months(symbol, INTERVAL, MARKET, session)
-    except Exception:
-        return symbol, []
-
-
 def main() -> int:
     symbols = [s for s in list_symbols(MARKET) if s.endswith(QUOTE)]
     print(f"{QUOTE}-символов в архиве за всю историю: {len(symbols)}")
 
+    ask = partial(months_for, interval=INTERVAL, market=MARKET)
     rows = []
+    failed = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for symbol, months in tqdm(pool.map(months_for, symbols),
-                                   total=len(symbols), desc="листинг"):
-            for month in months:
-                rows.append((symbol, month))
+        for symbol, months, ok in tqdm(pool.map(ask, symbols), total=len(symbols), desc="листинг"):
+            if not ok:
+                failed += 1
+                continue
+            rows.extend((symbol, month) for month in months)
 
     if not rows:
         print("Ничего не собралось.")
+        return 1
+
+    if not failures_within_tolerance("архив листинга", failed, len(symbols)):
+        print("СТОП: календарь листинга получился бы урезанным, файл не записан")
         return 1
 
     df = pd.DataFrame(rows, columns=["symbol", "month"])
@@ -54,14 +59,14 @@ def main() -> int:
     df.to_parquet(OUT_DIR / f"listing_calendar_{QUOTE.lower()}.parquet", index=False)
 
     span = df.groupby("symbol")["month"].agg(["min", "max", "count"])
-    print(f"\nсимволов с данными {INTERVAL}: {len(span)}, "
-          f"месячных файлов всего: {len(df):,}")
+    print(f"\nсимволов с данными {INTERVAL}: {len(span)}, месячных файлов всего: {len(df):,}")
 
     alive = df.groupby("month")["symbol"].nunique()
     last_month = df["month"].max()
     dead = span[span["max"] < last_month]
-    print(f"перестали торговаться до {last_month}: {len(dead)} символов "
-          f"({len(dead) / len(span):.0%})")
+    print(
+        f"перестали торговаться до {last_month}: {len(dead)} символов ({len(dead) / len(span):.0%})"
+    )
 
     print("\nживых USDT-пар на конец года:")
     for year in range(2017, int(last_month[:4]) + 1):

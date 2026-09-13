@@ -1,16 +1,38 @@
-import ta
-import logging
-import pandas as pd
-import numpy as np
-import os
-import django
-from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime, timedelta
-from django.utils.timezone import make_aware
-from django.db import transaction, connection
+"""
+Расчёт технических индикаторов по MarketData и запись их в IndicatorData.
 
-logging.basicConfig(level=logging.INFO)
+Логирование настраивается централизованно в settings.LOGGING — basicConfig
+здесь не вызываем, чтобы не переопределять конфигурацию всего процесса.
+"""
+
+import logging
+import os
+from concurrent.futures import ProcessPoolExecutor
+from datetime import timedelta
+
+import django
+import numpy as np
+import pandas as pd
+import ta
+from django.db import transaction
+from django.utils import timezone
+
+from crypto_analysis.preprocess.dataset_stitching import ensure_utc_series
+
 logger = logging.getLogger(__name__)
+
+#: Сколько дней истории грузим в память для расчёта индикаторов — ровно столько,
+#: сколько скачивает загрузчик (data_fetcher.HISTORY_DAYS). Раньше здесь стояло
+#: 2000 дней при 2190 скачиваемых, и у самой старой части MarketData индикаторов
+#: не появлялось никогда.
+HISTORY_LOAD_DAYS = 365 * 6
+#: Прогрев самых длинных окон (SMA 100 / EMA 100 на часовых данных) с запасом.
+#: За эти дни индикаторы считаются, но в датасет попадают уже «прогретыми».
+INDICATOR_WARMUP_DAYS = 90
+#: Перекрытие при досчёте: пересчитываем хвост, чтобы окна не начинались с нуля.
+INDICATOR_OVERLAP_DAYS = 60
+#: Размер пачки вставки в IndicatorData.
+INSERT_BATCH = 10_000
 
 
 def initialize_django():
@@ -51,12 +73,10 @@ def process_crypto_group(args):
 
 
 def preprocess_data():
-    from crypto_analysis.models import MarketData, IndicatorData
+    from crypto_analysis.models import IndicatorData, MarketData
 
-    start_date = make_aware(datetime.now() - timedelta(days=2000))
-    market_data = MarketData.objects.filter(date__gte=start_date).order_by(
-        "cryptocurrency", "date"
-    )
+    start_date = timezone.now() - timedelta(days=HISTORY_LOAD_DAYS)
+    market_data = MarketData.objects.filter(date__gte=start_date).order_by("cryptocurrency", "date")
     if not market_data.exists():
         logger.info("Данных в MarketData не найдено.")
         return
@@ -73,20 +93,17 @@ def preprocess_data():
     )
     df["date"] = pd.to_datetime(df["date"])
     logger.info(f"Загружено {len(df)} записей из MarketData.")
-    calc_start_date = make_aware(datetime.now() - timedelta(days=1900))
+    # Первые INDICATOR_WARMUP_DAYS уходят на прогрев длинных окон, поэтому
+    # считаем индикаторы не с самого начала загруженной истории.
+    calc_start_date = timezone.now() - timedelta(days=HISTORY_LOAD_DAYS - INDICATOR_WARMUP_DAYS)
     grouped = list(df.groupby("cryptocurrency"))
-    overlap_period = timedelta(days=60)
+    overlap_period = timedelta(days=INDICATOR_OVERLAP_DAYS)
 
     all_frames = []
     with ProcessPoolExecutor(max_workers=4, initializer=initialize_django) as executor:
-        args = [
-            (crypto, data, overlap_period, calc_start_date)
-            for crypto, data in grouped
-        ]
+        args = [(crypto, data, overlap_period, calc_start_date) for crypto, data in grouped]
         results = executor.map(process_crypto_group, args)
-        for frame in results:
-            if frame is not None and not frame.empty:
-                all_frames.append(frame)
+        all_frames.extend(frame for frame in results if frame is not None and not frame.empty)
 
     if not all_frames:
         logger.info("Нет новых индикаторов для вставки.")
@@ -97,12 +114,11 @@ def preprocess_data():
 
     logger.info(f"Всего записей для вставки: {len(combined)}")
 
-    BATCH = 10_000
     total = len(combined)
     inserted = 0
 
-    for start in range(0, total, BATCH):
-        chunk = combined.iloc[start : start + BATCH]
+    for start in range(0, total, INSERT_BATCH):
+        chunk = combined.iloc[start : start + INSERT_BATCH]
         objs = [
             IndicatorData(
                 cryptocurrency=row.cryptocurrency,
@@ -115,12 +131,12 @@ def preprocess_data():
         with transaction.atomic():
             IndicatorData.objects.bulk_create(
                 objs,
-                batch_size=BATCH,
+                batch_size=INSERT_BATCH,
                 ignore_conflicts=True,
             )
         inserted += len(objs)
 
-    logger.info("Новые записи успешно сохранены в БД.")
+    logger.info(f"Новые записи сохранены в БД: отправлено {inserted} из {total}.")
 
 
 def calculate_indicators(data):
@@ -182,16 +198,10 @@ def calculate_indicators(data):
     indicators["Volume Diff 1"] = volume.diff(1)
     indicators["Volume Pct Change 1"] = volume.pct_change(1, fill_method=None)
 
-    indicators_long = indicators.melt(
-        id_vars=["date"], var_name="indicator", value_name="value"
-    )
-    indicators_long["date"] = pd.to_datetime(indicators_long["date"])
-    if indicators_long["date"].dt.tz is None:
-        indicators_long["date"] = indicators_long["date"].dt.tz_localize("UTC")
+    indicators_long = indicators.melt(id_vars=["date"], var_name="indicator", value_name="value")
+    indicators_long["date"] = ensure_utc_series(pd.to_datetime(indicators_long["date"]))
 
-    indicators_long["value"] = indicators_long["value"].replace(
-        [np.inf, -np.inf], np.nan
-    )
+    indicators_long["value"] = indicators_long["value"].replace([np.inf, -np.inf], np.nan)
     return indicators_long
 
 

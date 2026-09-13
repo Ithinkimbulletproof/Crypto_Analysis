@@ -13,9 +13,12 @@ Google Trends отдаёт 0..100 (скалированный относител
 pytrends не любит частые запросы: используем rate-limit 1 req / 10-15 sec.
 Достаточно запускать 2–4 раза в день.
 """
+
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC
+
+from crypto_analysis.fetching._db import bulk_save_with_fallback
 
 logger = logging.getLogger("google_trends_collector")
 
@@ -52,20 +55,34 @@ _patch_urllib3_retry_compat()
 
 DEFAULT_KEYWORDS = [
     # per-coin
-    "bitcoin", "ethereum", "solana", "cardano", "dogecoin",
-    "ripple xrp", "binance coin", "polkadot",
+    "bitcoin",
+    "ethereum",
+    "solana",
+    "cardano",
+    "dogecoin",
+    "ripple xrp",
+    "binance coin",
+    "polkadot",
     # retail sentiment proxies
-    "buy crypto", "crypto crash", "altcoin season", "bitcoin halving",
-    "crypto bull run", "crypto bear market",
+    "buy crypto",
+    "crypto crash",
+    "altcoin season",
+    "bitcoin halving",
+    "crypto bull run",
+    "crypto bear market",
 ]
 BATCH_SIZE = 5  # pytrends лимит — 5 keywords за запрос
 REQUEST_PAUSE_SEC = 12.0  # осторожно: Google банит за флуд
+WEEKLY_PERIOD_HOURS = 7 * 24  # weekly-серию обновляем раз в неделю
+DAILY_WINDOW_DAYS = 90
+WEEKLY_WINDOW_YEARS = 5
 
 
 def _init_pytrends():
     """Лениво импортируем pytrends (необязательная зависимость)."""
     try:
         from pytrends.request import TrendReq
+
         return TrendReq(hl="en-US", tz=0, timeout=(10, 30), retries=2, backoff_factor=2)
     except ImportError:
         logger.error("pytrends not installed. Run: pip install pytrends")
@@ -77,7 +94,7 @@ def _init_pytrends():
 
 def _batch(lst, n):
     for i in range(0, len(lst), n):
-        yield lst[i:i + n]
+        yield lst[i : i + n]
 
 
 def _days_to_timeframe(days: int) -> str:
@@ -99,23 +116,29 @@ def _days_to_timeframe(days: int) -> str:
     return "today 5-y"
 
 
-def fetch_trends_daily(keywords: list[str], days: int = 90) -> int:
-    """daily data за последние N дней."""
+def _fetch_trends(keywords: list[str], *, timeframe: str, interval: str) -> int:
+    """
+    Забрать interest_over_time по всем keyword-батчам и записать в БД.
+
+    Единственное, чем различались прежние ``fetch_trends_daily`` и
+    ``fetch_trends_weekly``, — строка ``timeframe`` и метка ``interval``;
+    всё остальное (батчи по 5, пауза между запросами, разбор кадра pytrends,
+    запись пачкой) было скопировано дословно. Копии успели разойтись только
+    в текстах логов, но следующая правка развела бы и разбор.
+    """
     pytrends = _init_pytrends()
     if not pytrends:
         return 0
 
     from crypto_analysis.models import GoogleTrendsData
-    from django.db import close_old_connections
 
-    timeframe = _days_to_timeframe(days)
     total = 0
     for batch in _batch(keywords, BATCH_SIZE):
         try:
             pytrends.build_payload(batch, cat=0, timeframe=timeframe, geo="")
             df = pytrends.interest_over_time()
         except Exception:
-            logger.exception("pytrends daily fetch failed for %s (tf=%s)", batch, timeframe)
+            logger.exception("pytrends %s fetch failed for %s (tf=%s)", interval, batch, timeframe)
             time.sleep(REQUEST_PAUSE_SEC)
             continue
 
@@ -127,87 +150,45 @@ def fetch_trends_daily(keywords: list[str], days: int = 90) -> int:
         for ts_idx, row in df.iterrows():
             ts = ts_idx.to_pydatetime()
             if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
+                ts = ts.replace(tzinfo=UTC)
             for kw in batch:
                 if kw in df.columns:
                     val = row.get(kw)
                     if val is None:
                         continue
                     try:
-                        objs.append(GoogleTrendsData(
-                            keyword=kw,
-                            region="",
-                            timestamp=ts,
-                            interval="daily",
-                            interest_value=float(val),
-                        ))
+                        objs.append(
+                            GoogleTrendsData(
+                                keyword=kw,
+                                region="",
+                                timestamp=ts,
+                                interval=interval,
+                                interest_value=float(val),
+                            )
+                        )
                     except Exception:
                         continue
 
         if objs:
-            close_old_connections()
-            GoogleTrendsData.objects.bulk_create(objs, ignore_conflicts=True)
-            total += len(objs)
-            logger.info("GoogleTrends daily: +%d rows for %s", len(objs), batch)
+            saved = bulk_save_with_fallback(
+                GoogleTrendsData, objs, log=logger, label=f"GoogleTrends {interval}"
+            )
+            total += saved
+            logger.info("GoogleTrends %s: +%d rows for %s", interval, saved, batch)
 
         time.sleep(REQUEST_PAUSE_SEC)
 
     return total
+
+
+def fetch_trends_daily(keywords: list[str], days: int = 90) -> int:
+    """daily data за последние N дней."""
+    return _fetch_trends(keywords, timeframe=_days_to_timeframe(days), interval="daily")
 
 
 def fetch_trends_weekly(keywords: list[str], years: int = 5) -> int:
     """weekly data за N лет (long-term context)."""
-    pytrends = _init_pytrends()
-    if not pytrends:
-        return 0
-
-    from crypto_analysis.models import GoogleTrendsData
-    from django.db import close_old_connections
-
-    total = 0
-    for batch in _batch(keywords, BATCH_SIZE):
-        try:
-            pytrends.build_payload(batch, cat=0, timeframe=f"today {years}-y", geo="")
-            df = pytrends.interest_over_time()
-        except Exception:
-            logger.exception("pytrends weekly fetch failed for %s", batch)
-            time.sleep(REQUEST_PAUSE_SEC)
-            continue
-
-        if df is None or df.empty:
-            time.sleep(REQUEST_PAUSE_SEC)
-            continue
-
-        objs = []
-        for ts_idx, row in df.iterrows():
-            ts = ts_idx.to_pydatetime()
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            for kw in batch:
-                if kw in df.columns:
-                    val = row.get(kw)
-                    if val is None:
-                        continue
-                    try:
-                        objs.append(GoogleTrendsData(
-                            keyword=kw,
-                            region="",
-                            timestamp=ts,
-                            interval="weekly",
-                            interest_value=float(val),
-                        ))
-                    except Exception:
-                        continue
-
-        if objs:
-            close_old_connections()
-            GoogleTrendsData.objects.bulk_create(objs, ignore_conflicts=True)
-            total += len(objs)
-            logger.info("GoogleTrends weekly: +%d rows for %s", len(objs), batch)
-
-        time.sleep(REQUEST_PAUSE_SEC)
-
-    return total
+    return _fetch_trends(keywords, timeframe=f"today {years}-y", interval="weekly")
 
 
 def collect_trends_once(
@@ -216,28 +197,8 @@ def collect_trends_once(
 ) -> int:
     kws = keywords or DEFAULT_KEYWORDS
     logger.info("GoogleTrends collection start: %d keywords", len(kws))
-    total = fetch_trends_daily(kws, days=90)
+    total = fetch_trends_daily(kws, days=DAILY_WINDOW_DAYS)
     if include_weekly:
-        total += fetch_trends_weekly(kws, years=5)
+        total += fetch_trends_weekly(kws, years=WEEKLY_WINDOW_YEARS)
     logger.info("GoogleTrends collection done: %d total rows", total)
     return total
-
-
-def collect_trends_loop(
-    keywords: list[str] | None = None,
-    interval_hours: int = 6,
-):
-    """
-    Цикл. Google Trends агрессивно банит при частых запросах —
-    по умолчанию раз в 6 часов. Weekly делаем раз в неделю.
-    """
-    logger.info("GoogleTrends loop started (interval=%dh)", interval_hours)
-    counter = 0
-    while True:
-        try:
-            include_weekly = (counter % 28 == 0)  # раз в неделю при 6h interval
-            collect_trends_once(keywords, include_weekly=include_weekly)
-            counter += 1
-        except Exception:
-            logger.exception("GoogleTrends cycle error")
-        time.sleep(interval_hours * 3600)

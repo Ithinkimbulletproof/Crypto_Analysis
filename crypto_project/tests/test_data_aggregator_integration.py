@@ -1,5 +1,5 @@
 """
-Phase 2.1 — Feature Integration (forgotten data sources).
+Feature Integration (forgotten data sources).
 
 Проверяем:
     * каждая pull-функция корректно читает соответствующую модель
@@ -13,11 +13,11 @@ Phase 2.1 — Feature Integration (forgotten data sources).
     * ``build_unified_dataframe`` по умолчанию вызывает интеграцию и её
       можно отключить через ENABLE_INTEGRATED_FEATURES=0.
 """
+
 from __future__ import annotations
 
-import os
-from datetime import datetime, timedelta, timezone
-from unittest import mock
+import logging
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -36,13 +36,13 @@ from crypto_analysis.preprocess.data_aggregator_integration import (
     get_taker_buy_sell_df,
 )
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Symbol normalisation
 # ───────────────────────────────────────────────────────────────
+
 
 class TestSymbolNormalisation:
     def test_perp_btcusdt_to_btc_slash_usdt(self):
@@ -70,6 +70,7 @@ class TestSymbolNormalisation:
 # ───────────────────────────────────────────────────────────────
 # Pull functions: empty DB
 # ───────────────────────────────────────────────────────────────
+
 
 @pytest.mark.django_db
 class TestPullFunctionsEmpty:
@@ -101,28 +102,46 @@ class TestPullFunctionsEmpty:
 # Pull functions: non-trivial data
 # ───────────────────────────────────────────────────────────────
 
+
 @pytest.mark.django_db
 class TestOrderbookPull:
     def test_pulls_per_symbol_and_normalises(self):
         from crypto_analysis.models import OrderbookSnapshot
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         OrderbookSnapshot.objects.create(
-            symbol="BTCUSDT", timestamp=base,
-            mid_price=100.0, best_bid=99.9, best_ask=100.1,
+            symbol="BTCUSDT",
+            timestamp=base,
+            mid_price=100.0,
+            best_bid=99.9,
+            best_ask=100.1,
             spread_bps=2.0,
-            imbalance_top1=0.1, imbalance_top5=0.05, imbalance_top10=0.02,
+            imbalance_top1=0.1,
+            imbalance_top5=0.05,
+            imbalance_top10=0.02,
             microprice_bias=0.01,
-            total_bid_depth=1000, total_ask_depth=1000, depth_gradient=0.03,
-            max_single_bid=100, max_single_ask=120,
+            total_bid_depth=1000,
+            total_ask_depth=1000,
+            depth_gradient=0.03,
+            max_single_bid=100,
+            max_single_ask=120,
         )
         OrderbookSnapshot.objects.create(
-            symbol="ETHUSDT", timestamp=base + timedelta(seconds=30),
-            mid_price=2000.0, best_bid=1999.0, best_ask=2001.0,
+            symbol="ETHUSDT",
+            timestamp=base + timedelta(seconds=30),
+            mid_price=2000.0,
+            best_bid=1999.0,
+            best_ask=2001.0,
             spread_bps=5.0,
-            imbalance_top1=-0.1, imbalance_top5=-0.05, imbalance_top10=-0.02,
+            imbalance_top1=-0.1,
+            imbalance_top5=-0.05,
+            imbalance_top10=-0.02,
             microprice_bias=-0.01,
-            total_bid_depth=500, total_ask_depth=600, depth_gradient=-0.03,
-            max_single_bid=50, max_single_ask=60,
+            total_bid_depth=500,
+            total_ask_depth=600,
+            depth_gradient=-0.03,
+            max_single_bid=50,
+            max_single_ask=60,
         )
 
         df = get_orderbook_df()
@@ -134,16 +153,25 @@ class TestOrderbookPull:
 
     def test_multiple_snapshots_take_last_of_hour(self):
         from crypto_analysis.models import OrderbookSnapshot
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         for i, sp in enumerate([1.0, 2.0, 3.0]):
             OrderbookSnapshot.objects.create(
-                symbol="BTCUSDT", timestamp=base + timedelta(minutes=i * 10),
-                mid_price=100.0, best_bid=99.9, best_ask=100.1,
+                symbol="BTCUSDT",
+                timestamp=base + timedelta(minutes=i * 10),
+                mid_price=100.0,
+                best_bid=99.9,
+                best_ask=100.1,
                 spread_bps=sp,
-                imbalance_top1=0.0, imbalance_top5=0.0, imbalance_top10=0.0,
+                imbalance_top1=0.0,
+                imbalance_top5=0.0,
+                imbalance_top10=0.0,
                 microprice_bias=0.0,
-                total_bid_depth=1000, total_ask_depth=1000, depth_gradient=0.0,
-                max_single_bid=100, max_single_ask=100,
+                total_bid_depth=1000,
+                total_ask_depth=1000,
+                depth_gradient=0.0,
+                max_single_bid=100,
+                max_single_ask=100,
             )
         df = get_orderbook_df()
         assert len(df) == 1
@@ -154,27 +182,41 @@ class TestOrderbookPull:
 class TestLiquidationsPull:
     def test_aggregates_both_exchanges_per_hour(self):
         from crypto_analysis.models import (
-            BinanceLiquidationData, LiquidationData,
+            BinanceLiquidationData,
+            LiquidationData,
         )
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
 
         # Bybit: 2 long-liqs (SELL side) + 1 short (Buy side)
         LiquidationData.objects.create(
-            symbol="BTCUSDT", timestamp=base,
-            side="Sell", size=1.0, price=100.0,
+            symbol="BTCUSDT",
+            timestamp=base,
+            side="Sell",
+            size=1.0,
+            price=100.0,
         )
         LiquidationData.objects.create(
-            symbol="BTCUSDT", timestamp=base + timedelta(minutes=30),
-            side="Sell", size=2.0, price=100.0,
+            symbol="BTCUSDT",
+            timestamp=base + timedelta(minutes=30),
+            side="Sell",
+            size=2.0,
+            price=100.0,
         )
         LiquidationData.objects.create(
-            symbol="BTCUSDT", timestamp=base + timedelta(minutes=45),
-            side="Buy", size=0.5, price=100.0,
+            symbol="BTCUSDT",
+            timestamp=base + timedelta(minutes=45),
+            side="Buy",
+            size=0.5,
+            price=100.0,
         )
         # Binance: 1 short-liq (BUY side)
         BinanceLiquidationData.objects.create(
-            symbol="BTCUSDT", timestamp=base + timedelta(minutes=20),
-            side="BUY", size=1.5, price=100.0,
+            symbol="BTCUSDT",
+            timestamp=base + timedelta(minutes=20),
+            side="BUY",
+            size=1.5,
+            price=100.0,
         )
 
         df = get_liquidations_df()
@@ -195,10 +237,14 @@ class TestLiquidationsPull:
 class TestTakerBuySellPull:
     def test_pulls_and_renames(self):
         from crypto_analysis.models import TakerBuySellData
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         TakerBuySellData.objects.create(
-            symbol="BTCUSDT", timestamp=base,
-            buy_sell_ratio=1.25, buy_volume=1000.0, sell_volume=800.0,
+            symbol="BTCUSDT",
+            timestamp=base,
+            buy_sell_ratio=1.25,
+            buy_volume=1000.0,
+            sell_volume=800.0,
         )
         df = get_taker_buy_sell_df()
         assert len(df) == 1
@@ -210,19 +256,29 @@ class TestTakerBuySellPull:
 class TestSentimentPull:
     def test_excludes_fear_greed_includes_others(self):
         from crypto_analysis.models import SentimentData
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
 
         SentimentData.objects.create(
-            symbol="GLOBAL", timestamp=base,
-            source="fear_greed", sentiment_score=0.0, raw_value=50.0,
+            symbol="GLOBAL",
+            timestamp=base,
+            source="fear_greed",
+            sentiment_score=0.0,
+            raw_value=50.0,
         )
         SentimentData.objects.create(
-            symbol="BTC", timestamp=base,
-            source="lunarcrush", sentiment_score=0.3, volume_score=100.0,
+            symbol="BTC",
+            timestamp=base,
+            source="lunarcrush",
+            sentiment_score=0.3,
+            volume_score=100.0,
         )
         SentimentData.objects.create(
-            symbol="ETH", timestamp=base,
-            source="news", sentiment_score=-0.1, volume_score=50.0,
+            symbol="ETH",
+            timestamp=base,
+            source="news",
+            sentiment_score=-0.1,
+            volume_score=50.0,
         )
 
         df = get_sentiment_df()
@@ -230,30 +286,37 @@ class TestSentimentPull:
         assert "sentiment_lunarcrush_score" in df.columns
         assert "sentiment_news_score" in df.columns
         # fear_greed не должен попасть в выхлоп (он идёт через другой путь)
-        assert not any(
-            "fear_greed" in c for c in df.columns
-        ), "fear_greed должен обрабатываться в build_unified_dataframe отдельно"
+        assert not any("fear_greed" in c for c in df.columns), (
+            "fear_greed должен обрабатываться в build_unified_dataframe отдельно"
+        )
 
 
 @pytest.mark.django_db
 class TestNewsCountPull:
     def test_counts_mentions_per_hour_per_symbol(self):
         from crypto_analysis.models import NewsHeadline
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
 
         NewsHeadline.objects.create(
-            source="cryptopanic", published_at=base,
-            title="BTC rallies", url="http://example.com/1",
+            source="cryptopanic",
+            published_at=base,
+            title="BTC rallies",
+            url="http://example.com/1",
             symbols_mentioned="BTC,ETH",
         )
         NewsHeadline.objects.create(
-            source="cryptopanic", published_at=base + timedelta(minutes=30),
-            title="BTC ATH", url="http://example.com/2",
+            source="cryptopanic",
+            published_at=base + timedelta(minutes=30),
+            title="BTC ATH",
+            url="http://example.com/2",
             symbols_mentioned="BTC",
         )
         NewsHeadline.objects.create(
-            source="cryptopanic", published_at=base + timedelta(minutes=50),
-            title="ETH fork", url="http://example.com/3",
+            source="cryptopanic",
+            published_at=base + timedelta(minutes=50),
+            title="ETH fork",
+            url="http://example.com/3",
             symbols_mentioned="ETH",
         )
 
@@ -265,10 +328,13 @@ class TestNewsCountPull:
 
     def test_filter_by_symbols_arg(self):
         from crypto_analysis.models import NewsHeadline
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         NewsHeadline.objects.create(
-            source="rss", published_at=base,
-            title="SOL news", url="http://example.com/sol",
+            source="rss",
+            published_at=base,
+            title="SOL news",
+            url="http://example.com/sol",
             symbols_mentioned="SOL",
         )
         df = get_news_count_df(symbols=["BTC"])  # SOL отфильтрован
@@ -279,12 +345,18 @@ class TestNewsCountPull:
 class TestCrossAssetPull:
     def test_pulls_global_macro_no_series(self):
         from crypto_analysis.models import CrossAssetData
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         CrossAssetData.objects.create(
             timestamp=base,
-            btc_dominance=52.0, total_crypto_mcap=2.5e12,
-            eth_btc_ratio=0.05, spx_price=4800, dxy_price=103.0,
-            vix_price=15.0, gold_price=2000.0, us10y_yield=4.2,
+            btc_dominance=52.0,
+            total_crypto_mcap=2.5e12,
+            eth_btc_ratio=0.05,
+            spx_price=4800,
+            dxy_price=103.0,
+            vix_price=15.0,
+            gold_price=2000.0,
+            us10y_yield=4.2,
         )
         df = get_cross_asset_df()
         assert len(df) == 1
@@ -297,16 +369,21 @@ class TestCrossAssetPull:
 class TestOnchainPull:
     def test_pivots_long_to_wide(self):
         from crypto_analysis.models import OnchainData
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
 
         OnchainData.objects.create(
-            symbol="GLOBAL", timestamp=base,
-            source="defillama_stables", metric_name="stable_mcap_total",
+            symbol="GLOBAL",
+            timestamp=base,
+            source="defillama_stables",
+            metric_name="stable_mcap_total",
             value=140e9,
         )
         OnchainData.objects.create(
-            symbol="BTC", timestamp=base,
-            source="blockchair_btc", metric_name="btc_hashrate_ths",
+            symbol="BTC",
+            timestamp=base,
+            source="blockchair_btc",
+            metric_name="btc_hashrate_ths",
             value=500.0,
         )
 
@@ -325,18 +402,21 @@ class TestOnchainPull:
 # add_integrated_features — safety / integration
 # ───────────────────────────────────────────────────────────────
 
+
 def _unified_skeleton() -> pd.DataFrame:
     """Мини-копия того, что build_unified_dataframe производит до интеграции."""
     dates = pd.date_range("2024-01-01", periods=6, freq="h", tz=UTC)
     rows = []
     for sym in ("BTC/USDT", "ETH/USDT"):
-        for d in dates:
-            rows.append({
+        rows.extend(
+            {
                 "series": sym,
                 "date": d,
                 "close_price": 100.0,
                 "volume": 1000.0,
-            })
+            }
+            for d in dates
+        )
     return pd.DataFrame(rows)
 
 
@@ -386,17 +466,26 @@ class TestAddIntegratedFeaturesSafety:
 class TestAddIntegratedFeaturesEndToEnd:
     def test_orderbook_is_joined_per_series(self):
         from crypto_analysis.models import OrderbookSnapshot
+
         base = _unified_skeleton()
         # Заполним OB только для BTC, за 2 часа до первого бара unified.
         ts = base["date"].iloc[0] - timedelta(minutes=30)
         OrderbookSnapshot.objects.create(
-            symbol="BTCUSDT", timestamp=ts,
-            mid_price=100.0, best_bid=99.9, best_ask=100.1,
+            symbol="BTCUSDT",
+            timestamp=ts,
+            mid_price=100.0,
+            best_bid=99.9,
+            best_ask=100.1,
             spread_bps=7.77,
-            imbalance_top1=0.5, imbalance_top5=0.4, imbalance_top10=0.3,
+            imbalance_top1=0.5,
+            imbalance_top5=0.4,
+            imbalance_top10=0.3,
             microprice_bias=0.05,
-            total_bid_depth=1000, total_ask_depth=1000, depth_gradient=0.1,
-            max_single_bid=200, max_single_ask=150,
+            total_bid_depth=1000,
+            total_ask_depth=1000,
+            depth_gradient=0.1,
+            max_single_bid=200,
+            max_single_ask=150,
         )
         out = add_integrated_features(base)
         btc = out[out["series"] == "BTC/USDT"]
@@ -409,11 +498,13 @@ class TestAddIntegratedFeaturesEndToEnd:
 
     def test_cross_asset_applied_to_all_series_globally(self):
         from crypto_analysis.models import CrossAssetData
+
         base = _unified_skeleton()
         ts = base["date"].iloc[0] - timedelta(minutes=30)
         CrossAssetData.objects.create(
             timestamp=ts,
-            btc_dominance=55.0, vix_price=20.0,
+            btc_dominance=55.0,
+            vix_price=20.0,
         )
         out = add_integrated_features(base)
         # Обе валюты получают cross_btc_dominance.
@@ -422,14 +513,18 @@ class TestAddIntegratedFeaturesEndToEnd:
 
     def test_liquidations_merged_backward(self):
         from crypto_analysis.models import LiquidationData
+
         base = _unified_skeleton()
         # Ликвидация BTC в середине 2-го часа: floor → 1-й час, попадает
         # в bucket T+1:00, затем merge_asof backward подтягивает её ко
         # всем барам >= T+1:00. Первый бар (T+0:00) остаётся NaN.
         target_ts = base["date"].iloc[1] + timedelta(minutes=30)
         LiquidationData.objects.create(
-            symbol="BTCUSDT", timestamp=target_ts,
-            side="Sell", size=10.0, price=100.0,
+            symbol="BTCUSDT",
+            timestamp=target_ts,
+            side="Sell",
+            size=10.0,
+            price=100.0,
         )
         out = add_integrated_features(base)
         btc = out[out["series"] == "BTC/USDT"].sort_values("date").reset_index(drop=True)
@@ -454,38 +549,57 @@ class TestAddIntegratedFeaturesEndToEnd:
 # build_unified_dataframe integration (feature flag)
 # ───────────────────────────────────────────────────────────────
 
+
 @pytest.mark.django_db
 class TestBuildUnifiedIntegrationFlag:
     def _seed_market_and_ob(self):
         from crypto_analysis.models import (
-            IndicatorData, MarketData, OrderbookSnapshot,
+            IndicatorData,
+            MarketData,
+            OrderbookSnapshot,
         )
+
         base = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
         for i in range(4):
             ts = base + timedelta(hours=i)
             MarketData.objects.create(
-                cryptocurrency="BTC/USDT", date=ts,
-                open_price=100.0, high_price=101.0,
-                low_price=99.0, close_price=100.5, volume=1000.0,
+                cryptocurrency="BTC/USDT",
+                date=ts,
+                open_price=100.0,
+                high_price=101.0,
+                low_price=99.0,
+                close_price=100.5,
+                volume=1000.0,
             )
             # build_unified_dataframe не умеет работать с пустым df_indicators
             # (существующий баг вне scope Фазы 2.1) — даём минимальный seed.
             IndicatorData.objects.create(
-                cryptocurrency="BTC/USDT", date=ts,
-                indicator_name="rsi", value=50.0,
+                cryptocurrency="BTC/USDT",
+                date=ts,
+                indicator_name="rsi",
+                value=50.0,
             )
         OrderbookSnapshot.objects.create(
-            symbol="BTCUSDT", timestamp=base,
-            mid_price=100.0, best_bid=99.9, best_ask=100.1,
+            symbol="BTCUSDT",
+            timestamp=base,
+            mid_price=100.0,
+            best_bid=99.9,
+            best_ask=100.1,
             spread_bps=3.33,
-            imbalance_top1=0.0, imbalance_top5=0.0, imbalance_top10=0.0,
+            imbalance_top1=0.0,
+            imbalance_top5=0.0,
+            imbalance_top10=0.0,
             microprice_bias=0.0,
-            total_bid_depth=1000, total_ask_depth=1000, depth_gradient=0.0,
-            max_single_bid=100, max_single_ask=100,
+            total_bid_depth=1000,
+            total_ask_depth=1000,
+            depth_gradient=0.0,
+            max_single_bid=100,
+            max_single_ask=100,
         )
 
     def test_flag_on_produces_ob_columns(self, monkeypatch):
         from crypto_analysis.preprocess.data_aggregator import build_unified_dataframe
+
         monkeypatch.setenv("ENABLE_INTEGRATED_FEATURES", "1")
         self._seed_market_and_ob()
         df = build_unified_dataframe()
@@ -494,8 +608,120 @@ class TestBuildUnifiedIntegrationFlag:
 
     def test_flag_off_skips_integration(self, monkeypatch):
         from crypto_analysis.preprocess.data_aggregator import build_unified_dataframe
+
         monkeypatch.setenv("ENABLE_INTEGRATED_FEATURES", "0")
         self._seed_market_and_ob()
         df = build_unified_dataframe()
         assert "ob_spread_bps" not in df.columns
         assert "chunk_id" not in df.columns
+
+
+# ───────────────────────────────────────────────────────────────
+# Конфликт имён при merge глобального источника
+# ───────────────────────────────────────────────────────────────
+
+
+class TestGlobalMergeNameCollision:
+    """Раньше глобальная ветка переименовывала колонки МОЛЧА.
+
+    Конфликт имени источника с уже существующей фичей никак не всплывал:
+    в матрице появлялась колонка `x_global`, а откуда она взялась и что
+    произошло с исходной `x` — узнать было неоткуда.
+    """
+
+    def _frames(self):
+        dates = pd.date_range("2024-01-01", periods=4, freq="h", tz=UTC)
+        left = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * 4,
+                "date": dates,
+                "close_price": [1.0, 2.0, 3.0, 4.0],
+                "shared_metric": [10.0, 20.0, 30.0, 40.0],
+            }
+        )
+        right = pd.DataFrame({"date": dates, "shared_metric": [0.1, 0.2, 0.3, 0.4]})
+        return left, right
+
+    def test_collision_is_logged_and_suffixed(self, caplog):
+        from crypto_analysis.preprocess.data_aggregator_integration import _merge_global_asof
+
+        left, right = self._frames()
+        with caplog.at_level(logging.WARNING):
+            out = _merge_global_asof(left, right, label="cross")
+
+        assert "shared_metric" in out.columns
+        assert "shared_metric_cross" in out.columns, "правая колонка не суффиксована"
+        assert any("duplicate columns" in r.message for r in caplog.records), (
+            "переименование прошло молча"
+        )
+
+    def test_original_values_survive(self):
+        from crypto_analysis.preprocess.data_aggregator_integration import _merge_global_asof
+
+        left, right = self._frames()
+        out = _merge_global_asof(left, right, label="cross")
+        assert list(out["shared_metric"]) == [10.0, 20.0, 30.0, 40.0]
+
+    def test_no_collision_no_warning(self, caplog):
+        from crypto_analysis.preprocess.data_aggregator_integration import _merge_global_asof
+
+        left, right = self._frames()
+        right = right.rename(columns={"shared_metric": "own_metric"})
+        with caplog.at_level(logging.WARNING):
+            out = _merge_global_asof(left, right, label="cross")
+
+        assert "own_metric" in out.columns
+        assert not any("duplicate columns" in r.message for r in caplog.records)
+
+    def test_empty_source_is_noop(self):
+        from crypto_analysis.preprocess.data_aggregator_integration import _merge_global_asof
+
+        left, _ = self._frames()
+        out = _merge_global_asof(left, pd.DataFrame(), label="cross")
+        assert list(out.columns) == list(left.columns)
+
+    def test_both_helpers_share_one_implementation(self):
+        import inspect
+
+        from crypto_analysis.preprocess import data_aggregator_integration as integ
+
+        assert "_merge_asof_safe" in inspect.getsource(integ._merge_global_asof)
+        assert "_merge_asof_safe" in inspect.getsource(integ._merge_per_series_asof)
+
+
+@pytest.mark.django_db
+class TestNewsCountExplode:
+    def _headline(self, symbols: str, when=None):
+        from crypto_analysis.models import NewsHeadline
+
+        when = when or datetime(2024, 3, 1, 10, 30, tzinfo=UTC)
+        return NewsHeadline.objects.create(
+            source="test",
+            published_at=when,
+            title=f"news {symbols} {when.timestamp()}",
+            url=f"http://x/{symbols}/{when.timestamp()}",
+            summary="",
+            symbols_mentioned=symbols,
+        )
+
+    def test_multi_symbol_headline_counts_for_each(self):
+        from crypto_analysis.preprocess.data_aggregator_integration import get_news_count_df
+
+        self._headline("BTC,ETH")
+        df = get_news_count_df()
+        bases = set(df["series"]) if "series" in df.columns else set()
+        assert {"BTC/USDT", "ETH/USDT"} <= bases, (
+            f"заголовок с двумя символами дал не по строке на символ: {df.to_dict('records')}"
+        )
+
+    def test_all_symbols_filtered_out_gives_empty_frame(self):
+        from crypto_analysis.preprocess.data_aggregator_integration import get_news_count_df
+
+        self._headline("BTC,ETH")
+        df = get_news_count_df(symbols=["DOGE"])
+        assert df.empty
+
+    def test_no_headlines_gives_empty_frame(self):
+        from crypto_analysis.preprocess.data_aggregator_integration import get_news_count_df
+
+        assert get_news_count_df().empty

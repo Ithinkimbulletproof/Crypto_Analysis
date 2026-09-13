@@ -6,37 +6,50 @@
 получения скользящих метрик и расчёта статистики для других модулей.
 """
 
-import logging
 import hashlib
+import logging
 import os
-import json
 from datetime import timedelta
 
 import numpy as np
 from django.utils import timezone
-from django.db.models import Avg, Sum, Count, Q, F
 
 from crypto_analysis.models import TradeRecord
+from crypto_analysis.trading.strategy_config import MODEL_DIR
+from crypto_analysis.trading.strategy_utils import format_price
 
 logger = logging.getLogger(__name__)
 
-MODEL_DIR = "models"
+_MODEL_FAMILIES = ("xgb", "lgb", "catboost", "stacking")
 
 
-def _compute_model_version(currency: str, horizon: str) -> str:
-    """Вычислить хэш текущей модели (по meta.json) для отслеживания версий."""
+def compute_model_version(currency: str, horizon: str) -> str | None:
+    """Хэш текущей модели (по meta.json четырёх семейств) для отслеживания версий.
+
+    Возвращает None, если ни одного meta-файла нет: раньше в этом случае
+    возвращался md5 пустой строки, то есть ОДНА И ТА ЖЕ «версия» для всех пар
+    и всех переобучений — и фильтр «считать деградацию только по сделкам
+    текущей модели» молча переставал работать. None означает «версия
+    неизвестна» и по ней не фильтруют.
+    """
     meta_files = [
-        os.path.join(MODEL_DIR, f"xgb_{horizon}_{currency}_meta.json"),
-        os.path.join(MODEL_DIR, f"lgb_{horizon}_{currency}_meta.json"),
-        os.path.join(MODEL_DIR, f"catboost_{horizon}_{currency}_meta.json"),
-        os.path.join(MODEL_DIR, f"stacking_{horizon}_{currency}_meta.json"),
+        os.path.join(MODEL_DIR, f"{family}_{horizon}_{currency}_meta.json")
+        for family in _MODEL_FAMILIES
     ]
     hasher = hashlib.md5()
+    found = False
     for path in sorted(meta_files):
         if os.path.exists(path):
-            with open(path, "r") as f:
+            with open(path) as f:
                 hasher.update(f.read().encode())
+            found = True
+    if not found:
+        return None
     return hasher.hexdigest()[:16]
+
+
+# Историческое приватное имя: импортируется из live_monitor.
+_compute_model_version = compute_model_version
 
 
 def open_trade(
@@ -61,7 +74,7 @@ def open_trade(
 ) -> TradeRecord:
     """Открыть новую сделку и записать в журнал."""
 
-    model_version = _compute_model_version(currency, horizon)
+    model_version = compute_model_version(currency, horizon)
 
     trade = TradeRecord.objects.create(
         currency=currency,
@@ -87,7 +100,7 @@ def open_trade(
 
     logger.info(
         f"[JOURNAL] Открыта сделка #{trade.id}: {currency} {direction} {horizon} "
-        f"@ {entry_price:.2f} | SL={sl_percent*100:.1f}% TP={tp_percent*100:.1f}% "
+        f"@ {format_price(entry_price)} | SL={sl_percent * 100:.1f}% TP={tp_percent * 100:.1f}% "
         f"| сила={signal_strength} conf={confidence:.2f}"
     )
     return trade
@@ -197,7 +210,9 @@ def get_rolling_stats(currency: str, last_n: int = 20, model_version: str | None
     # Profit Factor = сумма прибылей / сумма убытков (по модулю)
     gross_profit = sum(winners) if winners else 0
     gross_loss = abs(sum(losers)) if losers else 0
-    profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf") if gross_profit > 0 else 0
+    profit_factor = (
+        gross_profit / gross_loss if gross_loss > 0 else float("inf") if gross_profit > 0 else 0
+    )
 
     # Серия убытков подряд (считаем от последней сделки)
     consecutive_losses = 0
@@ -259,7 +274,11 @@ def get_period_stats(currency: str, days: int, model_version: str | None = None)
 
     # Sharpe (упрощённый, без risk-free rate)
     pnl_array = np.array(pnls)
-    sharpe = float(pnl_array.mean() / pnl_array.std()) if len(pnl_array) > 1 and pnl_array.std() > 0 else 0
+    sharpe = (
+        float(pnl_array.mean() / pnl_array.std())
+        if len(pnl_array) > 1 and pnl_array.std() > 0
+        else 0
+    )
 
     return {
         "count": len(pnls),
@@ -269,25 +288,3 @@ def get_period_stats(currency: str, days: int, model_version: str | None = None)
         "max_drawdown": max_drawdown,
         "sharpe": sharpe,
     }
-
-
-def get_trades_for_sltp_optimization(
-    currency: str,
-    horizon: str | None = None,
-    signal_strength: str | None = None,
-    last_n: int = 50,
-) -> list:
-    """
-    Получить сделки с полным контекстом для оптимизации SL/TP.
-    Возвращает сделки с atr_at_entry для расчёта ATR-множителей.
-    """
-    qs = TradeRecord.objects.filter(
-        currency=currency,
-        exit_price__isnull=False,
-        atr_at_entry__isnull=False,
-    )
-    if horizon:
-        qs = qs.filter(horizon=horizon)
-    if signal_strength:
-        qs = qs.filter(signal_strength=signal_strength)
-    return list(qs.order_by("-exit_time")[:last_n])

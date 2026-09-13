@@ -11,29 +11,23 @@ adverse selection. Правило E4: maker-first, если экономия к�
 live post-only роутинг / TWAP, weekly-калибровка RealisticSlippageModel и врезка в
 live_monitor — слой 6.0. Активация — ENABLE_SMART_EXECUTION.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 
 import numpy as np
 
+from crypto_analysis.trading.strategy_config import MAKER_FEE, TAKER_FEE, env_float
+
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-MAKER_FEE_BPS = _env_float("EXEC_MAKER_FEE_BPS", 2.0)
-TAKER_FEE_BPS = _env_float("EXEC_TAKER_FEE_BPS", 5.5)
+# Комиссии в bps — производные от долей в strategy_config (единый источник истины).
+# ENV-override оставлен для what-if прогонов TCA-отчёта, дефолт всегда равен проду.
+MAKER_FEE_BPS = env_float("EXEC_MAKER_FEE_BPS", MAKER_FEE * 1e4)
+TAKER_FEE_BPS = env_float("EXEC_TAKER_FEE_BPS", TAKER_FEE * 1e4)
 MARKOUT_HORIZONS_SEC = (5, 30, 60)
 
 
@@ -104,8 +98,11 @@ def realized_cost_bps(rec: ExecutionRecord, horizon_sec: int | None = None) -> f
 
 
 def maker_vs_taker_decision(
-    urgency: str, vpin_level: str = "normal", expected_markout_bps: float = 0.0,
-    maker_fee_bps: float = MAKER_FEE_BPS, taker_fee_bps: float = TAKER_FEE_BPS,
+    urgency: str,
+    vpin_level: str = "normal",
+    expected_markout_bps: float = 0.0,
+    maker_fee_bps: float = MAKER_FEE_BPS,
+    taker_fee_bps: float = TAKER_FEE_BPS,
 ) -> str:
     """'maker' | 'taker'. High-urgency или toxic-поток → taker (скорость / защита
     от pick-off). Иначе maker-first, если экономия комиссии (taker−maker) покрывает

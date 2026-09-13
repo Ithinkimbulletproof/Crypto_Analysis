@@ -42,21 +42,21 @@ deadzone 03:00 UTC — худшее).
 
 Все методы класса чистые (pure functions), без IO — удобно тестировать.
 """
+
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Optional
-
+from datetime import UTC, datetime
 
 # ──────────────────────────────────────────────────────────────────
 # Константы (research defaults; overridable из calibration JSON)
 # ──────────────────────────────────────────────────────────────────
 
-SPREAD_COEF_DEFAULT = 0.5                # half-spread
+SPREAD_COEF_DEFAULT = 0.5  # half-spread
 
 # k-coefficient в physical_impact:
 # чем ликвиднее пара — тем меньше impact при той же доле от top-5 depth.
@@ -64,17 +64,17 @@ IMPACT_COEF_BY_PAIR_DEFAULT: dict[str, float] = {
     "BTC_USDT": 0.30,
     "ETH_USDT": 0.40,
     "SOL_USDT": 0.80,
-    "DEFAULT":  1.20,
+    "DEFAULT": 1.20,
 }
 
 # session multiplier (UTC time-of-day + weekend):
 # лучшее исполнение — US open; dead-zone 02:00-04:00 UTC — худшее.
 SESSION_MULT_DEFAULT: dict[str, float] = {
-    "us_open":   0.80,
-    "eu_open":   1.00,
-    "asian":     1.10,
-    "weekend":   1.30,
-    "deadzone":  1.80,
+    "us_open": 0.80,
+    "eu_open": 1.00,
+    "asian": 1.10,
+    "weekend": 1.30,
+    "deadzone": 1.80,
 }
 
 # Fallback-значения, если на входе отсутствуют orderbook / ATR / spread.
@@ -84,20 +84,22 @@ FALLBACK_P90_BPS = 5.0
 
 # Разумные границы output'а: отсекаем очевидно нереалистичные оценки
 # (неправильные входы, например ATR=0 → impact=0, или ATR=100 → 10 000 bps).
-MIN_SLIPPAGE_BPS = 0.25    # 0.25 bps — floor даже для BTC в US open
-MAX_SLIPPAGE_BPS = 200.0   # 2% — выше этого что-то пошло сильно не так
+MIN_SLIPPAGE_BPS = 0.25  # 0.25 bps — floor даже для BTC в US open
+MAX_SLIPPAGE_BPS = 200.0  # 2% — выше этого что-то пошло сильно не так
 
 
 # ──────────────────────────────────────────────────────────────────
 # Типы
 # ──────────────────────────────────────────────────────────────────
 
+
 @dataclass(frozen=True)
 class SlippageEstimate:
     """Оценка проскальзывания для одного ордера."""
-    expected_bps: float          # среднее проскальзывание (для P&L)
-    p90_bps: float               # 90-й перцентиль (для risk-лимитов)
-    confidence: float            # 0..1 — доверие к оценке (есть ли все входы)
+
+    expected_bps: float  # среднее проскальзывание (для P&L)
+    p90_bps: float  # 90-й перцентиль (для risk-лимитов)
+    confidence: float  # 0..1 — доверие к оценке (есть ли все входы)
     spread_component_bps: float
     impact_component_bps: float
     time_risk_component_bps: float
@@ -115,6 +117,7 @@ class SlippageEstimate:
 # Helpers (pure)
 # ──────────────────────────────────────────────────────────────────
 
+
 def classify_session(timestamp: datetime) -> str:
     """
     Классификация торговой сессии по UTC времени.
@@ -126,9 +129,9 @@ def classify_session(timestamp: datetime) -> str:
     * asian    — всё остальное в будни
     """
     if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
+        timestamp = timestamp.replace(tzinfo=UTC)
     else:
-        timestamp = timestamp.astimezone(timezone.utc)
+        timestamp = timestamp.astimezone(UTC)
 
     if timestamp.weekday() >= 5:
         return "weekend"
@@ -157,6 +160,7 @@ def _normalize_pair(symbol: str) -> str:
 # Main model
 # ──────────────────────────────────────────────────────────────────
 
+
 class RealisticSlippageModel:
     """
     Empirical slippage model, Talos-style decomposition.
@@ -176,15 +180,15 @@ class RealisticSlippageModel:
     def __init__(
         self,
         *,
-        impact_coef_by_pair: Optional[dict[str, float]] = None,
-        session_mult: Optional[dict[str, float]] = None,
+        impact_coef_by_pair: dict[str, float] | None = None,
+        session_mult: dict[str, float] | None = None,
         spread_coef: float = SPREAD_COEF_DEFAULT,
-        calibration_path: Optional[str] = None,
+        calibration_path: str | None = None,
     ):
         self.impact_coef_by_pair = dict(impact_coef_by_pair or IMPACT_COEF_BY_PAIR_DEFAULT)
         self.session_mult = dict(session_mult or SESSION_MULT_DEFAULT)
         self.spread_coef = float(spread_coef)
-        self.calibration_loaded_at: Optional[str] = None
+        self.calibration_loaded_at: str | None = None
 
         if calibration_path:
             self._load_calibration(calibration_path)
@@ -197,7 +201,7 @@ class RealisticSlippageModel:
         if not os.path.exists(path):
             return
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
             return
@@ -207,14 +211,10 @@ class RealisticSlippageModel:
                 {k: float(v) for k, v in data["impact_coef_by_pair"].items()}
             )
         if "session_mult" in data and isinstance(data["session_mult"], dict):
-            self.session_mult.update(
-                {k: float(v) for k, v in data["session_mult"].items()}
-            )
+            self.session_mult.update({k: float(v) for k, v in data["session_mult"].items()})
         if "spread_coef" in data:
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 self.spread_coef = float(data["spread_coef"])
-            except (TypeError, ValueError):
-                pass
         self.calibration_loaded_at = data.get("calibrated_at")
 
     # ----------------------------------------------------------------
@@ -223,15 +223,16 @@ class RealisticSlippageModel:
 
     def _impact_coef(self, symbol: str) -> float:
         key = _normalize_pair(symbol)
-        return float(self.impact_coef_by_pair.get(key,
-                                                  self.impact_coef_by_pair.get("DEFAULT",
-                                                                                IMPACT_COEF_BY_PAIR_DEFAULT["DEFAULT"])))
+        return float(
+            self.impact_coef_by_pair.get(
+                key, self.impact_coef_by_pair.get("DEFAULT", IMPACT_COEF_BY_PAIR_DEFAULT["DEFAULT"])
+            )
+        )
 
     def _session_multiplier(self, session_label: str) -> float:
-        return float(self.session_mult.get(session_label,
-                                           self.session_mult.get("eu_open", 1.0)))
+        return float(self.session_mult.get(session_label, self.session_mult.get("eu_open", 1.0)))
 
-    def _spread_component_bps(self, spread_bps: Optional[float]) -> float:
+    def _spread_component_bps(self, spread_bps: float | None) -> float:
         if spread_bps is None or spread_bps < 0 or not math.isfinite(spread_bps):
             return 0.0
         return self.spread_coef * float(spread_bps)
@@ -240,14 +241,16 @@ class RealisticSlippageModel:
         self,
         symbol: str,
         order_usd: float,
-        ob_depth_top5_usd: Optional[float],
-        atr_pct: Optional[float],
+        ob_depth_top5_usd: float | None,
+        atr_pct: float | None,
     ) -> float:
-        if (ob_depth_top5_usd is None
-                or ob_depth_top5_usd <= 0
-                or atr_pct is None
-                or atr_pct <= 0
-                or order_usd <= 0):
+        if (
+            ob_depth_top5_usd is None
+            or ob_depth_top5_usd <= 0
+            or atr_pct is None
+            or atr_pct <= 0
+            or order_usd <= 0
+        ):
             return 0.0
 
         k = self._impact_coef(symbol)
@@ -256,7 +259,7 @@ class RealisticSlippageModel:
         return k * math.sqrt(fraction) * float(atr_pct) * 10_000.0
 
     @staticmethod
-    def _time_risk_component_bps(atr_pct: Optional[float], execution_time_s: float) -> float:
+    def _time_risk_component_bps(atr_pct: float | None, execution_time_s: float) -> float:
         if atr_pct is None or atr_pct <= 0 or execution_time_s <= 0:
             return 0.0
         return float(atr_pct) * math.sqrt(execution_time_s / 86_400.0) * 10_000.0
@@ -271,9 +274,9 @@ class RealisticSlippageModel:
         symbol: str,
         side: str,
         order_usd: float,
-        atr_pct: Optional[float],
-        ob_depth_top5_usd: Optional[float],
-        spread_bps: Optional[float],
+        atr_pct: float | None,
+        ob_depth_top5_usd: float | None,
+        spread_bps: float | None,
         timestamp: datetime,
         execution_time_s: float = 1.0,
     ) -> SlippageEstimate:

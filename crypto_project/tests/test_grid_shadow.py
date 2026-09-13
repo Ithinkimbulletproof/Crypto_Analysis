@@ -1,6 +1,7 @@
-"""G0.5 — shadow режим-фичи (_compute_shadow_regime): расчёт OU/Hurst на хвосте df,
+"""shadow режим-фичи (_compute_shadow_regime): расчёт OU/Hurst на хвосте df,
 лог-онли. Проверяем схему результата и безопасные no-op.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -17,19 +18,26 @@ def _ar1_history(n=350, phi=0.7, mu=np.log(100.0), sigma=0.01, seed=0):
     for t in range(1, n):
         x[t] = mu + phi * (x[t - 1] - mu) + rng.normal(0, sigma)
     close = np.exp(x)
-    return pd.DataFrame({
-        "close_price": close,
-        "high_price": close * 1.001,
-        "low_price": close * 0.999,
-    })
+    return pd.DataFrame(
+        {
+            "close_price": close,
+            "high_price": close * 1.001,
+            "low_price": close * 0.999,
+        }
+    )
 
 
 class TestShadowSchema:
     def test_returns_expected_keys(self):
         out = _compute_shadow_regime(_ar1_history())
         assert out is not None
-        for k in ("ou_half_life", "ou_is_mean_reverting", "hurst_rs",
-                  "hurst_regime", "augment_would_allow"):
+        for k in (
+            "ou_half_life",
+            "ou_is_mean_reverting",
+            "hurst_rs",
+            "hurst_regime",
+            "augment_would_allow",
+        ):
             assert k in out
         assert isinstance(out["augment_would_allow"], bool)
 

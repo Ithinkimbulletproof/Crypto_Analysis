@@ -1,4 +1,5 @@
 """Тесты ATR Chandelier trailing (Фаза 4.2) — чистый evaluator."""
+
 import pytest
 
 from crypto_analysis.trading.chandelier_trailing import (
@@ -28,8 +29,13 @@ class TestRegimeK:
 
 class TestUpdateTrailing:
     def _long(self, stop=90.0, extreme=100.0, activated=True):
-        return ChandelierState("LONG", entry_price=100.0, extreme_price=extreme,
-                               trailing_stop=stop, activated=activated)
+        return ChandelierState(
+            "LONG",
+            entry_price=100.0,
+            extreme_price=extreme,
+            trailing_stop=stop,
+            activated=activated,
+        )
 
     def test_ratchets_up_on_new_high(self):
         st = self._long(stop=91.0, extreme=100.0)
@@ -45,26 +51,29 @@ class TestUpdateTrailing:
 
     def test_stop_hit_uses_current_stop_before_ratchet(self):
         st = self._long(stop=104.0, extreme=110.0)
-        st2, hit = update_trailing(st, high=108.0, low=103.0, atr=2.0, regime="trending_up")
+        _st2, hit = update_trailing(st, high=108.0, low=103.0, atr=2.0, regime="trending_up")
         assert hit is True
 
     def test_not_activated_until_favorable_move(self):
-        st = ChandelierState("LONG", entry_price=100.0, extreme_price=100.5,
-                             trailing_stop=95.0, activated=False)
+        st = ChandelierState(
+            "LONG", entry_price=100.0, extreme_price=100.5, trailing_stop=95.0, activated=False
+        )
         st2, _ = update_trailing(st, high=100.5, low=99.0, atr=2.0, regime="ranging")
         assert st2.activated is False
         assert st2.trailing_stop == 95.0
 
     def test_activates_after_one_atr(self):
-        st = ChandelierState("LONG", entry_price=100.0, extreme_price=100.0,
-                             trailing_stop=95.0, activated=False)
+        st = ChandelierState(
+            "LONG", entry_price=100.0, extreme_price=100.0, trailing_stop=95.0, activated=False
+        )
         st2, _ = update_trailing(st, high=103.0, low=100.0, atr=2.0, regime="ranging")
         assert st2.activated is True
         assert st2.trailing_stop > 95.0
 
     def test_short_symmetric(self):
-        st = ChandelierState("SHORT", entry_price=100.0, extreme_price=100.0,
-                             trailing_stop=105.0, activated=True)
+        st = ChandelierState(
+            "SHORT", entry_price=100.0, extreme_price=100.0, trailing_stop=105.0, activated=True
+        )
         st2, hit = update_trailing(st, high=98.0, low=90.0, atr=2.0, regime="trending_down")
         assert not hit
         assert st2.extreme_price == 90.0

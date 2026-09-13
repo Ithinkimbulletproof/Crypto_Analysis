@@ -8,45 +8,30 @@ Usage:
     python manage.py collect_news
     python manage.py collect_news --loop --interval 15
 """
-import signal
-import sys
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.news_collector import (
-    collect_news_snapshot,
     collect_news_loop,
+    collect_news_snapshot,
 )
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "Collect crypto news headlines from RSS feeds (CoinTelegraph, CoinDesk, etc.)"
 
     def add_arguments(self, parser):
-        parser.add_argument(
-            "--loop",
-            action="store_true",
-            help="Run in infinite loop",
-        )
-        parser.add_argument(
-            "--interval",
-            type=int,
-            default=15,
-            help="Interval in minutes (default: 15)",
-        )
+        self.add_loop_argument(parser, help="Run in infinite loop")
+        self.add_interval_argument(parser, default=15, help="Interval in minutes (default: 15)")
 
     def handle(self, *args, **options):
-        def _shutdown(signum, frame):
-            self.stdout.write(self.style.WARNING("\nStopping..."))
-            sys.exit(0)
-
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        self.install_shutdown("\nStopping...", exit_process=True)
 
         if options["loop"]:
-            self.stdout.write(self.style.SUCCESS(
-                f"Starting news collector (loop, every {options['interval']} min)"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Starting news collector (loop, every {options['interval']} min)"
+                )
+            )
             collect_news_loop(interval_min=options["interval"])
         else:
             self.stdout.write("One-shot news collection...")

@@ -1,63 +1,89 @@
 import logging
-import signal
-import sys
-import time
 import os
+import signal
+import time
+
 import pandas as pd
-import numpy as np
-from django.core.management.base import BaseCommand
 from django.core.management import call_command
-from django.utils import timezone
+from django.core.management.base import BaseCommand
 from django.db import close_old_connections
+from django.utils import timezone
 
 from crypto_analysis.ml_models.predictions import make_predictions
-from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
-from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.symbols import to_underscore
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
+from crypto_analysis.trading.attempt_log import build_attempt_row, read_attempts
 from crypto_analysis.trading.coin_filters import (
     build_backtest_filters,
     check_coin_signal_filter,
 )
+from crypto_analysis.trading.confidence_calibrator import ConfidenceCalibrator
+from crypto_analysis.trading.live_cycle import (
+    apply_portfolio_caps,
+    available_usdt,
+    holding_duration,
+    infer_exit_reason,
+    lean_direction,
+    list_unified_currencies,
+    mark_dropped_attempts,
+    min_strength_for,
+    normalize_adx,
+    signal_conf_floor,
+    wallet_usdt,
+)
+from crypto_analysis.trading.signal_quality_gate import SignalQualityGate
 from crypto_analysis.trading.strategy_config import (
+    ADAPTIVE_SL_MAX,
+    ADAPTIVE_SL_MIN,
+    ADAPTIVE_SL_MULTIPLIERS,
+    ADAPTIVE_TP_MAX,
+    ADAPTIVE_TP_MIN,
+    ADAPTIVE_TP_MULTIPLIERS,
+    ADX_WINDOW,
+    ATTEMPTS_CSV_PATH,
+    DATA_DIR,
     DEFAULT_LOOKBACK,
-    POSITION_SIZE_PCT,
-    MIN_ORDER_USD,
-    MAX_NEW_ENTRIES_PER_CYCLE,
-    MAX_SIDE_EXPOSURE_SHARE,
+    DEFAULT_MAX_HOLDING,
+    EXCHANGE_KEEP_TP_WITH_TRAILING,
+    LEVERAGE_BY_STRENGTH,
+    LIVE_HORIZON,
+    MAX_CONFIDENCE_FLOOR,  # noqa: F401  — реэкспорт: зажим порога уверенности
     MAX_HOLDING_PERIODS,
-    MIN_STRENGTH_FOR_LONG_24H,
-    MIN_STRENGTH_FOR_SHORT_24H,
     MIN_CONFIDENCE_LONG_24H,
     MIN_CONFIDENCE_SHORT_24H,
+    MIN_ORDER_USD,
+    MIN_PROBA_FOR_STRONG_24H,  # noqa: F401  — реэкспорт: порог proba для strong-сигнала
+    POSITION_SIZE_PCT,
+    PREDICTIONS_DIR_PATH,
+    PREDICTIONS_HEARTBEAT_INTERVAL_HOURS,
     REGIME_CONF_MULT,
-    ADAPTIVE_SL_MULTIPLIERS,
-    ADAPTIVE_TP_MULTIPLIERS,
-    ADAPTIVE_SL_MIN,
-    ADAPTIVE_SL_MAX,
-    ADAPTIVE_TP_MIN,
-    ADAPTIVE_TP_MAX,
-    LEVERAGE_BY_STRENGTH,
     STRENGTH_RANK,
     TAKER_FEE,
-    EXCHANGE_KEEP_TP_WITH_TRAILING,
-    DATA_DIR,
-    PREDICTIONS_DIR,
 )
+from crypto_analysis.trading.strategy_utils import compute_adx_last, normalize_unified_dates
 
 logger = logging.getLogger(__name__)
 
-MIN_PROBA_FOR_STRONG_24H = 0.28
+# Фолбэк SL/TP, когда ATR недоступен. Значения совпадают с дефолтами
+# adaptive_sl_tp, по которым живёт live-контур, — раньше здесь стояла
+# пара 0.02/0.015, не соответствовавшая ни одной силе сигнала.
+FALLBACK_SL_PCT = {"weak": 0.02, "strong": 0.05, "very_strong": 0.075}
+FALLBACK_TP_PCT = {"weak": 0.005, "strong": 0.015, "very_strong": 0.025}
 
-HEARTBEAT_INTERVAL_HOURS = 6
+# Heartbeat этой команды — 6 часов (у live_monitor свой, 24ч: это разные
+# режимы запуска, а не рассинхрон, поэтому и константы в конфиге разные).
+HEARTBEAT_INTERVAL_HOURS = PREDICTIONS_HEARTBEAT_INTERVAL_HOURS
 
 # Динамический интервал: при открытых позициях чаще (скользящий стоп), без позиций — реже
-INTERVAL_WITH_POSITION_SEC = 15 * 60   # 15 минут
-INTERVAL_NO_POSITION_SEC = 60 * 60    # 1 час
+INTERVAL_WITH_POSITION_SEC = 15 * 60  # 15 минут
+INTERVAL_NO_POSITION_SEC = 60 * 60  # 1 час
 
-ATTEMPTS_CSV = os.path.join(PREDICTIONS_DIR, "prediction_attempts.csv")
+ATTEMPTS_CSV = ATTEMPTS_CSV_PATH
 
 
-def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_bars=36):
+def _simulate_position(
+    direction, entry_price, sl_price, tp_price, bars_df, max_bars=DEFAULT_MAX_HOLDING
+):
     """Simulate one position through price bars until SL/TRAILING/TIMEOUT.
 
     Matches backtest logic: hitting TP arms a trailing stop instead of
@@ -76,7 +102,11 @@ def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_
         if direction == "LONG":
             if trailing_active:
                 current_sl = trailing_sl(
-                    "LONG", entry_price, tp_pct, bar["high_price"], current_sl,
+                    "LONG",
+                    entry_price,
+                    tp_pct,
+                    bar["high_price"],
+                    current_sl,
                 )
             if bar["low_price"] <= current_sl:
                 pnl = (current_sl - entry_price) / entry_price * 100
@@ -85,12 +115,20 @@ def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_
             if not trailing_active and bar["high_price"] >= tp_price:
                 trailing_active = True
                 current_sl = trailing_sl(
-                    "LONG", entry_price, tp_pct, bar["high_price"], current_sl,
+                    "LONG",
+                    entry_price,
+                    tp_pct,
+                    bar["high_price"],
+                    current_sl,
                 )
         else:
             if trailing_active:
                 current_sl = trailing_sl(
-                    "SHORT", entry_price, tp_pct, bar["low_price"], current_sl,
+                    "SHORT",
+                    entry_price,
+                    tp_pct,
+                    bar["low_price"],
+                    current_sl,
                 )
             if bar["high_price"] >= current_sl:
                 pnl = (entry_price - current_sl) / entry_price * 100
@@ -99,7 +137,11 @@ def _simulate_position(direction, entry_price, sl_price, tp_price, bars_df, max_
             if not trailing_active and bar["low_price"] <= tp_price:
                 trailing_active = True
                 current_sl = trailing_sl(
-                    "SHORT", entry_price, tp_pct, bar["low_price"], current_sl,
+                    "SHORT",
+                    entry_price,
+                    tp_pct,
+                    bar["low_price"],
+                    current_sl,
                 )
 
     last_idx = min(max_bars, len(bars_df)) - 1
@@ -117,7 +159,7 @@ def _save_prediction_attempts(attempts):
     """Добавить новые попытки в CSV: читаем файл, дописываем строки, сохраняем целиком."""
     if not attempts:
         return
-    os.makedirs(PREDICTIONS_DIR, exist_ok=True)
+    PREDICTIONS_DIR_PATH.mkdir(parents=True, exist_ok=True)
     df_new = pd.DataFrame(attempts)
     if os.path.exists(ATTEMPTS_CSV) and os.path.getsize(ATTEMPTS_CSV) > 0:
         try:
@@ -159,7 +201,9 @@ def _validate_old_attempts():
     now = pd.Timestamp.now(tz="UTC")
     cutoff = now - pd.Timedelta(hours=36)
 
-    needs_validation = df["validated_at"].isna() & df["created_at"].notna() & (df["created_at"] <= cutoff)
+    needs_validation = (
+        df["validated_at"].isna() & df["created_at"].notna() & (df["created_at"] <= cutoff)
+    )
     if not needs_validation.any():
         return 0
 
@@ -178,12 +222,10 @@ def _validate_old_attempts():
                 _history_cache[currency] = None
             else:
                 try:
-                    h = pd.read_csv(data_file)
-                    if np.issubdtype(h["date"].dtype, np.number):
-                        h["date"] = pd.to_datetime(h["date"], unit="s", utc=True)
-                    else:
-                        h["date"] = pd.to_datetime(h["date"], utc=True)
-                    _history_cache[currency] = h
+                    # naive=False: дата дальше сравнивается с tz-aware created_at.
+                    _history_cache[currency] = normalize_unified_dates(
+                        pd.read_csv(data_file), naive=False
+                    )
                 except Exception as e:
                     logger.warning(f"  [VALIDATE] {currency}: ошибка чтения данных: {e}")
                     _history_cache[currency] = None
@@ -199,7 +241,7 @@ def _validate_old_attempts():
             skipped_no_data += 1
             continue
 
-        max_bars = MAX_HOLDING_PERIODS.get(row["horizon"], 36)
+        max_bars = MAX_HOLDING_PERIODS.get(row["horizon"], DEFAULT_MAX_HOLDING)
         direction = row.get("lean_direction") or row["signal"]
         result = _simulate_position(
             direction=direction,
@@ -225,35 +267,52 @@ def _validate_old_attempts():
 
 def _log_threshold_analysis():
     """Log threshold analysis table for validated prediction attempts."""
-    if not os.path.exists(ATTEMPTS_CSV):
-        return
-    try:
-        df = pd.read_csv(ATTEMPTS_CSV)
-    except Exception:
-        return
+    # read_attempts сам отдаёт пустой кадр на отсутствующем/битом файле —
+    # собственная проверка существования и try/except здесь не нужны.
+    df = read_attempts(ATTEMPTS_CSV)
 
     validated = df[df["outcome"].notna() & (df["outcome"] != "")]
     if validated.empty:
         return
 
     logger.info("\n📊 Анализ порогов (провалидировано: %d)", len(validated))
-    logger.info("  %-10s %-8s %-5s %-5s %-5s %-8s %-10s",
-                "Порог", "Входов", "TP", "SL", "TO", "WR%", "Avg PnL")
-    logger.info("  " + "-" * 51)
+    logger.info(
+        "  %-10s %-8s %-7s %-5s %-5s %-8s %-10s",
+        "Порог",
+        "Входов",
+        "TRAIL",
+        "SL",
+        "TO",
+        "WR%",
+        "Avg PnL",
+    )
+    logger.info("  " + "-" * 53)
 
+    # Исходы симулятора: SL / TRAILING / TIMEOUT. Отдельного исхода "TP" нет —
+    # достижение TP переводит позицию в трейлинг, поэтому win rate считаем
+    # по знаку virtual_pnl, а не по количеству TP.
     for threshold in [0.35, 0.40, 0.45, 0.50]:
         subset = validated[validated["confidence"] >= threshold]
         if subset.empty:
             logger.info("  %-10.2f 0", threshold)
             continue
         n = len(subset)
-        tp = int((subset["outcome"] == "TP").sum())
+        trail = int((subset["outcome"] == "TRAILING").sum())
         sl = int((subset["outcome"] == "SL").sum())
         to = int((subset["outcome"] == "TIMEOUT").sum())
-        wr = tp / n * 100
-        avg_pnl = subset["virtual_pnl"].mean()
-        logger.info("  %-10.2f %-8d %-5d %-5d %-5d %-8.1f %+.2f%%",
-                    threshold, n, tp, sl, to, wr, avg_pnl)
+        pnl = pd.to_numeric(subset["virtual_pnl"], errors="coerce")
+        wr = float((pnl > 0).sum()) / n * 100
+        avg_pnl = pnl.mean()
+        logger.info(
+            "  %-10.2f %-8d %-7d %-5d %-5d %-8.1f %+.2f%%",
+            threshold,
+            n,
+            trail,
+            sl,
+            to,
+            wr,
+            avg_pnl,
+        )
 
     logger.info("")
 
@@ -268,9 +327,9 @@ def _test_bybit_connection() -> dict:
 
     try:
         from crypto_analysis.trading.bybit_executor import (
+            _is_fallback_configured,
             get_session,
             get_wallet_balance,
-            _is_fallback_configured,
         )
     except ImportError as e:
         result["errors"].append(f"Не удалось импортировать bybit_executor: {e}")
@@ -282,7 +341,9 @@ def _test_bybit_connection() -> dict:
         session = get_session(use_secondary=use_secondary)
         if not session:
             if not use_secondary:
-                result["errors"].append("Не удалось создать сессию Bybit (проверь BYBIT_API_KEY/SECRET в .env)")
+                result["errors"].append(
+                    "Не удалось создать сессию Bybit (проверь BYBIT_API_KEY/SECRET в .env)"
+                )
             continue
         try:
             balance = get_wallet_balance(session)
@@ -309,7 +370,7 @@ def _test_telegram_connection() -> dict:
     result = {"ok": False, "errors": []}
 
     try:
-        from crypto_analysis.trading.telegram_notifier import send_message, _is_configured
+        from crypto_analysis.trading.telegram_notifier import _is_configured
     except ImportError as e:
         result["errors"].append(f"Не удалось импортировать telegram_notifier: {e}")
         return result
@@ -322,16 +383,25 @@ def _test_telegram_connection() -> dict:
     return result
 
 
-def _get_balance_info() -> dict:
-    """Получить текущий USDT-баланс."""
+def _get_balance_info() -> dict | None:
+    """
+    Текущий USDT-баланс или None, если биржа не ответила.
+
+    None здесь принципиален: нулевой баланс-заглушка молча превращал
+    сайзинг ``avail * POSITION_SIZE_PCT`` в минимальный ордер, и в логе
+    не оставалось следа о том, что баланс не получен.
+    """
     try:
         from crypto_analysis.trading.bybit_executor import check_balance
+
         bal = check_balance()
-        if bal:
-            return bal
-    except Exception:
-        pass
-    return {"total": 0, "available": 0, "usdt_wallet": 0, "usdt_available": 0}
+    except Exception as e:
+        logger.error("Не удалось получить баланс: %s", e, exc_info=True)
+        return None
+    if not bal:
+        logger.error("Баланс не получен: биржа вернула пустой ответ")
+        return None
+    return bal
 
 
 def _get_model_health() -> dict | None:
@@ -341,13 +411,14 @@ def _get_model_health() -> dict | None:
     """
     try:
         from crypto_analysis.models import ModelHealth
+
         # Последняя запись по каждой паре (currency, horizon)
         healths = ModelHealth.objects.order_by("currency", "horizon", "-timestamp")
         seen = set()
         result = {}
         for h in healths:
-            if h.horizon != "24h":
-                continue  # только 24h (1h убран из системы)
+            if h.horizon != LIVE_HORIZON:
+                continue  # живой контур работает на одном горизонте
             key = (h.currency, h.horizon)
             if key in seen:
                 continue
@@ -370,15 +441,16 @@ def _get_background_strategy_reason() -> list[str]:
     """Почему не запустился grid в этой итерации (для отчёта)."""
     reasons = []
     try:
-        unified_files = [f for f in os.listdir(DATA_DIR) if f.startswith("unified_data_") and f.endswith(".csv")]
-        if not unified_files:
+        currencies = list_unified_currencies(DATA_DIR)
+        if not currencies:
             return ["Нет данных (unified_data_*.csv)"]
-        currencies = sorted(set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files))
         from django.conf import settings as _ds
+
         _allowed_bg = set(_ds.CRYPTOPAIRS_UNDERSCORE)
         currencies = [c for c in currencies if c in _allowed_bg]
 
         from crypto_analysis.trading.grid_trading import get_hmm_state
+
         hmm_by_cur = {}
         for cur in currencies:
             path = os.path.join(DATA_DIR, f"unified_data_{cur}.csv")
@@ -412,23 +484,25 @@ def _send_status_report(cycle_count: int, uptime_hours: float, is_startup: bool 
         from crypto_analysis.trading.telegram_notifier import notify_status_report
         from crypto_analysis.trading.trade_journal import get_open_trades
 
-        bal = _get_balance_info()
+        bal = _get_balance_info() or {}
         open_trades = get_open_trades()
-        positions = []
-        for t in open_trades:
-            positions.append({
+        positions = [
+            {
                 "currency": t.currency,
                 "direction": t.direction,
                 "entry_price": t.entry_price,
                 "sl_percent": getattr(t, "sl_percent", None),
                 "tp_percent": getattr(t, "tp_percent", None),
-            })
+            }
+            for t in open_trades
+        ]
 
         health = _get_model_health()
 
         bg_parts = []
         try:
             from crypto_analysis.trading.grid_trading import get_grid_positions
+
             gr_pos = get_grid_positions()
             if gr_pos:
                 coins = list(gr_pos.keys())
@@ -445,8 +519,8 @@ def _send_status_report(cycle_count: int, uptime_hours: float, is_startup: bool 
         bg_strategy = "\n  ".join(bg_parts) if bg_parts else None
 
         notify_status_report(
-            balance_usdt=bal.get("usdt_wallet", bal.get("total", 0)),
-            balance_available=bal.get("usdt_available", bal.get("available", 0)),
+            balance_usdt=wallet_usdt(bal),
+            balance_available=available_usdt(bal),
             open_positions=positions,
             model_health=health,
             cycle_count=cycle_count,
@@ -466,13 +540,13 @@ def _check_open_positions():
     # Обновляем (или переоткрываем) соединение с БД перед запросами
     close_old_connections()
     try:
-        from crypto_analysis.trading.trade_journal import get_open_trades, close_trade
         from crypto_analysis.trading.bybit_executor import (
             check_exchange_position,
             close_existing_position,
             get_recent_closed_pnl,
         )
         from crypto_analysis.trading.telegram_notifier import notify_trade_closed
+        from crypto_analysis.trading.trade_journal import close_trade, get_open_trades
     except ImportError as e:
         logger.error(f"Не удалось импортировать модули для проверки позиций: {e}")
         return
@@ -486,15 +560,8 @@ def _check_open_positions():
             currency = trade.currency
             exchange_pos = check_exchange_position(currency)
 
-            entry_time = pd.Timestamp(trade.entry_time)
-            if hasattr(entry_time, "tz") and entry_time.tz is not None:
-                entry_time = entry_time.tz_localize(None)
             now_dt = timezone.now()
-            now_ts = pd.Timestamp(now_dt)
-            if hasattr(now_ts, "tz") and now_ts.tz is not None:
-                now_ts = now_ts.tz_localize(None)
-            hours_held = (now_ts - entry_time).total_seconds() / 3600
-            bars_held = int(hours_held)
+            bars_held = holding_duration(trade.entry_time, now_dt)[1]
 
             if exchange_pos and exchange_pos["size"] == 0:
                 # Позиция size=0 на бирже. Но нужно убедиться, что это именно ТЕКУЩАЯ сделка закрылась,
@@ -518,24 +585,12 @@ def _check_open_positions():
                     continue
 
                 entry = float(trade.entry_price)
-                trailing_active = (
-                    (trade.direction == "LONG" and trade.sl_price > entry)
-                    or (trade.direction == "SHORT" and trade.sl_price < entry)
+                exit_reason = infer_exit_reason(
+                    trade.direction,
+                    entry_price=trade.entry_price,
+                    sl_price=trade.sl_price,
+                    exit_price=actual_exit_price,
                 )
-                if trade.direction == "LONG":
-                    if actual_exit_price < entry:
-                        exit_reason = "SL"
-                    elif actual_exit_price > entry:
-                        exit_reason = "TRAILING" if trailing_active else "TP"
-                    else:
-                        exit_reason = "SL"
-                else:
-                    if actual_exit_price > entry:
-                        exit_reason = "SL"
-                    elif actual_exit_price < entry:
-                        exit_reason = "TRAILING" if trailing_active else "TP"
-                    else:
-                        exit_reason = "SL"
 
                 logger.info(
                     f"  Позиция #{trade.id} {currency} закрыта на бирже: {exit_reason} "
@@ -564,7 +619,7 @@ def _check_open_positions():
                 continue
 
             # Проверка TIMEOUT
-            max_bars = MAX_HOLDING_PERIODS.get(trade.horizon, 36)
+            max_bars = MAX_HOLDING_PERIODS.get(trade.horizon, DEFAULT_MAX_HOLDING)
             if bars_held >= max_bars:
                 logger.info(
                     f"  TIMEOUT: позиция #{trade.id} {currency} "
@@ -611,30 +666,46 @@ class Command(BaseCommand):
     help = "Предсказания + ордера. Флаги: --loop (цикл каждый час), --dry-run, --test-only, --no-prepare"
 
     def add_arguments(self, parser):
-        parser.add_argument('currency', nargs='?', type=str, default=None,
-                            help='Валюта (например, BTC_USDT). Если не указана — все из CRYPTOPAIRS.')
-        parser.add_argument('--horizon', type=str, default=None,
-                            help='Горизонт: 24h.')
-        parser.add_argument('--no-prepare', action='store_true',
-                            help='Не вызывать prepare_data перед предсказанием.')
-        parser.add_argument('--dry-run', action='store_true',
-                            help='Только показать сигналы, НЕ выставлять ордера.')
-        parser.add_argument('--test-only', action='store_true',
-                            help='Только проверка подключений, без предсказаний.')
-        parser.add_argument('--loop', action='store_true',
-                            help='Цикл: запуск каждый час (скользящий интервал).')
-        parser.add_argument('--interval', type=int, default=3600,
-                            help='Интервал между циклами в секундах, когда нет открытых позиций (по умолчанию 3600). При открытой позиции — всегда 15 мин.')
+        parser.add_argument(
+            "currency",
+            nargs="?",
+            type=str,
+            default=None,
+            help="Валюта (например, BTC_USDT). Если не указана — все из CRYPTOPAIRS.",
+        )
+        parser.add_argument("--horizon", type=str, default=None, help="Горизонт: 24h.")
+        parser.add_argument(
+            "--no-prepare",
+            action="store_true",
+            help="Не вызывать prepare_data перед предсказанием.",
+        )
+        parser.add_argument(
+            "--dry-run", action="store_true", help="Только показать сигналы, НЕ выставлять ордера."
+        )
+        parser.add_argument(
+            "--test-only",
+            action="store_true",
+            help="Только проверка подключений, без предсказаний.",
+        )
+        parser.add_argument(
+            "--loop", action="store_true", help="Цикл: запуск каждый час (скользящий интервал)."
+        )
+        parser.add_argument(
+            "--interval",
+            type=int,
+            default=3600,
+            help="Интервал между циклами в секундах, когда нет открытых позиций (по умолчанию 3600). При открытой позиции — всегда 15 мин.",
+        )
 
     def handle(self, *args, **options):
-        if options.get('loop'):
+        if options.get("loop"):
             self._run_loop(options)
         else:
             self._run_once(options)
 
     def _run_loop(self, options):
         """Режим цикла: при открытых позициях — каждые 15 мин (скользящий стоп), без позиций — каждый час."""
-        interval_idle = options.get('interval', INTERVAL_NO_POSITION_SEC)
+        interval_idle = options.get("interval", INTERVAL_NO_POSITION_SEC)
         loop_start = time.time()
         cycle_count = 0
         last_heartbeat = time.time()  # первый отчёт через 6 часов
@@ -651,8 +722,8 @@ class Command(BaseCommand):
 
         logger.info("=" * 60)
         logger.info(
-            f"🔄 Запуск в режиме LOOP: при позиции — {INTERVAL_WITH_POSITION_SEC//60} мин, "
-            f"без позиций — {interval_idle//60} мин"
+            f"🔄 Запуск в режиме LOOP: при позиции — {INTERVAL_WITH_POSITION_SEC // 60} мин, "
+            f"без позиций — {interval_idle // 60} мин"
         )
         logger.info("=" * 60)
 
@@ -661,12 +732,14 @@ class Command(BaseCommand):
         if not bybit_test["ok"]:
             try:
                 from crypto_analysis.trading.telegram_notifier import notify_bybit_both_keys_failed
+
                 notify_bybit_both_keys_failed(bybit_test.get("errors", []))
             except Exception as e:
                 logger.error(f"Не удалось отправить уведомление в Telegram: {e}")
             logger.error("Bybit недоступен (оба ключа не прошли). Остановка.")
             return
         from crypto_analysis.trading.bybit_executor import set_working_session
+
         set_working_session(bybit_test["session"])
         _send_status_report(cycle_count=0, uptime_hours=0, is_startup=True)
 
@@ -676,9 +749,9 @@ class Command(BaseCommand):
             cycle_count += 1
             uptime_hours = (time.time() - loop_start) / 3600
 
-            logger.info(f"\n{'='*60}")
+            logger.info(f"\n{'=' * 60}")
             logger.info(f"🔄 Цикл #{cycle_count} (аптайм {uptime_hours:.1f}ч)")
-            logger.info(f"{'='*60}")
+            logger.info(f"{'=' * 60}")
 
             try:
                 self._run_once(options)
@@ -703,11 +776,16 @@ class Command(BaseCommand):
             # Интервал: 15 мин при открытых позициях, иначе 1 ч
             try:
                 from crypto_analysis.trading.trade_journal import get_open_trades
+
                 open_trades = get_open_trades()
                 next_interval = INTERVAL_WITH_POSITION_SEC if open_trades else interval_idle
             except Exception:
                 next_interval = interval_idle
-            label = f"{next_interval//60} мин" if next_interval < 3600 else f"{next_interval/3600:.1f}ч"
+            label = (
+                f"{next_interval // 60} мин"
+                if next_interval < 3600
+                else f"{next_interval / 3600:.1f}ч"
+            )
             logger.info(f"\n⏳ Следующий цикл через {next_interval}с ({label})...")
             slept = 0
             while slept < next_interval and not stop_flag[0]:
@@ -719,9 +797,8 @@ class Command(BaseCommand):
 
     def _run_once(self, options):
         """Один цикл: данные → сигналы → проверка позиций → ордера."""
-        dry_run = options.get('dry_run', False)
-        test_only = options.get('test_only', False)
-        is_loop = options.get('loop', False)
+        dry_run = options.get("dry_run", False)
+        test_only = options.get("test_only", False)
 
         logger.info("=" * 60)
         logger.info("🚀 Запуск make_predictions (портфельный режим)")
@@ -735,11 +812,14 @@ class Command(BaseCommand):
         bybit_test = _test_bybit_connection()
         if bybit_test["ok"]:
             from crypto_analysis.trading.bybit_executor import set_working_session
+
             set_working_session(bybit_test["session"])
             bal = bybit_test.get("balance", {})
             usdt_wallet = bal.get("usdt_wallet", "?") if isinstance(bal, dict) else "?"
             usdt_avail = bal.get("usdt_available", "?") if isinstance(bal, dict) else "?"
-            logger.info(f"  ✅ Bybit API: подключено (USDT баланс={usdt_wallet}, доступно для ордеров={usdt_avail})")
+            logger.info(
+                f"  ✅ Bybit API: подключено (USDT баланс={usdt_wallet}, доступно для ордеров={usdt_avail})"
+            )
         else:
             for err in bybit_test["errors"]:
                 logger.error(f"  ❌ Bybit: {err}")
@@ -747,7 +827,10 @@ class Command(BaseCommand):
                 logger.error("  ⚠️  Bybit не доступен — ордера не будут выставлены!")
             if options.get("loop"):
                 try:
-                    from crypto_analysis.trading.telegram_notifier import notify_bybit_both_keys_failed
+                    from crypto_analysis.trading.telegram_notifier import (
+                        notify_bybit_both_keys_failed,
+                    )
+
                     notify_bybit_both_keys_failed(bybit_test.get("errors", []))
                 except Exception as e:
                     logger.error(f"Не удалось отправить уведомление в Telegram: {e}")
@@ -755,7 +838,7 @@ class Command(BaseCommand):
 
         tg_test = _test_telegram_connection()
         if tg_test["ok"]:
-            logger.info(f"  ✅ Telegram: настроен")
+            logger.info("  ✅ Telegram: настроен")
         else:
             for err in tg_test["errors"]:
                 logger.warning(f"  ⚠️  Telegram: {err}")
@@ -763,37 +846,42 @@ class Command(BaseCommand):
         open_currencies = set()
         try:
             from crypto_analysis.trading.trade_journal import get_open_trades
+
             all_open = get_open_trades()
             if all_open:
                 open_currencies = {t.currency for t in all_open}
-                logger.info(f"  📂 Открытые позиции ({len(all_open)}): "
-                            f"{', '.join(f'{t.currency} {t.direction}' for t in all_open)}")
+                logger.info(
+                    f"  📂 Открытые позиции ({len(all_open)}): "
+                    f"{', '.join(f'{t.currency} {t.direction}' for t in all_open)}"
+                )
             else:
-                logger.info(f"  📂 Открытых позиций нет")
+                logger.info("  📂 Открытых позиций нет")
         except Exception as e:
             logger.warning(f"  ⚠️  Не удалось проверить открытые позиции: {e}")
 
         if dry_run:
-            logger.info(f"\n  🔒 Режим DRY-RUN: ордера НЕ будут выставлены\n")
+            logger.info("\n  🔒 Режим DRY-RUN: ордера НЕ будут выставлены\n")
         else:
-            logger.info(f"\n  🔴 Режим LIVE: ордера БУДУТ выставлены при сильных сигналах\n")
+            logger.info("\n  🔴 Режим LIVE: ордера БУДУТ выставлены при сильных сигналах\n")
 
         if test_only:
             logger.info("✅ Тест подключений завершён (--test-only).")
             return
 
         start_time = time.time()
-        os.makedirs(PREDICTIONS_DIR, exist_ok=True)
+        PREDICTIONS_DIR_PATH.mkdir(parents=True, exist_ok=True)
 
         # ============================================================
         # Phase 1: Обновление данных
         # ============================================================
-        if not options.get('no_prepare', False):
+        if not options.get("no_prepare", False):
             logger.info("[1/6] Обновление данных (prepare_data)...")
             try:
-                call_command('prepare_data')
+                call_command("prepare_data")
             except Exception as e:
-                logger.warning(f"prepare_data завершился с ошибкой: {e}. Используем имеющиеся данные.")
+                logger.warning(
+                    f"prepare_data завершился с ошибкой: {e}. Используем имеющиеся данные."
+                )
         else:
             logger.info("[1/6] Пропуск prepare_data (--no-prepare).")
 
@@ -814,10 +902,15 @@ class Command(BaseCommand):
         # Обновляем список открытых после закрытий
         try:
             from crypto_analysis.trading.trade_journal import get_open_trades
+
             all_open = get_open_trades()
             open_currencies = {t.currency for t in all_open} if all_open else set()
-        except Exception:
-            pass
+        except Exception as e:
+            # open_currencies защищает от дублирующих позиций: если набор
+            # остался прежним, бот может открыть вторую позицию по монете.
+            logger.error(
+                "Не удалось обновить список открытых позиций после закрытий: %s", e, exc_info=True
+            )
 
         # ============================================================
         # Phase 3: Определение списка валют
@@ -825,22 +918,25 @@ class Command(BaseCommand):
         logger.info("[3/6] Определение валют...")
 
         try:
-            unified_files = [f for f in os.listdir(DATA_DIR) if f.startswith("unified_data_") and f.endswith(".csv")]
-            if not unified_files:
-                logger.error(f"Не найдены файлы с данными в '{DATA_DIR}'. Сначала запустите prepare_data.")
+            all_currencies = list_unified_currencies(DATA_DIR)
+            if not all_currencies:
+                logger.error(
+                    f"Не найдены файлы с данными в '{DATA_DIR}'. Сначала запустите prepare_data."
+                )
                 return
 
-            all_currencies = sorted(set(f.replace("unified_data_", "").replace(".csv", "") for f in unified_files))
-
             from django.conf import settings as django_settings
+
             allowed = set(django_settings.CRYPTOPAIRS_UNDERSCORE)
             all_currencies = [c for c in all_currencies if c in allowed]
 
-            target_currency = options.get('currency')
+            target_currency = options.get("currency")
             if target_currency:
-                target_currency = target_currency.replace("/", "_")
+                target_currency = to_underscore(target_currency)
                 if target_currency not in all_currencies:
-                    logger.error(f"Валюта {target_currency} не найдена. Доступные: {', '.join(all_currencies)}")
+                    logger.error(
+                        f"Валюта {target_currency} не найдена. Доступные: {', '.join(all_currencies)}"
+                    )
                     return
                 currencies = [target_currency]
             else:
@@ -848,9 +944,9 @@ class Command(BaseCommand):
 
             coin_filters = build_backtest_filters(currencies)
 
-            target_horizon = options.get('horizon')
-            if target_horizon and target_horizon not in ['24h']:
-                logger.error(f"Неверный горизонт: {target_horizon}. Используйте: 24h")
+            target_horizon = options.get("horizon")
+            if target_horizon and target_horizon != LIVE_HORIZON:
+                logger.error(f"Неверный горизонт: {target_horizon}. Используйте: {LIVE_HORIZON}")
                 return
 
             logger.info(f"  Портфель: {', '.join(currencies)}")
@@ -865,6 +961,7 @@ class Command(BaseCommand):
             old_level = perf_logger.level
             perf_logger.setLevel(logging.WARNING)
             from crypto_analysis.trading.performance_monitor import check_all_models
+
             check_all_models(currencies, regime_changes=None)
             perf_logger.setLevel(old_level)
         except Exception as e:
@@ -892,18 +989,18 @@ class Command(BaseCommand):
             max_conf_step=0.03,
             default_regime_conf_mult=REGIME_CONF_MULT,
         )
-        active_signal_pairs = set(adaptive_cfg.get("active_pairs", django_settings.SIGNAL_PAIRS_UNDERSCORE))
+        active_signal_pairs = set(
+            adaptive_cfg.get("active_pairs", django_settings.SIGNAL_PAIRS_UNDERSCORE)
+        )
         conf_long_floor = float(adaptive_cfg.get("min_conf_long_24h", MIN_CONFIDENCE_LONG_24H))
         conf_short_floor = float(adaptive_cfg.get("min_conf_short_24h", MIN_CONFIDENCE_SHORT_24H))
         regime_conf_mult = adaptive_cfg.get("regime_conf_mult", REGIME_CONF_MULT)
 
         for currency in currencies:
             try:
-                df_unified = pd.read_csv(os.path.join(DATA_DIR, f"unified_data_{currency}.csv"))
-                if np.issubdtype(df_unified["date"].dtype, np.number):
-                    df_unified["date"] = pd.to_datetime(df_unified["date"], unit="s")
-                else:
-                    df_unified["date"] = pd.to_datetime(df_unified["date"])
+                df_unified = normalize_unified_dates(
+                    pd.read_csv(os.path.join(DATA_DIR, f"unified_data_{currency}.csv"))
+                )
 
                 if len(df_unified) < DEFAULT_LOOKBACK:
                     logger.warning(f"  {currency}: недостаточно данных ({len(df_unified)} строк)")
@@ -914,49 +1011,47 @@ class Command(BaseCommand):
                 current_regime = "unknown"
                 try:
                     from crypto_analysis.trading.regime_detector import get_current_regime
+
                     if len(df_unified) >= 50:
                         current_regime = get_current_regime(df_unified)
                 except Exception:
                     pass
 
                 precomputed_adx = None
-                if 'high_price' in df_unified.columns and 'low_price' in df_unified.columns and len(df_unified) >= 20:
-                    try:
-                        import ta
-                        adx_indicator = ta.trend.ADXIndicator(
-                            df_unified['high_price'], df_unified['low_price'],
-                            df_unified['close_price'], window=14
-                        )
-                        adx_series = adx_indicator.adx()
-                        precomputed_adx = adx_series.iloc[-1] if len(adx_series) > 0 else None
-                    except Exception:
-                        precomputed_adx = None
+                if (
+                    "high_price" in df_unified.columns
+                    and "low_price" in df_unified.columns
+                    and len(df_unified) >= 20
+                ):
+                    precomputed_adx = compute_adx_last(df_unified, window=ADX_WINDOW)
 
                 horizons_to_predict = [target_horizon] if target_horizon else None
                 results = make_predictions(
-                    window, lookback=DEFAULT_LOOKBACK,
+                    window,
+                    lookback=DEFAULT_LOOKBACK,
                     currency=currency,
                     horizons_to_predict=horizons_to_predict,
                     precomputed_adx=precomputed_adx,
                 )
 
                 for horizon, res in results.items():
-                    signal_val = res['signal']
-                    raw_confidence = float(res['confidence'])
+                    signal_val = res["signal"]
+                    raw_confidence = float(res["confidence"])
                     confidence = raw_confidence
-                    signal_strength = res.get('signal_strength', 'unknown')
-                    proba = res.get('probabilities', [0, 0, 0])
-                    adx_value = res.get('adx_value', None)
-                    adx_text = f"{adx_value:.1f}" if adx_value is not None and not pd.isna(adx_value) else "N/A"
+                    signal_strength = res.get("signal_strength", "unknown")
+                    proba = res.get("probabilities", [0, 0, 0])
+                    adx_value = res.get("adx_value", None)
+                    adx_text = (
+                        f"{adx_value:.1f}"
+                        if adx_value is not None and not pd.isna(adx_value)
+                        else "N/A"
+                    )
 
-                    atr_value = res.get('atr_value')
-                    current_price = float(window['close_price'].iloc[-1])
+                    atr_value = res.get("atr_value")
+                    current_price = float(window["close_price"].iloc[-1])
 
                     # Гипотетическое направление: куда склоняется модель (для HOLD — по вероятностям)
-                    if signal_val == "HOLD":
-                        lean_direction = "LONG" if proba[2] >= proba[0] else "SHORT"
-                    else:
-                        lean_direction = signal_val
+                    lean = lean_direction(signal_val, proba)
                     if signal_val in ("LONG", "SHORT"):
                         confidence = confidence_calibrator.calibrate(
                             currency=currency,
@@ -968,12 +1063,19 @@ class Command(BaseCommand):
                     if atr_value and atr_value > 0 and current_price > 0:
                         sl_mult = ADAPTIVE_SL_MULTIPLIERS.get(signal_strength, 2.0)
                         tp_mult = ADAPTIVE_TP_MULTIPLIERS.get(signal_strength, 1.5)
-                        sl_pct = max(ADAPTIVE_SL_MIN, min(ADAPTIVE_SL_MAX, (atr_value * sl_mult) / current_price))
-                        tp_pct = max(ADAPTIVE_TP_MIN, min(ADAPTIVE_TP_MAX, (atr_value * tp_mult) / current_price))
+                        sl_pct = max(
+                            ADAPTIVE_SL_MIN,
+                            min(ADAPTIVE_SL_MAX, (atr_value * sl_mult) / current_price),
+                        )
+                        tp_pct = max(
+                            ADAPTIVE_TP_MIN,
+                            min(ADAPTIVE_TP_MAX, (atr_value * tp_mult) / current_price),
+                        )
                     else:
-                        sl_pct, tp_pct = 0.02, 0.015
+                        sl_pct = FALLBACK_SL_PCT.get(signal_strength, FALLBACK_SL_PCT["weak"])
+                        tp_pct = FALLBACK_TP_PCT.get(signal_strength, FALLBACK_TP_PCT["weak"])
 
-                    if lean_direction == "LONG":
+                    if lean == "LONG":
                         sl_price = current_price * (1 - sl_pct)
                         tp_price = current_price * (1 + tp_pct)
                     else:
@@ -982,25 +1084,35 @@ class Command(BaseCommand):
 
                     if signal_val == "HOLD":
                         logger.info(f"  [{currency}]")
-                        logger.info(f"    Сигнал: HOLD  (S={proba[0]:.0%} H={proba[1]:.0%} L={proba[2]:.0%}, ADX={adx_text})")
+                        logger.info(
+                            f"    Сигнал: HOLD  (S={proba[0]:.0%} H={proba[1]:.0%} L={proba[2]:.0%}, ADX={adx_text})"
+                        )
                         logger.info("")
                         skip_reason = "HOLD"
                     else:
                         skip_reason = None
-                        # Фильтр по силе: для 24h LONG и SHORT только very_strong (синхрон с бэктестом)
-                        if signal_val == "LONG" and signal_strength not in MIN_STRENGTH_FOR_LONG_24H:
-                            skip_reason = f"LONG только strong/very_strong (сила {signal_strength})"
-                        elif signal_val == "SHORT" and signal_strength not in MIN_STRENGTH_FOR_SHORT_24H:
-                            skip_reason = "SHORT только strong/very_strong"
+                        # Фильтр по силе: для 24h допускаются strong и very_strong,
+                        # раздельными кортежами для LONG и SHORT (синхрон с бэктестом).
+                        if signal_val in ("LONG", "SHORT") and (
+                            signal_strength not in min_strength_for(signal_val)
+                        ):
+                            skip_reason = (
+                                f"LONG только strong/very_strong (сила {signal_strength})"
+                                if signal_val == "LONG"
+                                else "SHORT только strong/very_strong"
+                            )
                         else:
-                            if horizon == "24h" and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE:
-                                skip_reason = f"монета вне SIGNAL_PAIRS"
-                            elif horizon == "24h" and currency not in active_signal_pairs:
+                            if (
+                                horizon == LIVE_HORIZON
+                                and currency not in django_settings.SIGNAL_PAIRS_UNDERSCORE
+                            ):
+                                skip_reason = "монета вне SIGNAL_PAIRS"
+                            elif horizon == LIVE_HORIZON and currency not in active_signal_pairs:
                                 skip_reason = "монета отключена adaptive controller"
                             else:
                                 hmm_state = res.get("hmm_state", -1)
                                 cf = coin_filters.get(currency, {}).get(horizon, {})
-                                adx_for_filter = None if (adx_value is None or pd.isna(adx_value)) else float(adx_value)
+                                adx_for_filter = normalize_adx(adx_value)
                                 passed_filter, filter_reason = check_coin_signal_filter(
                                     signal=signal_val,
                                     adx_value=adx_for_filter,
@@ -1010,24 +1122,18 @@ class Command(BaseCommand):
                                 if not passed_filter:
                                     skip_reason = filter_reason
                                 else:
-                                    base_conf = (
-                                        conf_long_floor
-                                        if signal_val == "LONG"
-                                        else conf_short_floor
+                                    conf_floor = signal_conf_floor(
+                                        signal_val,
+                                        coin_filters=cf,
+                                        regime=current_regime,
+                                        long_floor=conf_long_floor,
+                                        short_floor=conf_short_floor,
+                                        regime_conf_mult=regime_conf_mult,
                                     )
-                                    coin_conf_floor = (
-                                        cf.get("min_confidence_long")
-                                        if signal_val == "LONG"
-                                        else cf.get("min_confidence_short")
-                                    )
-                                    if coin_conf_floor is not None:
-                                        base_conf = max(base_conf, float(coin_conf_floor))
-                                    reg_mult = float(
-                                        regime_conf_mult.get(signal_val, {}).get(current_regime, 1.0)
-                                    )
-                                    conf_floor = min(0.80, max(0.35, base_conf * reg_mult))
                                     if confidence < conf_floor:
-                                        skip_reason = f"confidence < {conf_floor:.2f} ({current_regime})"
+                                        skip_reason = (
+                                            f"confidence < {conf_floor:.2f} ({current_regime})"
+                                        )
                         if not skip_reason:
                             allowed, gate_reason = signal_gate.should_take(
                                 currency, signal_val, float(confidence), regime=current_regime
@@ -1037,31 +1143,39 @@ class Command(BaseCommand):
                         if not skip_reason and currency in open_currencies:
                             skip_reason = "позиция уже открыта"
 
-                        models_txt = {"very_strong": "3 модели", "strong": "2 модели", "weak": "1 модель"}.get(signal_strength, "?")
+                        models_txt = {
+                            "very_strong": "3 модели",
+                            "strong": "2 модели",
+                            "weak": "1 модель",
+                        }.get(signal_strength, "?")
                         logger.info(f"  [{currency}]")
                         logger.info(f"    Сигнал: {signal_val}  ({models_txt}, {signal_strength})")
                         logger.info(f"    Уверенность: {confidence:.0%}  ADX: {adx_text}")
-                        logger.info(f"    Цена: ${current_price:,.2f}  SL: {sl_pct*100:.1f}%  TP: {tp_pct*100:.1f}%")
+                        logger.info(
+                            f"    Цена: ${current_price:,.2f}  SL: {sl_pct * 100:.1f}%  TP: {tp_pct * 100:.1f}%"
+                        )
                         if skip_reason:
                             logger.info(f"    Результат: ⏭ не прошёл — {skip_reason}")
                         else:
-                            logger.info(f"    Результат: ✅ к ордеру")
-                            signals_to_execute.append({
-                                "currency": currency,
-                                "horizon": horizon,
-                                "signal": signal_val,
-                                "signal_strength": signal_strength,
-                                "confidence": confidence,
-                                "current_price": current_price,
-                                "sl_price": sl_price,
-                                "tp_price": tp_price,
-                                "sl_pct": sl_pct,
-                                "tp_pct": tp_pct,
-                                "adx_value": adx_value,
-                                "atr_value": atr_value,
-                                "pred": res,
-                                "regime": current_regime,
-                            })
+                            logger.info("    Результат: ✅ к ордеру")
+                            signals_to_execute.append(
+                                {
+                                    "currency": currency,
+                                    "horizon": horizon,
+                                    "signal": signal_val,
+                                    "signal_strength": signal_strength,
+                                    "confidence": confidence,
+                                    "current_price": current_price,
+                                    "sl_price": sl_price,
+                                    "tp_price": tp_price,
+                                    "sl_pct": sl_pct,
+                                    "tp_pct": tp_pct,
+                                    "adx_value": adx_value,
+                                    "atr_value": atr_value,
+                                    "pred": res,
+                                    "regime": current_regime,
+                                }
+                            )
                         logger.info("")
 
                     if currency in django_settings.SIGNAL_PAIRS_UNDERSCORE:
@@ -1069,36 +1183,30 @@ class Command(BaseCommand):
                         gate_reason = ""
                         if isinstance(skip_reason, str) and skip_reason.startswith("gate:"):
                             gate_reason = skip_reason
-                        prediction_attempts.append({
-                            "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
-                            "currency": currency,
-                            "horizon": horizon,
-                            "signal": signal_val,
-                            "lean_direction": lean_direction,
-                            "confidence": confidence,
-                            "raw_confidence": raw_confidence,
-                            "adaptive_threshold": res.get("adaptive_threshold", ""),
-                            "signal_strength": signal_strength,
-                            "leverage": LEVERAGE_BY_STRENGTH.get(signal_strength, 1),
-                            "proba_short": proba[0],
-                            "proba_hold": proba[1],
-                            "proba_long": proba[2],
-                            "entry_price": current_price,
-                            "sl_price": sl_price,
-                            "tp_price": tp_price,
-                            "adx_value": adx_value if adx_value is not None else "",
-                            "hmm_state": hmm_state_val,
-                            "market_regime": current_regime,
-                            "passed_filters": 0 if skip_reason else 1,
-                            "skip_reason": skip_reason or "",
-                            "gate_reason": gate_reason,
-                            "order_placed": 0,
-                            "validated_at": "",
-                            "outcome": "",
-                            "virtual_pnl": "",
-                            "bars_held": "",
-                            "source": "make_predictions",
-                        })
+                        prediction_attempts.append(
+                            build_attempt_row(
+                                currency=currency,
+                                horizon=horizon,
+                                signal=signal_val,
+                                lean_direction=lean,
+                                confidence=confidence,
+                                raw_confidence=raw_confidence,
+                                adaptive_threshold=res.get("adaptive_threshold", ""),
+                                signal_strength=signal_strength,
+                                proba_short=proba[0],
+                                proba_hold=proba[1],
+                                proba_long=proba[2],
+                                entry_price=current_price,
+                                sl_price=sl_price,
+                                tp_price=tp_price,
+                                adx_value=adx_value,
+                                hmm_state=hmm_state_val,
+                                market_regime=current_regime,
+                                skip_reason=skip_reason,
+                                gate_reason=gate_reason,
+                                source="make_predictions",
+                            )
+                        )
 
             except Exception as e:
                 logger.error(f"  {currency}: {e}", exc_info=True)
@@ -1107,7 +1215,6 @@ class Command(BaseCommand):
         # Phase 5: Итог и ордера
         # ============================================================
         logger.info("[5/6] Итог")
-        dropped_map: dict[str, str] = {}
         signals_to_execute.sort(
             key=lambda s: (
                 STRENGTH_RANK.get(s.get("signal_strength", "weak"), 0),
@@ -1116,57 +1223,48 @@ class Command(BaseCommand):
             ),
             reverse=True,
         )
-        side_open = {"LONG": 0, "SHORT": 0}
-        for t in (all_open or []):
-            d = str(getattr(t, "direction", "")).upper()
-            if d in side_open:
-                side_open[d] += 1
-        selected = []
-        side_new = {"LONG": 0, "SHORT": 0}
-        for sig in signals_to_execute:
-            key = (sig["currency"], sig["horizon"])
-            if len(selected) >= MAX_NEW_ENTRIES_PER_CYCLE:
-                dropped_map[key] = "cycle_limit"
-                continue
-            side = str(sig["signal"]).upper()
-            if side in ("LONG", "SHORT"):
-                total_after = side_open["LONG"] + side_open["SHORT"] + side_new["LONG"] + side_new["SHORT"] + 1
-                side_after = side_open[side] + side_new[side] + 1
-                side_share = side_after / max(1, total_after)
-                if side_share > MAX_SIDE_EXPOSURE_SHARE:
-                    opp = "SHORT" if side == "LONG" else "LONG"
-                    has_opp = any(str(x.get("signal", "")).upper() == opp for x in signals_to_execute)
-                    if has_opp:
-                        dropped_map[key] = f"direction_cap_{side.lower()}"
-                        continue
-                side_new[side] += 1
-            selected.append(sig)
+        # Ключ причины отсева здесь — кортеж (currency, horizon): по нему ниже
+        # ищется строка журнала попыток.
+        selected, dropped_map = apply_portfolio_caps(
+            signals_to_execute,
+            all_open,
+            side_field="signal",
+            key_fn=lambda c: (c.get("currency"), c.get("horizon")),
+            drop_non_directional=False,
+        )
         if len(selected) < len(signals_to_execute):
-            logger.info("  🔒 Портфельные ограничения: отсечено %d кандидатов", len(signals_to_execute) - len(selected))
+            logger.info(
+                "  🔒 Портфельные ограничения: отсечено %d кандидатов",
+                len(signals_to_execute) - len(selected),
+            )
         signals_to_execute = selected
-        if dropped_map:
-            for attempt in prediction_attempts:
-                akey = (attempt.get("currency"), attempt.get("horizon"))
-                reason = dropped_map.get(akey)
-                if reason and int(attempt.get("passed_filters", 0)) == 1:
-                    attempt["passed_filters"] = 0
-                    attempt["skip_reason"] = reason
+        mark_dropped_attempts(
+            prediction_attempts,
+            dropped_map,
+            key_fn=lambda a: (a.get("currency"), a.get("horizon")),
+        )
         logger.info(f"  Прошли фильтры: {len(signals_to_execute)} сигнал(ов)")
-        logger.info(f"  Режим: {'DRY-RUN (ордера не выставлены)' if dry_run else 'LIVE (ордера на Bybit)'}")
+        logger.info(
+            f"  Режим: {'DRY-RUN (ордера не выставлены)' if dry_run else 'LIVE (ордера на Bybit)'}"
+        )
 
         if not signals_to_execute:
             logger.info("  Ордеров нет — нет сигналов, прошедших фильтры.")
         elif dry_run:
             logger.info("  Сигналы (ордера не выставлены):")
             for sig in signals_to_execute:
-                logger.info(f"    • {sig['currency']} {sig['signal']} ({sig['signal_strength']}) "
-                           f"conf={sig['confidence']:.0%}  SL={sig['sl_pct']*100:.1f}% TP={sig['tp_pct']*100:.1f}%")
+                logger.info(
+                    f"    • {sig['currency']} {sig['signal']} ({sig['signal_strength']}) "
+                    f"conf={sig['confidence']:.0%}  SL={sig['sl_pct'] * 100:.1f}% TP={sig['tp_pct'] * 100:.1f}%"
+                )
         else:
             if not bybit_test["ok"]:
                 logger.error("  ❌ Bybit не доступен — ордера не могут быть выставлены!")
             else:
-                from crypto_analysis.trading.bybit_executor import open_position as bybit_open_position
-                from crypto_analysis.trading.telegram_notifier import notify_order_placed, send_message as tg_send_msg
+                from crypto_analysis.trading.bybit_executor import (
+                    open_position as bybit_open_position,
+                )
+                from crypto_analysis.trading.telegram_notifier import notify_order_placed
                 from crypto_analysis.trading.trade_journal import open_trade
 
                 opened_count = 0
@@ -1175,9 +1273,18 @@ class Command(BaseCommand):
 
                     leverage = LEVERAGE_BY_STRENGTH.get(sig["signal_strength"], 1)
                     bal_info = _get_balance_info()
-                    avail = bal_info.get("usdt_available", bal_info.get("available", 0)) if bal_info else 0
+                    if bal_info is None:
+                        logger.error(
+                            "  ⏭ %s: баланс не получен — ордер не выставляем, "
+                            "иначе размер позиции считается вслепую",
+                            sig["currency"],
+                        )
+                        continue
+                    avail = available_usdt(bal_info)
                     order_size_usd = max(avail * POSITION_SIZE_PCT, MIN_ORDER_USD)
-                    logger.info(f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT*100:.0f}% от ${avail:.2f})")
+                    logger.info(
+                        f"  Размер ордера: ${order_size_usd:.2f} ({POSITION_SIZE_PCT * 100:.0f}% от ${avail:.2f})"
+                    )
 
                     bybit_result = bybit_open_position(
                         currency=sig["currency"],
@@ -1194,9 +1301,11 @@ class Command(BaseCommand):
                         order_id = bybit_result.get("order_id", "?")
                         executed_orders.add((sig["currency"], sig["horizon"]))
 
-                        logger.info(f"  ✅ Ордер выставлен: {sig['signal']} {sig['currency']} "
-                                    f"@ {actual_entry} qty={actual_qty} "
-                                    f"SL={sig['sl_pct']*100:.1f}% TP={sig['tp_pct']*100:.1f}%")
+                        logger.info(
+                            f"  ✅ Ордер выставлен: {sig['signal']} {sig['currency']} "
+                            f"@ {actual_entry} qty={actual_qty} "
+                            f"SL={sig['sl_pct'] * 100:.1f}% TP={sig['tp_pct'] * 100:.1f}%"
+                        )
 
                         try:
                             open_trade(
@@ -1256,13 +1365,19 @@ class Command(BaseCommand):
 
                         opened_count += 1
                     else:
-                        logger.error(f"  ❌ Не удалось выставить ордер {sig['signal']} {sig['currency']}")
+                        logger.error(
+                            f"  ❌ Не удалось выставить ордер {sig['signal']} {sig['currency']}"
+                        )
 
-                logger.info(f"\n  📊 Итого выставлено ордеров: {opened_count} из {len(signals_to_execute)}")
+                logger.info(
+                    f"\n  📊 Итого выставлено ордеров: {opened_count} из {len(signals_to_execute)}"
+                )
 
-                # Если ни один ордер не удался — направляем деньги в фоновую стратегию
-                if opened_count == 0 and len(signals_to_execute) > 0:
-                    logger.info("  🔄 Все ордера не удались → запускаем фоновую стратегию...")
+                if opened_count == 0 and signals_to_execute:
+                    logger.warning(
+                        "  ⚠ Ни один ордер не выставлен; фоновая стратегия (grid) "
+                        "отработает штатно ниже."
+                    )
 
         for attempt in prediction_attempts:
             if (attempt["currency"], attempt["horizon"]) in executed_orders:
@@ -1280,10 +1395,13 @@ class Command(BaseCommand):
                 from crypto_analysis.trading.grid_trading import (
                     run_grid_cycle,
                 )
-                from crypto_analysis.trading.telegram_notifier import notify_background_strategy as tg_bg_notify
+                from crypto_analysis.trading.telegram_notifier import (
+                    notify_background_strategy as tg_bg_notify,
+                )
 
                 try:
                     from crypto_analysis.trading.trade_journal import get_open_trades as _got
+
                     fresh_open = _got()
                 except Exception:
                     fresh_open = []
@@ -1293,7 +1411,9 @@ class Command(BaseCommand):
 
                 bg_currencies = [c for c in currencies if c not in dir_currencies]
                 if not bg_currencies:
-                    logger.info(f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — фон пропущен")
+                    logger.info(
+                        f"  [BG] Все пары заняты сигналами ({len(dir_currencies)}) — фон пропущен"
+                    )
                 else:
                     logger.info(f"  [GRID] Проверяем {len(bg_currencies)} монет...")
                     for cur in bg_currencies:
@@ -1301,11 +1421,7 @@ class Command(BaseCommand):
                         if not os.path.exists(data_file):
                             continue
                         try:
-                            df_bg = pd.read_csv(data_file)
-                            if np.issubdtype(df_bg["date"].dtype, np.number):
-                                df_bg["date"] = pd.to_datetime(df_bg["date"], unit="s")
-                            else:
-                                df_bg["date"] = pd.to_datetime(df_bg["date"])
+                            df_bg = normalize_unified_dates(pd.read_csv(data_file))
 
                             gr_result = run_grid_cycle(cur, df_bg, dir_currencies)
                             if gr_result["action"] == "opened":

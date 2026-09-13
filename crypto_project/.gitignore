@@ -18,7 +18,9 @@ Thumbs.db
 desktop.ini
 
 # Логи и отладочные файлы
+logs/
 *.log
+*.log.*
 *.pot
 *.mo
 *.cover
@@ -36,11 +38,10 @@ desktop.ini
 .env
 *.env
 
-# Файлы конфигурации
-*.ini
-*.cfg
-*.yaml
-*.yml
+# Локальные конфиги. Общие маски *.ini/*.cfg/*.yaml/*.yml не используем:
+# они молча прятали pytest.ini, .pre-commit-config.yaml и .github/workflows/*.yml
+local_settings.ini
+secrets.yaml
 
 # Сборочные и статические файлы
 staticfiles/

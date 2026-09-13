@@ -5,6 +5,7 @@ A3 (16.06.2026) — Coinbase Premium features + aggregator pull.
   z-score / look-ahead / chunk-aware
 * get_coinbase_premium_df (django_db): symbol→series, floor к часу, last per час
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -15,20 +16,13 @@ from crypto_analysis.ml_models.coinbase_premium_features import (
     COINBASE_PREMIUM_FEATURE_COLUMNS,
     add_coinbase_premium_features,
 )
+from tests.factories import feature_frame
 
 UTC = "UTC"
 
 
 def _df(premium, series="BTC/USDT", chunk_id=None):
-    n = len(premium)
-    d = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "cb_premium_bps": premium,
-    })
-    if chunk_id is not None:
-        d["chunk_id"] = chunk_id
-    return d
+    return feature_frame(len(premium), series=series, chunk_id=chunk_id, cb_premium_bps=premium)
 
 
 class TestNoop:
@@ -42,7 +36,7 @@ class TestNoop:
 
 class TestSchema:
     def test_columns(self):
-        out = add_coinbase_premium_features(_df(np.random.randn(200) * 5))
+        out = add_coinbase_premium_features(_df(np.random.default_rng(0).standard_normal(200) * 5))
         for c in COINBASE_PREMIUM_FEATURE_COLUMNS:
             assert c in out.columns
 
@@ -89,28 +83,32 @@ class TestLookAhead:
         assert np.isclose(
             full["cb_premium_zscore"].iloc[cut],
             partial["cb_premium_zscore"].iloc[cut],
-            atol=1e-9, equal_nan=True,
+            atol=1e-9,
+            equal_nan=True,
         )
 
 
 @pytest.mark.django_db
 class TestAggregatorPull:
     def test_symbol_to_series_floor_hour_last(self):
-        from django.utils import timezone as djtz
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
+
         from crypto_analysis.models import CoinbasePremium
         from crypto_analysis.preprocess.data_aggregator_integration import (
             get_coinbase_premium_df,
         )
 
-        base = datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc)
+        base = datetime(2024, 1, 1, 10, 0, tzinfo=UTC)
         # два снимка в одном часе → берём последний
         CoinbasePremium.objects.create(
-            symbol="BTC/USDT", timestamp=base.replace(minute=5), premium_bps=3.0)
+            symbol="BTC/USDT", timestamp=base.replace(minute=5), premium_bps=3.0
+        )
         CoinbasePremium.objects.create(
-            symbol="BTC/USDT", timestamp=base.replace(minute=50), premium_bps=7.0)
+            symbol="BTC/USDT", timestamp=base.replace(minute=50), premium_bps=7.0
+        )
         CoinbasePremium.objects.create(
-            symbol="ETH/USDT", timestamp=base.replace(minute=10), premium_bps=-2.0)
+            symbol="ETH/USDT", timestamp=base.replace(minute=10), premium_bps=-2.0
+        )
 
         df = get_coinbase_premium_df()
         assert set(df.columns) == {"series", "date", "cb_premium_bps"}

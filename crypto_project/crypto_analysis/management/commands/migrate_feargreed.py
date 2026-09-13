@@ -28,7 +28,8 @@
     python manage.py migrate_feargreed                 # перелить (MarketData не трогаем)
     python manage.py migrate_feargreed --delete        # перелить + удалить из MarketData
 """
-from datetime import timezone
+
+from datetime import UTC
 
 from django.core.management.base import BaseCommand
 from django.db import transaction
@@ -48,8 +49,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--delete",
             action="store_true",
-            help="После успешной переливки удалить старые записи "
-                 "MarketData.FEAR_GREED",
+            help="После успешной переливки удалить старые записи MarketData.FEAR_GREED",
         )
 
     def handle(self, *args, **opts):
@@ -60,25 +60,21 @@ class Command(BaseCommand):
         md_count = md_qs.count()
         self.stdout.write(f"MarketData.FEAR_GREED: {md_count} записей")
 
-        sd_count_before = SentimentData.objects.filter(
-            source="fear_greed", symbol="GLOBAL"
-        ).count()
-        self.stdout.write(
-            f"SentimentData(fear_greed, GLOBAL) до: {sd_count_before} записей"
-        )
+        sd_count_before = SentimentData.objects.filter(source="fear_greed", symbol="GLOBAL").count()
+        self.stdout.write(f"SentimentData(fear_greed, GLOBAL) до: {sd_count_before} записей")
 
         if md_count == 0:
-            self.stdout.write(self.style.WARNING(
-                "В MarketData нет записей FEAR_GREED — переливать нечего."
-            ))
+            self.stdout.write(
+                self.style.WARNING("В MarketData нет записей FEAR_GREED — переливать нечего.")
+            )
             if do_delete and not dry_run:
                 self.stdout.write("Ничего не удаляем (пусто).")
             return
 
         existing_dates = set(
-            SentimentData.objects
-            .filter(source="fear_greed", symbol="GLOBAL")
-            .values_list("timestamp__date", flat=True)
+            SentimentData.objects.filter(source="fear_greed", symbol="GLOBAL").values_list(
+                "timestamp__date", flat=True
+            )
         )
 
         objs = []
@@ -94,7 +90,7 @@ class Command(BaseCommand):
                 continue
 
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
 
             ts = dt.replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -103,14 +99,16 @@ class Command(BaseCommand):
                 continue
 
             normalized = (float(val) - 50.0) / 50.0
-            objs.append(SentimentData(
-                symbol="GLOBAL",
-                timestamp=ts,
-                source="fear_greed",
-                sentiment_score=round(normalized, 4),
-                raw_value=float(val),
-                volume_score=None,
-            ))
+            objs.append(
+                SentimentData(
+                    symbol="GLOBAL",
+                    timestamp=ts,
+                    source="fear_greed",
+                    sentiment_score=round(normalized, 4),
+                    raw_value=float(val),
+                    volume_score=None,
+                )
+            )
             existing_dates.add(ts.date())
 
         self.stdout.write(
@@ -119,14 +117,14 @@ class Command(BaseCommand):
         )
 
         if dry_run:
-            self.stdout.write(self.style.NOTICE(
-                "DRY-RUN: запись в БД НЕ выполнена."
-            ))
+            self.stdout.write(self.style.NOTICE("DRY-RUN: запись в БД НЕ выполнена."))
             if do_delete:
-                self.stdout.write(self.style.NOTICE(
-                    f"DRY-RUN: при реальном запуске было бы удалено "
-                    f"{md_count} записей MarketData.FEAR_GREED"
-                ))
+                self.stdout.write(
+                    self.style.NOTICE(
+                        f"DRY-RUN: при реальном запуске было бы удалено "
+                        f"{md_count} записей MarketData.FEAR_GREED"
+                    )
+                )
             return
 
         with transaction.atomic():
@@ -137,15 +135,16 @@ class Command(BaseCommand):
                 source="fear_greed", symbol="GLOBAL"
             ).count()
             added = sd_count_after - sd_count_before
-            self.stdout.write(self.style.SUCCESS(
-                f"SentimentData: было {sd_count_before} → стало {sd_count_after} "
-                f"(+{added})"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"SentimentData: было {sd_count_before} → стало {sd_count_after} (+{added})"
+                )
+            )
 
             if do_delete:
                 deleted, _ = md_qs.delete()
-                self.stdout.write(self.style.SUCCESS(
-                    f"Удалено из MarketData: {deleted} записей FEAR_GREED"
-                ))
+                self.stdout.write(
+                    self.style.SUCCESS(f"Удалено из MarketData: {deleted} записей FEAR_GREED")
+                )
 
         self.stdout.write(self.style.SUCCESS("Миграция завершена."))

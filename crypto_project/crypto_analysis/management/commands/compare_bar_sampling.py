@@ -17,15 +17,14 @@ Usage:
 Результат: JSON + markdown в ``logs/ab_bar_sampling/`` (или путь,
 переданный --output-dir).
 """
-from __future__ import annotations
 
-import logging
-from pathlib import Path
+from __future__ import annotations
 
 import pandas as pd
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
+from crypto_analysis.symbols import to_slash
 
 DEFAULT_BRANCHES = ("time", "time_fracdiff", "dollar")
 
@@ -35,44 +34,59 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
-            "--currency", type=str, default="",
+            "--currency",
+            type=str,
+            default="",
             help="One currency BTC/USDT (default: settings.SIGNAL_PAIRS)",
         )
         parser.add_argument(
-            "--horizon", type=str, default="24h",
+            "--horizon",
+            type=str,
+            default="24h",
             help="Prediction horizon (default 24h)",
         )
         parser.add_argument(
-            "--folds", type=int, default=4,
+            "--folds",
+            type=int,
+            default=4,
             help="Walk-forward folds (default 4)",
         )
         parser.add_argument(
-            "--purge", type=int, default=36,
+            "--purge",
+            type=int,
+            default=36,
             help="Purge bars between train/test (default 36)",
         )
         parser.add_argument(
-            "--min-train", type=int, default=1500,
+            "--min-train",
+            type=int,
+            default=1500,
             help="Min train samples per fold",
         )
         parser.add_argument(
-            "--branches", type=str, default=",".join(DEFAULT_BRANCHES),
+            "--branches",
+            type=str,
+            default=",".join(DEFAULT_BRANCHES),
             help="Comma-separated branch list (subset of time/time_fracdiff/dollar)",
         )
         parser.add_argument(
-            "--output-dir", type=str, default="logs/ab_bar_sampling",
+            "--output-dir",
+            type=str,
+            default="logs/ab_bar_sampling",
             help="Where to write JSON + markdown report",
         )
         parser.add_argument(
-            "--primary-metric", type=str, default="f1_weighted",
-            choices=("f1_weighted", "accuracy", "sharpe_oos",
-                     "information_coefficient"),
+            "--primary-metric",
+            type=str,
+            default="f1_weighted",
+            choices=("f1_weighted", "accuracy", "sharpe_oos", "information_coefficient"),
         )
 
     def handle(self, *args, **options):
-        logger = logging.getLogger("compare_bar_sampling")
-
         from crypto_analysis.ml_models.bar_sampling_ab import (
-            default_feature_pipeline, run_ab_comparison, save_report,
+            default_feature_pipeline,
+            run_ab_comparison,
+            save_report,
         )
 
         currencies = (
@@ -81,32 +95,33 @@ class Command(BaseCommand):
             else sorted(getattr(settings, "SIGNAL_PAIRS", []))
         )
         if not currencies:
-            self.stderr.write(self.style.ERROR(
-                "Не задан --currency и settings.SIGNAL_PAIRS пуст"
-            ))
+            self.stderr.write(self.style.ERROR("Не задан --currency и settings.SIGNAL_PAIRS пуст"))
             return
 
-        branches = [
-            b.strip() for b in options["branches"].split(",") if b.strip()
-        ]
+        branches = [b.strip() for b in options["branches"].split(",") if b.strip()]
         invalid = [b for b in branches if b not in DEFAULT_BRANCHES]
         if invalid:
-            self.stderr.write(self.style.ERROR(
-                f"Unknown branches: {invalid}. Allowed: {DEFAULT_BRANCHES}"
-            ))
+            self.stderr.write(
+                self.style.ERROR(f"Unknown branches: {invalid}. Allowed: {DEFAULT_BRANCHES}")
+            )
             return
 
-        self.stdout.write(self.style.SUCCESS(
-            f"AB comparison: {len(currencies)} currencies × "
-            f"{len(branches)} branches (horizon={options['horizon']}, "
-            f"folds={options['folds']})"
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"AB comparison: {len(currencies)} currencies × "
+                f"{len(branches)} branches (horizon={options['horizon']}, "
+                f"folds={options['folds']})"
+            )
+        )
 
         bars_loader = _make_bars_loader(
-            horizon=options["horizon"], stdout=self.stdout, style=self.style,
+            horizon=options["horizon"],
+            stdout=self.stdout,
+            style=self.style,
         )
         wf_trainer = _make_wf_trainer(
-            folds=options["folds"], purge=options["purge"],
+            folds=options["folds"],
+            purge=options["purge"],
             min_train=options["min_train"],
         )
 
@@ -144,6 +159,7 @@ class Command(BaseCommand):
 # Loader / Trainer factories — изолируют тяжёлые импорты от unit-тестов
 # ──────────────────────────────────────────────────────────────────────
 
+
 def _make_bars_loader(horizon: str, stdout, style):
     """
     Возвращает callable(currency, branch) → bars DataFrame.
@@ -154,12 +170,14 @@ def _make_bars_loader(horizon: str, stdout, style):
       aggregate — пустой DataFrame, evaluator пометит branch как
       "empty bars_df" и продолжит.
     """
+
     def loader(currency: str, branch: str) -> pd.DataFrame:
         if branch in ("time", "time_fracdiff"):
             return _load_unified_for_currency(currency)
         if branch == "dollar":
             return _load_dollar_bars_for_currency(currency, stdout, style)
         return pd.DataFrame()
+
     return loader
 
 
@@ -167,8 +185,9 @@ def _load_unified_for_currency(currency: str) -> pd.DataFrame:
     from crypto_analysis.ml_models.hyperparams_tuner import (
         load_and_preprocess_data_by_currency,
     )
+
     all_data = load_and_preprocess_data_by_currency()
-    slash_key = currency.replace("_", "/")
+    slash_key = to_slash(currency)
     data = all_data.get(slash_key) or all_data.get(currency)
     if not data or "unified" not in data:
         return pd.DataFrame()
@@ -186,40 +205,47 @@ def _load_dollar_bars_for_currency(currency: str, stdout, style) -> pd.DataFrame
         load_dollar_bars_df,
         load_trade_aggregates_df,
     )
+
     sym_concat = currency.replace("/", "")
     bars = load_dollar_bars_df(symbols=[sym_concat, currency])
     if not bars.empty:
         # Filter to single series (когда DB-symbol = 'BTCUSDT')
-        bars = bars[bars["series"] == currency.replace("_", "/")]
+        bars = bars[bars["series"] == to_slash(currency)]
         if not bars.empty:
-            stdout.write(
-                f"  dollar: loaded {len(bars)} persisted DollarBar rows for {currency}"
-            )
+            stdout.write(f"  dollar: loaded {len(bars)} persisted DollarBar rows for {currency}")
             return bars
 
     aggs = load_trade_aggregates_df(symbols=[sym_concat, currency])
     if aggs.empty:
-        stdout.write(style.WARNING(
-            f"  dollar branch skipped for {currency}: "
-            f"ни DollarBar ни TradeAggregate не содержат данных"
-        ))
+        stdout.write(
+            style.WARNING(
+                f"  dollar branch skipped for {currency}: "
+                f"ни DollarBar ни TradeAggregate не содержат данных"
+            )
+        )
         return pd.DataFrame()
 
-    aggs = aggs[aggs["series"] == currency.replace("_", "/")]
+    aggs = aggs[aggs["series"] == to_slash(currency)]
     if aggs.empty:
-        stdout.write(style.WARNING(
-            f"  dollar branch skipped for {currency}: aggregates "
-            f"не содержат записей после фильтра series"
-        ))
+        stdout.write(
+            style.WARNING(
+                f"  dollar branch skipped for {currency}: aggregates "
+                f"не содержат записей после фильтра series"
+            )
+        )
         return pd.DataFrame()
 
-    thresholds = {currency: DEFAULT_DOLLAR_THRESHOLDS_USD.get(
-        currency, DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"],
-    )}
-    bars = build_alt_bars_from_aggregates(
-        aggs, bar_type="dollar", thresholds=thresholds,
+    thresholds = {
+        currency: DEFAULT_DOLLAR_THRESHOLDS_USD.get(
+            currency,
+            DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"],
+        )
+    }
+    return build_alt_bars_from_aggregates(
+        aggs,
+        bar_type="dollar",
+        thresholds=thresholds,
     )
-    return bars
 
 
 def _make_wf_trainer(folds: int, purge: int, min_train: int):
@@ -228,11 +254,15 @@ def _make_wf_trainer(folds: int, purge: int, min_train: int):
     Возвращает dict с метриками (или error-dict при провале).
     """
     from crypto_analysis.ml_models.walk_forward import (
-        PurgedWalkForwardSplit, ValidationGate, WalkForwardTrainer,
+        PurgedWalkForwardSplit,
+        ValidationGate,
+        WalkForwardTrainer,
     )
 
     splitter = PurgedWalkForwardSplit(
-        n_folds=folds, purge_bars=purge, min_train_size=min_train,
+        n_folds=folds,
+        purge_bars=purge,
+        min_train_size=min_train,
     )
     gate = ValidationGate()
 

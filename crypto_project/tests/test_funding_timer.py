@@ -1,5 +1,5 @@
 """
-Phase 2.3 — tests for `trading/funding_timer.py::FundingCycleManager`.
+tests for `trading/funding_timer.py::FundingCycleManager`.
 
 Покрытие:
 
@@ -21,25 +21,25 @@ Phase 2.3 — tests for `trading/funding_timer.py::FundingCycleManager`.
 * `evaluate`: reason — содержательный для логов
 * End-to-end: симуляция последовательности now_utc вокруг cutoff
 """
+
 from __future__ import annotations
 
-import math
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta, timezone
 
 import pytest
 
 from crypto_analysis.trading.funding_timer import (
     DEFAULT_CUTOFFS_UTC,
     FundingCycleManager,
-    FundingDelayDecision,
 )
 
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Construction / validation
 # ───────────────────────────────────────────────────────────────
+
 
 class TestConstruction:
     def test_defaults(self):
@@ -50,7 +50,8 @@ class TestConstruction:
 
     def test_custom_window(self):
         m = FundingCycleManager(
-            avoid_window_min=30, resume_delay_min=5,
+            avoid_window_min=30,
+            resume_delay_min=5,
         )
         assert m.avoid_window_min == 30
         assert m.resume_delay_min == 5
@@ -77,6 +78,7 @@ class TestConstruction:
 # ───────────────────────────────────────────────────────────────
 # next_cutoff
 # ───────────────────────────────────────────────────────────────
+
 
 class TestNextCutoff:
     def test_morning_finds_08(self):
@@ -105,7 +107,12 @@ class TestNextCutoff:
         m = FundingCycleManager()
         now_naive = datetime(2026, 5, 11, 7, 30)
         assert m.next_cutoff(now_naive) == datetime(
-            2026, 5, 11, 8, 0, tzinfo=UTC,
+            2026,
+            5,
+            11,
+            8,
+            0,
+            tzinfo=UTC,
         )
 
     def test_other_timezone_converted(self):
@@ -125,13 +132,16 @@ class TestNextCutoff:
 # should_delay_entry — основные комбинации
 # ───────────────────────────────────────────────────────────────
 
+
 class TestShouldDelayEntry:
     def test_out_of_window_no_delay(self):
         m = FundingCycleManager()
         # 30 мин до cutoff, окно 15 → out
         now = datetime(2026, 5, 11, 7, 30, tzinfo=UTC)
         delay, resume = m.should_delay_entry(
-            now, predicted_funding=0.001, side="LONG",
+            now,
+            predicted_funding=0.001,
+            side="LONG",
         )
         assert delay is False
         assert resume is None
@@ -141,7 +151,9 @@ class TestShouldDelayEntry:
         # 5 мин до 08:00, LONG, fr>0 → платим → delay
         now = datetime(2026, 5, 11, 7, 55, tzinfo=UTC)
         delay, resume = m.should_delay_entry(
-            now, predicted_funding=0.0003, side="LONG",
+            now,
+            predicted_funding=0.0003,
+            side="LONG",
         )
         assert delay is True
         assert resume == datetime(2026, 5, 11, 8, 1, tzinfo=UTC)
@@ -150,7 +162,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 50, tzinfo=UTC)
         delay, resume = m.should_delay_entry(
-            now, predicted_funding=-0.0005, side="SHORT",
+            now,
+            predicted_funding=-0.0005,
+            side="SHORT",
         )
         assert delay is True
         assert resume == datetime(2026, 5, 11, 8, 1, tzinfo=UTC)
@@ -161,7 +175,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 50, tzinfo=UTC)
         delay, resume = m.should_delay_entry(
-            now, predicted_funding=-0.0003, side="LONG",
+            now,
+            predicted_funding=-0.0003,
+            side="LONG",
         )
         assert delay is False
         assert resume is None
@@ -170,7 +186,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 50, tzinfo=UTC)
         delay, resume = m.should_delay_entry(
-            now, predicted_funding=0.0003, side="SHORT",
+            now,
+            predicted_funding=0.0003,
+            side="SHORT",
         )
         assert delay is False
         assert resume is None
@@ -179,8 +197,10 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 50, tzinfo=UTC)
         for side in ("LONG", "SHORT"):
-            delay, resume = m.should_delay_entry(
-                now, predicted_funding=0.0, side=side,
+            delay, _resume = m.should_delay_entry(
+                now,
+                predicted_funding=0.0,
+                side=side,
             )
             assert delay is False, f"side={side} should not delay on fr=0"
 
@@ -188,7 +208,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 55, tzinfo=UTC)
         delay, _ = m.should_delay_entry(
-            now, predicted_funding=float("nan"), side="LONG",
+            now,
+            predicted_funding=float("nan"),
+            side="LONG",
         )
         assert delay is False
 
@@ -196,7 +218,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 55, tzinfo=UTC)
         delay, _ = m.should_delay_entry(
-            now, predicted_funding=None, side="LONG",
+            now,
+            predicted_funding=None,
+            side="LONG",
         )
         assert delay is False
 
@@ -204,7 +228,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager()
         now = datetime(2026, 5, 11, 7, 55, tzinfo=UTC)
         delay, _ = m.should_delay_entry(
-            now, predicted_funding="garbage", side="LONG",
+            now,
+            predicted_funding="garbage",
+            side="LONG",
         )
         assert delay is False
 
@@ -212,8 +238,10 @@ class TestShouldDelayEntry:
         """Ровно 15 минут до cutoff — это в окне (inclusive)."""
         m = FundingCycleManager(avoid_window_min=15)
         now = datetime(2026, 5, 11, 7, 45, tzinfo=UTC)
-        delay, resume = m.should_delay_entry(
-            now, predicted_funding=0.0003, side="LONG",
+        delay, _resume = m.should_delay_entry(
+            now,
+            predicted_funding=0.0003,
+            side="LONG",
         )
         assert delay is True
 
@@ -222,7 +250,9 @@ class TestShouldDelayEntry:
         m = FundingCycleManager(avoid_window_min=15)
         now = datetime(2026, 5, 11, 7, 44, tzinfo=UTC)
         delay, _ = m.should_delay_entry(
-            now, predicted_funding=0.0003, side="LONG",
+            now,
+            predicted_funding=0.0003,
+            side="LONG",
         )
         assert delay is False
 
@@ -231,12 +261,16 @@ class TestShouldDelayEntry:
         now = datetime(2026, 5, 11, 7, 55, tzinfo=UTC)
         for buy_alias in ("long", "Long", "BUY", "1", "+1", "bull"):
             delay, _ = m.should_delay_entry(
-                now, predicted_funding=0.0003, side=buy_alias,
+                now,
+                predicted_funding=0.0003,
+                side=buy_alias,
             )
             assert delay is True, f"alias {buy_alias!r} broken"
         for sell_alias in ("short", "SHORT", "Sell", "-1", "bear"):
             delay, _ = m.should_delay_entry(
-                now, predicted_funding=-0.0003, side=sell_alias,
+                now,
+                predicted_funding=-0.0003,
+                side=sell_alias,
             )
             assert delay is True, f"alias {sell_alias!r} broken"
 
@@ -251,6 +285,7 @@ class TestShouldDelayEntry:
 # ───────────────────────────────────────────────────────────────
 # evaluate (with reason)
 # ───────────────────────────────────────────────────────────────
+
 
 class TestEvaluate:
     def test_reason_explains_window(self):
@@ -283,10 +318,12 @@ class TestEvaluate:
 # End-to-end: walk через час around cutoff
 # ───────────────────────────────────────────────────────────────
 
+
 class TestWalkAroundCutoff:
     def test_minute_by_minute_state(self):
         m = FundingCycleManager(
-            avoid_window_min=15, resume_delay_min=1,
+            avoid_window_min=15,
+            resume_delay_min=1,
         )
         # LONG, positive funding → должны delay в окне 07:45..07:59
         cutoff = datetime(2026, 5, 11, 8, 0, tzinfo=UTC)

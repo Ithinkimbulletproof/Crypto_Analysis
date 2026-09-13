@@ -9,13 +9,19 @@
 Бенчмарки: BTC-hold и equal-weight-hold баскет. + sub-period разбивка (риск N≈1).
 Переиспользует хелперы trend_oos.
 """
+
 import numpy as np
 import pandas as pd
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from crypto_analysis.management.commands.trend_oos import (
-    _load_daily, _raw_pos, _net_from_pos, _ann_sharpe, _cagr_dd_cal, CONFIGS,
+    CONFIGS,
+    _ann_sharpe,
+    _cagr_dd_cal,
+    _load_daily,
+    _net_from_pos,
+    _raw_pos,
 )
 
 ANN = 365
@@ -31,7 +37,7 @@ def _ensemble(daily, cost):
 def _line(tag, r):
     r = np.asarray(r, float)
     c, d, cal = _cagr_dd_cal(r)
-    return f"{tag:<22} Sharpe {_ann_sharpe(r):5.2f}  CAGR {c*100:6.1f}%  maxDD {d*100:6.1f}%  Calmar {cal:5.2f}"
+    return f"{tag:<22} Sharpe {_ann_sharpe(r):5.2f}  CAGR {c * 100:6.1f}%  maxDD {d * 100:6.1f}%  Calmar {cal:5.2f}"
 
 
 def _subperiods(name, r, bench, nsplit):
@@ -42,7 +48,7 @@ def _subperiods(name, r, bench, nsplit):
     for i in range(nsplit):
         s, e = i * m // nsplit, (i + 1) * m // nsplit
         rs, bs = _ann_sharpe(r[s:e]), _ann_sharpe(b[s:e])
-        out.append(f"p{i+1}:{rs:+.2f}vs{bs:+.2f}{'✅' if rs > bs else '⛔'}")
+        out.append(f"p{i + 1}:{rs:+.2f}vs{bs:+.2f}{'✅' if rs > bs else '⛔'}")
     return f"    sub-period Sharpe ({name} vs BTC): " + "  ".join(out)
 
 
@@ -51,15 +57,23 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--pairs", type=str, default="")
-        parser.add_argument("--mode", type=str, default="both", choices=["ts_ens", "xs_topk", "both"])
+        parser.add_argument(
+            "--mode", type=str, default="both", choices=["ts_ens", "xs_topk", "both"]
+        )
         parser.add_argument("--topk", type=int, default=5)
         parser.add_argument("--rebalance", type=int, default=7, help="дней между ребалансами (xs)")
-        parser.add_argument("--min-score", type=float, default=0.5, help="порог ensemble-score для xs (long-only)")
+        parser.add_argument(
+            "--min-score", type=float, default=0.5, help="порог ensemble-score для xs (long-only)"
+        )
         parser.add_argument("--cost-bps", type=float, default=20.0)
-        parser.add_argument("--splits", type=int, default=3, help="сколько sub-периодов для стабильности")
+        parser.add_argument(
+            "--splits", type=int, default=3, help="сколько sub-периодов для стабильности"
+        )
 
     def handle(self, *args, **opts):
-        pairs = [p.strip() for p in opts["pairs"].split(",") if p.strip()] or list(settings.CRYPTOPAIRS_UNDERSCORE)
+        pairs = [p.strip() for p in opts["pairs"].split(",") if p.strip()] or list(
+            settings.CRYPTOPAIRS_UNDERSCORE
+        )
         cost = opts["cost_bps"] / 1e4
         nsplit = opts["splits"]
 
@@ -71,8 +85,10 @@ class Command(BaseCommand):
         if "BTC_USDT" not in dailies:
             self.stdout.write("❌ нет BTC для бенчмарка")
             return
-        self.stdout.write(f"\n=== T3 баскет: {len(dailies)} пар, cost={opts['cost_bps']}bps, "
-                          f"topK={opts['topk']}, rebal={opts['rebalance']}д ===")
+        self.stdout.write(
+            f"\n=== T3 баскет: {len(dailies)} пар, cost={opts['cost_bps']}bps, "
+            f"topK={opts['topk']}, rebal={opts['rebalance']}д ==="
+        )
 
         # --- ts_ens: equal-weight портфель per-asset ENSEMBLE-стратегий ---
         if opts["mode"] in ("ts_ens", "both"):
@@ -93,13 +109,17 @@ class Command(BaseCommand):
 
         # --- xs_topk: кросс-секционный top-K по ensemble-score ---
         if opts["mode"] in ("xs_topk", "both"):
-            closes = pd.DataFrame({c: d for c, d in dailies.items()}).dropna()
+            closes = pd.DataFrame(dict(dailies)).dropna()
             idx = closes.index
             rets = closes.pct_change()
-            scores = pd.DataFrame({
-                c: pd.DataFrame({f"{k}{L}": _raw_pos(closes[c], k, L) for k, L in CONFIGS}).mean(axis=1)
-                for c in closes.columns
-            }).reindex(idx)
+            scores = pd.DataFrame(
+                {
+                    c: pd.DataFrame(
+                        {f"{k}{L}": _raw_pos(closes[c], k, L) for k, L in CONFIGS}
+                    ).mean(axis=1)
+                    for c in closes.columns
+                }
+            ).reindex(idx)
             names = list(closes.columns)
             R, K, mins = opts["rebalance"], opts["topk"], opts["min_score"]
             cur_w = pd.Series(0.0, index=names)
@@ -125,7 +145,9 @@ class Command(BaseCommand):
             btc = rets["BTC_USDT"].to_numpy()
             ew_hold = rets.mean(axis=1).to_numpy()
             sw_yr = turns / (nn / ANN)
-            self.stdout.write(f"\n[xs_topk] ({len(idx)} дней, top-{K}, ребаланс {R}д, оборот ~{sw_yr:.1f} w/год)")
+            self.stdout.write(
+                f"\n[xs_topk] ({len(idx)} дней, top-{K}, ребаланс {R}д, оборот ~{sw_yr:.1f} w/год)"
+            )
             self.stdout.write("  " + _line("PORTFOLIO(xs_topk)", port_ret))
             self.stdout.write("  " + _line("BTC-hold", btc))
             self.stdout.write("  " + _line("EW-hold basket", ew_hold))

@@ -1,4 +1,5 @@
 """Тесты CVaR/CDaR drawdown-control (Фаза 4.4 E2) — чистый evaluator."""
+
 import numpy as np
 import pytest
 
@@ -64,7 +65,9 @@ class TestDrawdownControlScale:
     def test_calm_full_size(self):
         rng = np.random.default_rng(3)
         calm = rng.normal(0.0005, 0.003, 2000)
-        assert drawdown_control_scale(calm, target_cvar=0.03, target_cdar=0.15) == pytest.approx(1.0)
+        assert drawdown_control_scale(calm, target_cvar=0.03, target_cdar=0.15) == pytest.approx(
+            1.0
+        )
 
     def test_wild_shrinks(self):
         rng = np.random.default_rng(4)

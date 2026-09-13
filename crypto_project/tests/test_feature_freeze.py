@@ -1,5 +1,5 @@
 """
-Phase 3.6 — Feature Freeze Gate.
+Feature Freeze Gate.
 
 Покрываем:
 * schema_hash детерминирован и чувствителен к изменению набора колонок
@@ -9,6 +9,7 @@ Phase 3.6 — Feature Freeze Gate.
 * autocreate=False без snapshot → FeatureFreezeError
 * bulk_tune_all --dry-run печатает очередь и не падает
 """
+
 from __future__ import annotations
 
 import io
@@ -42,6 +43,7 @@ class TestSchemaHash:
 class TestReferenceColumns:
     def test_contains_mandatory(self, ref_cols):
         from crypto_analysis.ml_models.feature_registry import mandatory_features
+
         cols = set(ref_cols)
         missing = [m for m in mandatory_features() if m not in cols]
         assert missing == [], f"mandatory не в reference: {missing}"
@@ -69,7 +71,7 @@ class TestSnapshotRoundTrip:
         path = tmp_path / "features_snapshot_testv2.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         data["hash"] = "deadbeef"
-        data["columns"] = data["columns"][:-3] + ["phantom_a", "phantom_b"]
+        data["columns"] = [*data["columns"][:-3], "phantom_a", "phantom_b"]
         path.write_text(json.dumps(data), encoding="utf-8")
         with pytest.raises(FeatureFreezeError) as exc:
             ff.assert_feature_freeze(version="testv2", autocreate=False, rows=24 * 40)
@@ -91,10 +93,14 @@ class TestBulkTuneDryRun:
     def test_dry_run_lists_queue(self):
         out = io.StringIO()
         call_command(
-            "bulk_tune_all", "--dry-run",
-            "--pairs", "BTC/USDT,ETH/USDT",
-            "--horizons", "24h",
-            "--models", "xgb,lgb",
+            "bulk_tune_all",
+            "--dry-run",
+            "--pairs",
+            "BTC/USDT,ETH/USDT",
+            "--horizons",
+            "24h",
+            "--models",
+            "xgb,lgb",
             stdout=out,
         )
         text = out.getvalue()

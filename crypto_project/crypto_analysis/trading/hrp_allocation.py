@@ -11,6 +11,7 @@ corr → distance d=√((1−corr)/2) → иерархическая класт�
 correlation-regime/BTC-hedge/copula/CVaR-CDaR и координация с portfolio_budget —
 отдельные инкременты 4.4 / слой live-6.0. Активация — ENABLE_HRP_ALLOCATION.
 """
+
 from __future__ import annotations
 
 import logging
@@ -55,7 +56,7 @@ def _recursive_bisection(cov: pd.DataFrame, sorted_items: list) -> pd.Series:
             for item in left:
                 weights[item] *= alpha
             for item in right:
-                weights[item] *= (1.0 - alpha)
+                weights[item] *= 1.0 - alpha
             next_clusters.append(left)
             next_clusters.append(right)
         clusters = next_clusters
@@ -86,5 +87,5 @@ def hrp_weights(returns) -> dict:
     total = float(weights.sum())
     if total <= 0:
         equal = 1.0 / len(assets)
-        return {a: equal for a in assets}
+        return dict.fromkeys(assets, equal)
     return {a: float(weights[a] / total) for a in assets}

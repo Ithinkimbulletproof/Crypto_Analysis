@@ -25,6 +25,7 @@
     KS_PVALUE_MIN   0.01  распределение важностей разошлось → drift
     SHAP_MAGNITUDE_DROP_MAX 0.50  суммарная |SHAP| упала >50% → drift
 """
+
 from __future__ import annotations
 
 import logging
@@ -34,6 +35,8 @@ from enum import Enum
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+from crypto_analysis.ml_models.seeding import SEED
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +117,7 @@ def rolling_information_coefficient(
         raise ValueError("predictions и forward_returns должны быть одной длины")
     out = np.full(len(p), np.nan)
     for end in range(window, len(p) + 1):
-        out[end - 1] = information_coefficient(
-            p[end - window:end], r[end - window:end], method
-        )
+        out[end - 1] = information_coefficient(p[end - window : end], r[end - window : end], method)
     return pd.Series(out)
 
 
@@ -152,9 +153,7 @@ def population_stability_report(expected_df, actual_df, features=None) -> dict:
     if features is None:
         features = [c for c in expected_df.columns if c in actual_df.columns]
     per = {
-        f: population_stability_index(
-            expected_df[f].to_numpy(), actual_df[f].to_numpy()
-        )
+        f: population_stability_index(expected_df[f].to_numpy(), actual_df[f].to_numpy())
         for f in features
     }
     valid = {k: v for k, v in per.items() if np.isfinite(v)}
@@ -193,8 +192,13 @@ def detect_change_points(
 
 
 def permutation_importance_mda(
-    model_factory, X, y, splits, n_repeats: int = 5,
-    random_state: int = 42, scoring: str = "accuracy",
+    model_factory,
+    X,
+    y,
+    splits,
+    n_repeats: int = 5,
+    random_state: int = 42,
+    scoring: str = "accuracy",
 ) -> dict:
     """MDA (mean decrease in accuracy) под ГОТОВЫМИ purged CV-splits.
 
@@ -212,15 +216,16 @@ def permutation_importance_mda(
         model = model_factory()
         model.fit(X.iloc[train_idx], y[train_idx])
         result = permutation_importance(
-            model, X.iloc[test_idx], y[test_idx],
-            n_repeats=n_repeats, random_state=random_state, scoring=scoring,
+            model,
+            X.iloc[test_idx],
+            y[test_idx],
+            n_repeats=n_repeats,
+            random_state=random_state,
+            scoring=scoring,
         )
         for i, f in enumerate(features):
             per_fold[f].append(float(result.importances_mean[i]))
-    return {
-        f: (float(np.mean(v)) if v else float("nan"))
-        for f, v in per_fold.items()
-    }
+    return {f: (float(np.mean(v)) if v else float("nan")) for f, v in per_fold.items()}
 
 
 def compute_shap_report(model, X, max_samples: int = 500) -> dict:
@@ -231,18 +236,16 @@ def compute_shap_report(model, X, max_samples: int = 500) -> dict:
     try:
         import shap
     except ImportError as exc:
-        raise ImportError(
-            "compute_shap_report требует пакет 'shap' (pip install shap)"
-        ) from exc
+        raise ImportError("compute_shap_report требует пакет 'shap' (pip install shap)") from exc
     X = pd.DataFrame(X)
     if len(X) > max_samples:
-        X = X.sample(max_samples, random_state=42)
+        X = X.sample(max_samples, random_state=SEED)
     explainer = shap.TreeExplainer(model)
     values = np.abs(np.asarray(explainer.shap_values(X)))
     if values.ndim == 3:
         values = values.mean(axis=0)
     mean_abs = np.ravel(values.mean(axis=0))
-    return {col: float(v) for col, v in zip(X.columns, mean_abs)}
+    return {col: float(v) for col, v in zip(X.columns, mean_abs, strict=True)}
 
 
 def shap_drift(baseline_importance: dict, current_importance: dict) -> dict:
@@ -253,14 +256,19 @@ def shap_drift(baseline_importance: dict, current_importance: dict) -> dict:
     (KS p<KS_PVALUE_MIN) ИЛИ суммарная важность упала >SHAP_MAGNITUDE_DROP_MAX.
     """
     common = [
-        f for f in baseline_importance
+        f
+        for f in baseline_importance
         if f in current_importance
         and np.isfinite(baseline_importance[f])
         and np.isfinite(current_importance[f])
     ]
     if len(common) < 3:
-        return {"kendall_tau": float("nan"), "ks_pvalue": float("nan"),
-                "magnitude_drop": float("nan"), "drifted": None}
+        return {
+            "kendall_tau": float("nan"),
+            "ks_pvalue": float("nan"),
+            "magnitude_drop": float("nan"),
+            "drifted": None,
+        }
     base = np.array([baseline_importance[f] for f in common], dtype="float64")
     cur = np.array([current_importance[f] for f in common], dtype="float64")
     tau = stats.kendalltau(base, cur).statistic
@@ -272,16 +280,23 @@ def shap_drift(baseline_importance: dict, current_importance: dict) -> dict:
         or (np.isfinite(ks_p) and ks_p < KS_PVALUE_MIN)
         or (np.isfinite(magnitude_drop) and magnitude_drop > SHAP_MAGNITUDE_DROP_MAX)
     )
-    return {"kendall_tau": float(tau), "ks_pvalue": float(ks_p),
-            "magnitude_drop": float(magnitude_drop), "drifted": drifted}
+    return {
+        "kendall_tau": float(tau),
+        "ks_pvalue": float(ks_p),
+        "magnitude_drop": float(magnitude_drop),
+        "drifted": drifted,
+    }
 
 
 class AlphaDecayMonitor:
     """Performance drift: оценивает IC + PSI и выдаёт DriftVerdict с severity."""
 
     def __init__(
-        self, ic_warn: float = IC_WARN_BELOW, ic_stop: float = IC_STOP_BELOW,
-        psi_warn: float = PSI_WARN, psi_alarm: float = PSI_ALARM,
+        self,
+        ic_warn: float = IC_WARN_BELOW,
+        ic_stop: float = IC_STOP_BELOW,
+        psi_warn: float = PSI_WARN,
+        psi_alarm: float = PSI_ALARM,
     ):
         self.ic_warn = ic_warn
         self.ic_stop = ic_stop
@@ -289,9 +304,13 @@ class AlphaDecayMonitor:
         self.psi_alarm = psi_alarm
 
     def evaluate(
-        self, predictions=None, forward_returns=None,
-        baseline_features=None, recent_features=None,
-        ic: float | None = None, psi_report: dict | None = None,
+        self,
+        predictions=None,
+        forward_returns=None,
+        baseline_features=None,
+        recent_features=None,
+        ic: float | None = None,
+        psi_report: dict | None = None,
     ) -> DriftVerdict:
         """Считает IC (если не передан) и PSI-report (если не передан) и
         сводит их в единый вердикт. Отсутствующая диагностика игнорируется."""
@@ -323,8 +342,11 @@ class AlphaDecayMonitor:
                 reasons.append(f"PSI[{worst}]={psi_max:.3f} > warn {self.psi_warn}")
 
         return DriftVerdict(
-            severity=severity, ic=ic, psi_max=psi_max,
-            psi_worst_feature=worst, reasons=reasons,
+            severity=severity,
+            ic=ic,
+            psi_max=psi_max,
+            psi_worst_feature=worst,
+            reasons=reasons,
         )
 
 

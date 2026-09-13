@@ -3,8 +3,14 @@ from pathlib import Path
 import pandas as pd
 from django.core.management.base import BaseCommand
 
+from crypto_analysis.trading.attempt_log import VALIDATED_OUTCOMES as ATTEMPT_VALIDATED_OUTCOMES
 
 DEFAULT_CSV = Path("predictions") / "prediction_attempts.csv"
+
+# Исходы, при которых строка журнала считается проверенной, объявлены один
+# раз в схеме журнала (trading/attempt_log.py) — здесь только реэкспорт под
+# прежним именем.
+VALIDATED_OUTCOMES = ATTEMPT_VALIDATED_OUTCOMES
 
 
 def _to_dt(series: pd.Series) -> pd.Series:
@@ -86,7 +92,7 @@ class Command(BaseCommand):
             directional = directional[_safe_num(directional["passed_filters"]).fillna(0) == 1]
 
         validated = directional[
-            directional.get("outcome", "").astype(str).isin(["TP", "SL", "TIMEOUT"])
+            directional.get("outcome", "").astype(str).isin(VALIDATED_OUTCOMES)
             & directional["virtual_pnl"].notna()
         ].copy()
 
@@ -104,11 +110,15 @@ class Command(BaseCommand):
         self._print_by_currency(validated)
         self._print_recommendations(validated)
 
-    def _print_overview(self, full_df: pd.DataFrame, directional: pd.DataFrame, validated: pd.DataFrame) -> None:
+    def _print_overview(
+        self, full_df: pd.DataFrame, directional: pd.DataFrame, validated: pd.DataFrame
+    ) -> None:
         pending_36h = 0
         if "created_at" in full_df.columns and "validated_at" in full_df.columns:
             cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=36)
-            pending_36h = int(((full_df["created_at"] <= cutoff) & full_df["validated_at"].isna()).sum())
+            pending_36h = int(
+                ((full_df["created_at"] <= cutoff) & full_df["validated_at"].isna()).sum()
+            )
 
         self.stdout.write("\n=== OVERVIEW ===")
         self.stdout.write(f"rows_total:        {len(full_df)}")
@@ -117,34 +127,51 @@ class Command(BaseCommand):
         self.stdout.write(f"pending_36h:       {pending_36h}")
 
     def _print_by_signal(self, validated: pd.DataFrame) -> None:
-        grp = validated.groupby("signal").agg(
-            trades=("virtual_pnl", "size"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
-            avg_pnl=("virtual_pnl", "mean"),
-            pf=("virtual_pnl", lambda s: float(s[s > 0].sum() / abs(s[s < 0].sum())) if (s < 0).any() else float("inf")),
-        ).sort_values("avg_pnl", ascending=False)
+        grp = (
+            validated.groupby("signal")
+            .agg(
+                trades=("virtual_pnl", "size"),
+                win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
+                avg_pnl=("virtual_pnl", "mean"),
+                pf=(
+                    "virtual_pnl",
+                    lambda s: float(s[s > 0].sum() / abs(s[s < 0].sum()))
+                    if (s < 0).any()
+                    else float("inf"),
+                ),
+            )
+            .sort_values("avg_pnl", ascending=False)
+        )
         self.stdout.write("\n=== BY SIGNAL ===")
         self.stdout.write(grp.round(3).to_string())
 
     def _print_by_strength(self, validated: pd.DataFrame) -> None:
         if "signal_strength" not in validated.columns:
             return
-        grp = validated.groupby(["signal", "signal_strength"]).agg(
-            trades=("virtual_pnl", "size"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
-            avg_pnl=("virtual_pnl", "mean"),
-        ).sort_values("avg_pnl", ascending=False)
+        grp = (
+            validated.groupby(["signal", "signal_strength"])
+            .agg(
+                trades=("virtual_pnl", "size"),
+                win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
+                avg_pnl=("virtual_pnl", "mean"),
+            )
+            .sort_values("avg_pnl", ascending=False)
+        )
         self.stdout.write("\n=== BY SIGNAL/STRENGTH ===")
         self.stdout.write(grp.round(3).to_string())
 
     def _print_by_source(self, validated: pd.DataFrame) -> None:
         if "source" not in validated.columns:
             return
-        grp = validated.groupby("source").agg(
-            trades=("virtual_pnl", "size"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
-            avg_pnl=("virtual_pnl", "mean"),
-        ).sort_values("avg_pnl", ascending=False)
+        grp = (
+            validated.groupby("source")
+            .agg(
+                trades=("virtual_pnl", "size"),
+                win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
+                avg_pnl=("virtual_pnl", "mean"),
+            )
+            .sort_values("avg_pnl", ascending=False)
+        )
         self.stdout.write("\n=== BY SOURCE ===")
         self.stdout.write(grp.round(3).to_string())
 
@@ -162,22 +189,31 @@ class Command(BaseCommand):
         if "hmm_state" not in validated.columns:
             return
         hmm = _safe_num(validated["hmm_state"]).fillna(-999).astype(int)
-        grp = validated.assign(hmm_state=hmm).groupby("hmm_state").agg(
-            trades=("virtual_pnl", "size"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
-            avg_pnl=("virtual_pnl", "mean"),
-        ).sort_values("avg_pnl", ascending=False)
+        grp = (
+            validated.assign(hmm_state=hmm)
+            .groupby("hmm_state")
+            .agg(
+                trades=("virtual_pnl", "size"),
+                win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
+                avg_pnl=("virtual_pnl", "mean"),
+            )
+            .sort_values("avg_pnl", ascending=False)
+        )
         self.stdout.write("\n=== BY HMM STATE ===")
         self.stdout.write(grp.round(3).to_string())
 
     def _print_by_regime(self, validated: pd.DataFrame) -> None:
         if "market_regime" not in validated.columns:
             return
-        grp = validated.groupby("market_regime").agg(
-            trades=("virtual_pnl", "size"),
-            win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
-            avg_pnl=("virtual_pnl", "mean"),
-        ).sort_values("avg_pnl", ascending=False)
+        grp = (
+            validated.groupby("market_regime")
+            .agg(
+                trades=("virtual_pnl", "size"),
+                win_rate=("virtual_pnl", lambda s: float((s > 0).mean() * 100)),
+                avg_pnl=("virtual_pnl", "mean"),
+            )
+            .sort_values("avg_pnl", ascending=False)
+        )
         self.stdout.write("\n=== BY MARKET REGIME ===")
         self.stdout.write(grp.round(3).to_string())
 
@@ -213,5 +249,6 @@ class Command(BaseCommand):
         self.stdout.write("\n=== AUTO-TUNING HINTS ===")
         self.stdout.write(f"min_conf_long_24h:  {long_floor:.3f}")
         self.stdout.write(f"min_conf_short_24h: {short_floor:.3f}")
-        self.stdout.write("Эти пороги должны быть близки к тому, что применяет live_monitor при старте.")
-
+        self.stdout.write(
+            "Эти пороги должны быть близки к тому, что применяет live_monitor при старте."
+        )

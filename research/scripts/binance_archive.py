@@ -9,6 +9,7 @@
 период листинга. Последний доступный месяц = месяц остановки торгов, то
 есть делистинг определяется point-in-time, без внешнего источника.
 """
+
 from __future__ import annotations
 
 import io
@@ -32,13 +33,24 @@ MARKET_PREFIX = {
 }
 
 KLINE_COLUMNS = [
-    "open_time", "open", "high", "low", "close", "volume",
-    "close_time", "quote_volume", "trades",
-    "taker_buy_base_volume", "taker_buy_quote_volume", "ignore",
+    "open_time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time",
+    "quote_volume",
+    "trades",
+    "taker_buy_base_volume",
+    "taker_buy_quote_volume",
+    "ignore",
 ]
 
 
-def _list_prefix(prefix: str, session: requests.Session | None = None) -> tuple[list[str], list[str]]:
+def _list_prefix(
+    prefix: str, session: requests.Session | None = None
+) -> tuple[list[str], list[str]]:
     """Все CommonPrefixes и Keys под prefix, с marker-пагинацией."""
     get = (session or requests).get
     prefixes: list[str] = []
@@ -53,10 +65,8 @@ def _list_prefix(prefix: str, session: requests.Session | None = None) -> tuple[
         resp.raise_for_status()
         root = ElementTree.fromstring(resp.content)
 
-        for node in root.findall(f"{S3_NS}CommonPrefixes/{S3_NS}Prefix"):
-            prefixes.append(node.text)
-        for node in root.findall(f"{S3_NS}Contents/{S3_NS}Key"):
-            keys.append(node.text)
+        prefixes.extend(node.text for node in root.findall(f"{S3_NS}CommonPrefixes/{S3_NS}Prefix"))
+        keys.extend(node.text for node in root.findall(f"{S3_NS}Contents/{S3_NS}Key"))
 
         truncated = root.findtext(f"{S3_NS}IsTruncated") == "true"
         if not truncated:
@@ -68,11 +78,12 @@ def list_symbols(market: str = "spot", session: requests.Session | None = None) 
     """Все символы рынка за всю историю архива, включая делистнутые."""
     prefix = MARKET_PREFIX[market] + "/"
     prefixes, _ = _list_prefix(prefix, session)
-    return sorted(p[len(prefix):].rstrip("/") for p in prefixes)
+    return sorted(p[len(prefix) :].rstrip("/") for p in prefixes)
 
 
-def list_months(symbol: str, interval: str = "1d", market: str = "spot",
-                session: requests.Session | None = None) -> list[str]:
+def list_months(
+    symbol: str, interval: str = "1d", market: str = "spot", session: requests.Session | None = None
+) -> list[str]:
     """Месяцы вида 'YYYY-MM', для которых у символа есть данные.
 
     Пустой список = символа с таким интервалом в архиве нет.
@@ -98,17 +109,25 @@ def _normalize_epoch(series: pd.Series) -> pd.Series:
     """
     values = pd.to_numeric(series, errors="coerce")
     nanos = np.where(
-        values > 1e17, values,
-        np.where(values > 1e14, values * 1_000,
-                 np.where(values > 1e11, values * 1_000_000,
-                          values * 1_000_000_000)),
+        values > 1e17,
+        values,
+        np.where(
+            values > 1e14,
+            values * 1_000,
+            np.where(values > 1e11, values * 1_000_000, values * 1_000_000_000),
+        ),
     )
     return pd.to_datetime(nanos, unit="ns", utc=True)
 
 
-def fetch_klines(symbol: str, month: str, interval: str = "1d",
-                 market: str = "spot", session: requests.Session | None = None,
-                 use_cache: bool = True) -> pd.DataFrame:
+def fetch_klines(
+    symbol: str,
+    month: str,
+    interval: str = "1d",
+    market: str = "spot",
+    session: requests.Session | None = None,
+    use_cache: bool = True,
+) -> pd.DataFrame:
     """Один месячный файл klines. Пустой DataFrame, если файла нет (404)."""
     fname = f"{symbol}-{interval}-{month}.zip"
     url = f"{DOWNLOAD_URL}/{MARKET_PREFIX[market]}/{symbol}/{interval}/{fname}"
@@ -135,7 +154,9 @@ def fetch_klines(symbol: str, month: str, interval: str = "1d",
     header = 0 if first_line.lower().startswith(b"open_time") else None
 
     df = pd.read_csv(
-        io.BytesIO(raw), header=header, names=KLINE_COLUMNS if header is None else None,
+        io.BytesIO(raw),
+        header=header,
+        names=KLINE_COLUMNS if header is None else None,
     )
     df = df[KLINE_COLUMNS[:11]]
     df["open_time"] = _normalize_epoch(df["open_time"])

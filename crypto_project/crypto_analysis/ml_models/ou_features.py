@@ -20,6 +20,7 @@ half_life говорит, стоит ли вообще ждать reversion (2�
 
 Зависимости — только numpy/pandas.
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,21 +28,26 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_WINDOW = 72          # 3 дня при 1h-барах
-MIN_PERIODS_FRAC = 0.5       # доля окна для первого валидного значения
-HALF_LIFE_CAP = 1000.0       # потолок (бары); выше = практически не reverting
-PHI_TREND_THRESHOLD = 0.98   # φ ≥ → почти random-walk / трендовый режим
+DEFAULT_WINDOW = 72  # 3 дня при 1h-барах
+# 0.5, а не общий 1/3: AR(1)-регрессия на коротком куске окна даёт крайне
+# шумную оценку φ, поэтому ждём половину окна.
+MIN_PERIODS_FRAC = 0.5
+HALF_LIFE_CAP = 1000.0  # потолок (бары); выше = практически не reverting
+PHI_TREND_THRESHOLD = 0.98  # φ ≥ → почти random-walk / трендовый режим
 
 OU_FEATURE_COLUMNS = (
-    "ou_phi",                 # AR(1) коэффициент
-    "ou_theta",               # скорость возврата (−ln φ)
-    "ou_half_life",           # ln(2)/θ, капнут
-    "ou_zscore",              # (x − μ_eq)/σ_eq — MR-вход
-    "ou_equilibrium_dev",     # x − μ_eq (лог-цена)
-    "ou_is_mean_reverting",   # флаг 0<φ<threshold
-    "ou_is_trending",         # флаг φ≥threshold (взрыв/тренд)
+    "ou_phi",  # AR(1) коэффициент
+    "ou_theta",  # скорость возврата (−ln φ)
+    "ou_half_life",  # ln(2)/θ, капнут
+    "ou_zscore",  # (x − μ_eq)/σ_eq — MR-вход
+    "ou_equilibrium_dev",  # x − μ_eq (лог-цена)
+    "ou_is_mean_reverting",  # флаг 0<φ<threshold
+    "ou_is_trending",  # флаг φ≥threshold (взрыв/тренд)
 )
 
 
@@ -73,7 +79,8 @@ def _rolling_ar1(
     sigma_eq = y.rolling(window, min_periods=min_periods).std()
 
     return pd.DataFrame(
-        {"phi": phi, "mu_eq": mu_eq, "sigma_eq": sigma_eq}, index=x.index,
+        {"phi": phi, "mu_eq": mu_eq, "sigma_eq": sigma_eq},
+        index=x.index,
     )
 
 
@@ -95,14 +102,10 @@ def add_ou_features(
         return df.copy()
 
     out = df.copy()
-    logp = np.log(out[price_col].clip(lower=1e-12).astype("float64"))
+    logp = np.log(out[price_col].clip(lower=_EPS).astype("float64"))
     min_periods = max(10, int(window * MIN_PERIODS_FRAC))
 
-    group_cols: list[str] = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     phi = pd.Series(np.nan, index=out.index)
     mu_eq = pd.Series(np.nan, index=out.index)
@@ -114,11 +117,7 @@ def add_ou_features(
         mu_eq.loc[idx] = res["mu_eq"].to_numpy()
         sigma_eq.loc[idx] = res["sigma_eq"].to_numpy()
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
     out["ou_phi"] = phi
 
@@ -133,9 +132,7 @@ def add_ou_features(
     out["ou_equilibrium_dev"] = logp - mu_eq
     out["ou_zscore"] = (logp - mu_eq) / sigma_safe
 
-    out["ou_is_mean_reverting"] = (
-        (phi > 0) & (phi < phi_trend_threshold)
-    ).astype(float)
+    out["ou_is_mean_reverting"] = ((phi > 0) & (phi < phi_trend_threshold)).astype(float)
     out["ou_is_trending"] = (phi >= phi_trend_threshold).astype(float)
 
     return out

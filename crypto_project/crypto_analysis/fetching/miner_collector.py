@@ -5,11 +5,14 @@ hashrate/difficulty → Hash Ribbons (miner capitulation), mempool/fees → ст
 майнеров (риск форс-продаж). GLOBAL BTC-метрика (раздаётся всем парам как фон).
 hashrate/difficulty БЭКФИЛЛЯТСЯ (история на годы); mempool/fees — live-only.
 """
+
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-import requests
+from crypto_analysis.fetching import _http
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.fetching.collector_runtime import run_collector_loop
 
 logger = logging.getLogger("miner_collector")
 
@@ -18,21 +21,16 @@ REQUEST_TIMEOUT = 15
 
 
 def _get(url: str):
-    try:
-        r = requests.get(url, timeout=REQUEST_TIMEOUT)
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:
-        logger.debug("miner GET %s failed: %s", url, e)
-        return None
+    return _http.get_json(url, timeout=REQUEST_TIMEOUT, label="Miner", log=logger)
 
 
 def collect_miner_snapshot():
     """Текущий снимок hashrate/difficulty/mempool/fees."""
-    from crypto_analysis.models import MinerData
     from django.db import close_old_connections
 
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    from crypto_analysis.models import MinerData
+
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     fields = {}
 
     hr = _get(f"{BASE}/v1/mining/hashrate/3d")
@@ -59,16 +57,21 @@ def collect_miner_snapshot():
 
     close_old_connections()
     MinerData.objects.update_or_create(timestamp=now, defaults=fields)
-    logger.info("miner snapshot: hashrate=%s difficulty=%s mempool_vb=%s fee=%s",
-                fields.get("hashrate"), fields.get("difficulty"),
-                fields.get("mempool_vbytes"), fields.get("fee_fastest"))
+    logger.info(
+        "miner snapshot: hashrate=%s difficulty=%s mempool_vb=%s fee=%s",
+        fields.get("hashrate"),
+        fields.get("difficulty"),
+        fields.get("mempool_vbytes"),
+        fields.get("fee_fastest"),
+    )
     return fields
 
 
 def backfill_miner():
     """Бэкфилл hashrate/difficulty (daily, история на годы)."""
-    from crypto_analysis.models import MinerData
     from django.db import close_old_connections
+
+    from crypto_analysis.models import MinerData
 
     data = _get(f"{BASE}/v1/mining/hashrate/3y")
     if not data:
@@ -79,8 +82,9 @@ def backfill_miner():
     for d in data.get("difficulty", []):
         ts = d.get("time")
         if ts:
-            day = datetime.fromtimestamp(ts, tz=timezone.utc).replace(
-                hour=0, minute=0, second=0, microsecond=0)
+            day = datetime.fromtimestamp(ts, tz=UTC).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
             diff_by_date[day] = d.get("difficulty")
 
     close_old_connections()
@@ -90,33 +94,30 @@ def backfill_miner():
         ts = h.get("timestamp")
         if not ts:
             continue
-        day = datetime.fromtimestamp(ts, tz=timezone.utc).replace(
-            hour=0, minute=0, second=0, microsecond=0)
+        day = datetime.fromtimestamp(ts, tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         if day in existing:
             continue
-        objs.append(MinerData(
-            timestamp=day,
-            hashrate=h.get("avgHashrate"),
-            difficulty=diff_by_date.get(day),
-        ))
+        objs.append(
+            MinerData(
+                timestamp=day,
+                hashrate=h.get("avgHashrate"),
+                difficulty=diff_by_date.get(day),
+            )
+        )
         existing.add(day)
 
-    if objs:
-        close_old_connections()
-        MinerData.objects.bulk_create(objs, ignore_conflicts=True)
-        logger.info("miner backfill: +%d daily records", len(objs))
-    return len(objs)
+    if not objs:
+        return 0
+    saved = bulk_save_with_fallback(MinerData, objs, log=logger, label="miner backfill")
+    logger.info("miner backfill: +%d daily records", saved)
+    return saved
 
 
 def collect_miner_loop(interval_hours: int = 6):
-    logger.info("Starting miner collector (interval=%dh).", interval_hours)
-    try:
-        backfill_miner()
-    except Exception:
-        logger.exception("Miner backfill error on startup")
-    while True:
-        try:
-            collect_miner_snapshot()
-        except Exception:
-            logger.exception("Miner collection error")
-        time.sleep(interval_hours * 3600)
+    run_collector_loop(
+        collect_miner_snapshot,
+        interval_hours * 3600,
+        name="miner_collector",
+        log=logger,
+        warmup=backfill_miner,
+    )

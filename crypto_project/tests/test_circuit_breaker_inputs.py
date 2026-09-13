@@ -1,4 +1,5 @@
 """Тесты адаптера сбора входов circuit breaker (Фаза 4.1)."""
+
 from datetime import timedelta
 
 import pytest
@@ -18,19 +19,33 @@ PAIR = "BTC/USDT"
 
 def _mk_trade(pnl, exit_dt, currency=PAIR):
     return TradeRecord.objects.create(
-        currency=currency, horizon="24h", direction="LONG",
-        signal_strength="strong", confidence=0.7,
-        entry_price=100.0, entry_time=exit_dt - timedelta(hours=1),
-        exit_price=101.0, exit_time=exit_dt,
-        sl_price=98.0, tp_price=103.0, sl_percent=0.02, tp_percent=0.03,
-        pnl_percent=pnl, exit_reason=("SL" if pnl <= 0 else "TP"),
+        currency=currency,
+        horizon="24h",
+        direction="LONG",
+        signal_strength="strong",
+        confidence=0.7,
+        entry_price=100.0,
+        entry_time=exit_dt - timedelta(hours=1),
+        exit_price=101.0,
+        exit_time=exit_dt,
+        sl_price=98.0,
+        tp_price=103.0,
+        sl_percent=0.02,
+        tp_percent=0.03,
+        pnl_percent=pnl,
+        exit_reason=("SL" if pnl <= 0 else "TP"),
     )
 
 
 def _mk_bar(dt, high, low, close, currency=PAIR):
     return MarketData.objects.create(
-        cryptocurrency=currency, date=dt,
-        open_price=close, high_price=high, low_price=low, close_price=close, volume=1.0,
+        cryptocurrency=currency,
+        date=dt,
+        open_price=close,
+        high_price=high,
+        low_price=low,
+        close_price=close,
+        volume=1.0,
     )
 
 

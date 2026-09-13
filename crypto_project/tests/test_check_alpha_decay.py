@@ -1,4 +1,5 @@
 """Тесты команды check_alpha_decay (Фаза 3.7): PSI/IC drift + персист DriftEvent."""
+
 import io
 
 import numpy as np
@@ -18,15 +19,18 @@ def _write_unified(data_dir, drift=True, n=24 * 60):
     recent = dates >= (dates.max() - pd.Timedelta(days=30))
     feat_drift = (
         np.where(recent, rng.normal(4.0, 1.0, n), rng.normal(0.0, 1.0, n))
-        if drift else rng.normal(0.0, 1.0, n)
+        if drift
+        else rng.normal(0.0, 1.0, n)
     )
-    df = pd.DataFrame({
-        "date": dates,
-        "series": [PAIR] * n,
-        "close_price": 100.0 + rng.normal(0.0, 0.01, n),
-        "feat_drift": feat_drift,
-        "feat_stable": rng.normal(0.0, 1.0, n),
-    })
+    df = pd.DataFrame(
+        {
+            "date": dates,
+            "series": [PAIR] * n,
+            "close_price": 100.0 + rng.normal(0.0, 0.01, n),
+            "feat_drift": feat_drift,
+            "feat_stable": rng.normal(0.0, 1.0, n),
+        }
+    )
     df.to_csv(data_dir / "unified_data_TEST_USDT.csv", index=False)
 
 
@@ -35,22 +39,29 @@ def _write_attempts(path, sign=1, n=60):
     rng = np.random.default_rng(1)
     conf = rng.uniform(0.5, 1.0, n)
     pnl = sign * conf * 2.0 + rng.normal(0.0, 0.1, n)
-    created = pd.date_range(
-        pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=10), periods=n, freq="h"
-    )
-    pd.DataFrame({
-        "currency": [PAIR] * n,
-        "signal": ["LONG"] * n,
-        "outcome": ["TP"] * n,
-        "virtual_pnl": pnl,
-        "confidence": conf,
-        "created_at": created,
-    }).to_csv(path, index=False)
+    created = pd.date_range(pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=10), periods=n, freq="h")
+    pd.DataFrame(
+        {
+            "currency": [PAIR] * n,
+            "signal": ["LONG"] * n,
+            "outcome": ["TP"] * n,
+            "virtual_pnl": pnl,
+            "confidence": conf,
+            "created_at": created,
+        }
+    ).to_csv(path, index=False)
 
 
 def _run(**kw):
-    call_command("check_alpha_decay", "--pairs", PAIR, "--persist",
-                 stdout=io.StringIO(), stderr=io.StringIO(), **kw)
+    call_command(
+        "check_alpha_decay",
+        "--pairs",
+        PAIR,
+        "--persist",
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        **kw,
+    )
 
 
 @pytest.mark.django_db

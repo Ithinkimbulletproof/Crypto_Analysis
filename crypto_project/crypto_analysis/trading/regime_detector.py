@@ -17,71 +17,70 @@
 
 import logging
 from collections import Counter
-from typing import Optional
 
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.trading.strategy_config import (
+    ADX_RANGE_THRESHOLD,
+    ADX_TREND_THRESHOLD,
+    ADX_WINDOW,
+)
+from crypto_analysis.trading.strategy_utils import (
+    compute_adx_series,
+    compute_atr_series,
+    true_range,
+)
+
 logger = logging.getLogger(__name__)
 
-# Пороги для определения режимов
-ADX_TREND_THRESHOLD = 25
-ADX_RANGE_THRESHOLD = 20
-ATR_VOLATILE_MULTIPLIER = 2.0
+# Пороги ADX импортируются из strategy_config — они общие с гридом.
+ATR_VOLATILE_MULTIPLIER = 2.0  # ATR выше стольких средних ATR(30d) → volatile
 BB_WINDOW = 20
+
+# Все режимы, которые может вернуть detect_regimes
+REGIMES = ("volatile", "trending_up", "trending_down", "ranging", "transition")
 
 # CUSUM параметры
 CUSUM_THRESHOLD = 0.03  # 3% кумулятивный сдвиг для срабатывания
-CUSUM_DRIFT = 0.001     # Допустимый дрифт
+CUSUM_DRIFT = 0.001  # Допустимый дрифт
 
 # Параметры детекции смены
-REGIME_WINDOW = 48          # Скользящее окно в часах (свечах)
-REGIME_DOMINANCE = 0.60     # 60% для подтверждения нового режима
-VOL_SHIFT_THRESHOLD = 1.5   # ATR(24h) / ATR(72h) > 1.5 = волатильность выросла
+REGIME_WINDOW = 48  # Скользящее окно в часах (свечах)
+REGIME_DOMINANCE = 0.60  # 60% для подтверждения нового режима
+VOL_SHIFT_THRESHOLD = 1.5  # ATR(24h) / ATR(72h) > 1.5 = волатильность выросла
 
 
-def compute_regime_for_row(
-    adx: float,
-    ema20: float,
-    ema50: float,
-    close: float,
-    atr: float,
-    atr_30d_mean: float,
-    bb_upper: float,
-    bb_lower: float,
-    bb_width_shrinking: bool,
-) -> str:
-    """Определить режим рынка для одной свечи."""
+def normalize_regime_key(regime: str | None) -> str:
+    """Привести имя режима к каноничному виду (нижний регистр, без пробелов).
 
-    # Проверяем высокую волатильность (приоритет)
-    if atr_30d_mean > 0 and atr > ATR_VOLATILE_MULTIPLIER * atr_30d_mean:
-        return "volatile"
-
-    # Трендовые режимы
-    if not np.isnan(adx) and adx >= ADX_TREND_THRESHOLD:
-        if ema20 > ema50 and close > ema20:
-            return "trending_up"
-        elif ema20 < ema50 and close < ema20:
-            return "trending_down"
-
-    # Боковик
-    if not np.isnan(adx) and adx < ADX_RANGE_THRESHOLD:
-        if bb_lower <= close <= bb_upper and bb_width_shrinking:
-            return "ranging"
-
-    # Переходный режим (не подходит ни под одну чёткую категорию)
-    return "transition"
+    Ключи режимов приходят из разных источников (detect_regimes, старые строки
+    CSV, ручные правки), а ищутся в словарях правил. Нормализация должна быть
+    одна и та же при записи ключа и при поиске — иначе правило по режиму
+    молча не находится, и фильтр становится мягче, чем задумано.
+    """
+    return str(regime or "").strip().lower()
 
 
 def detect_regimes(df: pd.DataFrame) -> pd.Series:
     """
     Определить режим рынка для каждой строки DataFrame.
-    
+
+    Правила (проверяются в этом порядке, первый сработавший выигрывает):
+      1. volatile      — ATR > ATR_VOLATILE_MULTIPLIER × ATR(30d)
+      2. trending_up   — ADX >= ADX_TREND_THRESHOLD, EMA20 > EMA50, close > EMA20
+      3. trending_down — ADX >= ADX_TREND_THRESHOLD, EMA20 < EMA50, close < EMA20
+      4. ranging       — ADX < ADX_RANGE_THRESHOLD, close внутри BB, BB сужается
+      5. transition    — всё остальное
+
     Ожидаемые колонки: close_price, high_price, low_price (как минимум).
     Всё остальное рассчитывается внутри.
-    """
-    import ta
 
+    Реализация векторная (np.select): построчный цикл по .iloc убран —
+    функция вызывается в живом цикле мониторинга на многолетней часовой
+    истории. NaN в любом сравнении даёт False, как и в прежней скалярной
+    версии с проверками np.isnan.
+    """
     close = df["close_price"]
     high = df["high_price"]
     low = df["low_price"]
@@ -90,20 +89,10 @@ def detect_regimes(df: pd.DataFrame) -> pd.Series:
     ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
 
-    # ADX
-    try:
-        adx_indicator = ta.trend.ADXIndicator(high, low, close, window=14)
-        adx = adx_indicator.adx()
-    except Exception:
-        adx = pd.Series([np.nan] * len(df), index=df.index)
-
-    # ATR
-    tr = pd.DataFrame({
-        "hl": high - low,
-        "hc": (high - close.shift()).abs(),
-        "lc": (low - close.shift()).abs(),
-    }).max(axis=1)
-    atr = tr.rolling(14, min_periods=1).mean()
+    # ADX и ATR — общие реализации из strategy_utils; окно ADX — именованное
+    # ADX_WINDOW, а не литерал: с ним же сверяются пороги ниже.
+    adx = compute_adx_series(df, window=ADX_WINDOW)
+    atr = compute_atr_series(high, low, close, window=14)
     atr_30d = atr.rolling(30 * 24, min_periods=24).mean()  # 30 дней (часовые свечи)
 
     # Bollinger Bands
@@ -114,22 +103,35 @@ def detect_regimes(df: pd.DataFrame) -> pd.Series:
     bb_width = bb_upper - bb_lower
     bb_width_shrinking = bb_width < bb_width.rolling(10).mean()
 
-    regimes = []
-    for i in range(len(df)):
-        regime = compute_regime_for_row(
-            adx=adx.iloc[i] if i < len(adx) else np.nan,
-            ema20=ema20.iloc[i],
-            ema50=ema50.iloc[i],
-            close=close.iloc[i],
-            atr=atr.iloc[i],
-            atr_30d_mean=atr_30d.iloc[i] if not np.isnan(atr_30d.iloc[i]) else atr.iloc[i],
-            bb_upper=bb_upper.iloc[i] if not np.isnan(bb_upper.iloc[i]) else close.iloc[i] * 1.1,
-            bb_lower=bb_lower.iloc[i] if not np.isnan(bb_lower.iloc[i]) else close.iloc[i] * 0.9,
-            bb_width_shrinking=bool(bb_width_shrinking.iloc[i]) if not np.isnan(bb_width_shrinking.iloc[i]) else False,
-        )
-        regimes.append(regime)
+    # Те же fallback-и, что и в скалярной версии
+    atr_ref = atr_30d.fillna(atr)
+    bb_up = bb_upper.fillna(close * 1.1)
+    bb_lo = bb_lower.fillna(close * 0.9)
+    shrinking = bb_width_shrinking.fillna(False).astype(bool)
 
+    is_volatile = (atr_ref > 0) & (atr > ATR_VOLATILE_MULTIPLIER * atr_ref)
+    trend = adx >= ADX_TREND_THRESHOLD
+    is_up = trend & (ema20 > ema50) & (close > ema20)
+    is_down = trend & (ema20 < ema50) & (close < ema20)
+    is_range = (adx < ADX_RANGE_THRESHOLD) & (bb_lo <= close) & (close <= bb_up) & shrinking
+
+    regimes = np.select(
+        [is_volatile, is_up, is_down, is_range],
+        ["volatile", "trending_up", "trending_down", "ranging"],
+        default="transition",
+    )
     return pd.Series(regimes, index=df.index, name="regime")
+
+
+def _dominant_regime(regimes: pd.Series) -> str:
+    """Доминирующий режим в окне REGIME_WINDOW или "transition"."""
+    recent = regimes.tail(REGIME_WINDOW)
+    if len(recent) == 0:
+        return "transition"
+    most_common_regime, count = Counter(recent).most_common(1)[0]
+    if count / len(recent) >= REGIME_DOMINANCE:
+        return str(most_common_regime)
+    return "transition"
 
 
 def get_current_regime(df: pd.DataFrame) -> str:
@@ -138,22 +140,15 @@ def get_current_regime(df: pd.DataFrame) -> str:
         return "transition"
 
     regimes = detect_regimes(df.tail(REGIME_WINDOW + 50))  # +50 для прогрева индикаторов
-    recent = regimes.tail(REGIME_WINDOW)
-
-    # Доминирующий режим в окне
-    counter = Counter(recent)
-    most_common_regime, count = counter.most_common(1)[0]
-
-    if count / len(recent) >= REGIME_DOMINANCE:
-        return most_common_regime
-
-    return "transition"
+    return _dominant_regime(regimes)
 
 
-def _cusum_test(returns: np.ndarray, threshold: float = CUSUM_THRESHOLD, drift: float = CUSUM_DRIFT) -> dict:
+def _cusum_test(
+    returns: np.ndarray, threshold: float = CUSUM_THRESHOLD, drift: float = CUSUM_DRIFT
+) -> dict:
     """
     CUSUM тест на сдвиг среднего доходности.
-    
+
     Если кумулятивная сумма отклонений от среднего превышает threshold,
     фиксируем сдвиг (изменение рыночного поведения).
     """
@@ -180,9 +175,7 @@ def _cusum_test(returns: np.ndarray, threshold: float = CUSUM_THRESHOLD, drift: 
     }
 
 
-def _volatility_shift_test(
-    atr_recent: np.ndarray, atr_previous: np.ndarray
-) -> dict:
+def _volatility_shift_test(atr_recent: np.ndarray, atr_previous: np.ndarray) -> dict:
     """
     Тест на смену волатильности: ATR последних 24ч vs предыдущих 72ч.
     """
@@ -204,17 +197,17 @@ def _volatility_shift_test(
     }
 
 
-def detect_regime_change(df: pd.DataFrame, previous_regime: Optional[str] = None) -> dict:
+def detect_regime_change(df: pd.DataFrame, previous_regime: str | None = None) -> dict:
     """
     Комплексная детекция смены рыночного режима.
-    
+
     Использует три метода:
     1. Скользящее окно режимов (ADX-based)
     2. CUSUM тест на returns
     3. Тест волатильности (ATR shift)
-    
+
     Если 2 из 3 указывают на изменение — смена подтверждена.
-    
+
     Возвращает:
         {
             "current_regime": str,
@@ -240,16 +233,16 @@ def detect_regime_change(df: pd.DataFrame, previous_regime: Optional[str] = None
         }
 
     close = df["close_price"].values
-    high = df["high_price"].values
-    low = df["low_price"].values
 
-    # 1. Текущий и предыдущий режим через окно
+    # 1. Текущий и предыдущий режим через окно.
+    # Ряд режимов считается ОДИН раз: раньше здесь вызывался ещё и
+    # get_current_regime(df), который пересчитывал detect_regimes на хвосте.
     regimes = detect_regimes(df)
-    current_regime = get_current_regime(df)
+    current_regime = _dominant_regime(regimes)
 
     # Предыдущий режим — по первой половине окна
     half = REGIME_WINDOW // 2
-    prev_window = regimes.iloc[-(REGIME_WINDOW + half):-REGIME_WINDOW]
+    prev_window = regimes.iloc[-(REGIME_WINDOW + half) : -REGIME_WINDOW]
     if len(prev_window) > 0:
         prev_counter = Counter(prev_window)
         detected_previous, _ = prev_counter.most_common(1)[0]
@@ -273,14 +266,13 @@ def detect_regime_change(df: pd.DataFrame, previous_regime: Optional[str] = None
         cusum_changed = False
 
     # 3. Тест волатильности
-    tr = np.maximum(
-        high[1:] - low[1:],
-        np.maximum(
-            np.abs(high[1:] - close[:-1]),
-            np.abs(low[1:] - close[:-1])
-        )
-    )
-    atr_all = pd.Series(tr).rolling(14, min_periods=1).mean().values
+    # True Range — общая формула из strategy_utils (здесь лежала её четвёртая
+    # копия, записанная через np.maximum). ПЕРВЫЙ бар отбрасывается намеренно:
+    # у него нет предыдущего close, и прежняя numpy-версия его не считала.
+    # Поэтому длина ряда и все значения совпадают с ней бит-в-бит, а вместе с
+    # ними — граница `len(atr_all) > 72` и хвостовые срезы ниже.
+    tr = true_range(df["high_price"], df["low_price"], df["close_price"]).to_numpy()[1:]
+    atr_all = pd.Series(tr).rolling(14, min_periods=1).mean().to_numpy()
 
     if len(atr_all) > 72:
         vol_result = _volatility_shift_test(

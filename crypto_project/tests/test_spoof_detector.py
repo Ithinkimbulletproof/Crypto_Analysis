@@ -1,4 +1,5 @@
 """Тесты spoof-детектора (Фаза 5.2) — чистый evaluator поверх WallEvent."""
+
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -12,8 +13,7 @@ from crypto_analysis.trading.spoof_detector import (
 _BASE = datetime(2026, 7, 8, 12, 0, 0)
 
 
-def _wall(side="bid", disappeared=True, filled=False, duration=4.0,
-          size=600_000.0, when=None):
+def _wall(side="bid", disappeared=True, filled=False, duration=4.0, size=600_000.0, when=None):
     spawned = when or _BASE
     return SimpleNamespace(
         side=side,

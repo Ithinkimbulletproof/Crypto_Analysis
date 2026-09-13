@@ -1,4 +1,5 @@
 """Тесты copula tail-dependence (Фаза 4.4) — чистый evaluator."""
+
 import numpy as np
 import pytest
 

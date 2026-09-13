@@ -10,6 +10,7 @@
 Варианты: ON_full (hmm+adx+bb) | OFF_always (none) | HMM_only | ADXBB_only.
 ML-фильтр выключен (signal_pairs=None) во всех.
 """
+
 import os
 from dataclasses import replace
 
@@ -17,11 +18,11 @@ import numpy as np
 import pandas as pd
 from django.core.management.base import BaseCommand
 
-from crypto_analysis.trading.strategy_config import DATA_DIR
-from crypto_analysis.trading.grid_trading import DEFAULT_GRID_PARAMS
-from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
-from crypto_analysis.trading.grid_tuner import build_hmm_state_series, build_adx_series
 from crypto_analysis.ml_models.deflated_sharpe import sharpe_from_returns
+from crypto_analysis.trading.grid_backtest import simulate_grid_on_history
+from crypto_analysis.trading.grid_trading import DEFAULT_GRID_PARAMS
+from crypto_analysis.trading.grid_tuner import build_adx_series, build_hmm_state_series
+from crypto_analysis.trading.strategy_config import DATA_DIR
 
 
 def _max_drawdown(equity: list[float]) -> float:
@@ -53,8 +54,12 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--pairs", type=str, default="BTC_USDT,ETH_USDT,BNB_USDT")
-        parser.add_argument("--slippage-bps", type=float, default=0.0,
-                            help="проскальзывание на сторону в bps (round-trip = 2×)")
+        parser.add_argument(
+            "--slippage-bps",
+            type=float,
+            default=0.0,
+            help="проскальзывание на сторону в bps (round-trip = 2×)",
+        )
 
     def handle(self, *args, **opts):
         pairs = [p.strip() for p in opts["pairs"].split(",") if p.strip()]
@@ -90,7 +95,9 @@ class Command(BaseCommand):
             }
 
             self.stdout.write("")
-            self.stdout.write(f"=== {cur}  ({len(hist)} баров, slippage={opts['slippage_bps']}bps/side) ===")
+            self.stdout.write(
+                f"=== {cur}  ({len(hist)} баров, slippage={opts['slippage_bps']}bps/side) ==="
+            )
             self.stdout.write(
                 f"{'variant':<24} {'net_pnl$':>10} {'tp_gain$':>10} "
                 f"{'stale$':>10} {'trades':>7} {'stale#':>7} {'active':>7} "
@@ -98,8 +105,13 @@ class Command(BaseCommand):
             )
             for name, (pr, sig) in variants.items():
                 res = simulate_grid_on_history(
-                    hist, sig, adx, cur,
-                    signal_pairs=None, collect_trades=False, params=pr,
+                    hist,
+                    sig,
+                    adx,
+                    cur,
+                    signal_pairs=None,
+                    collect_trades=False,
+                    params=pr,
                     slippage_frac=slip,
                 )
                 m = _metrics(res)

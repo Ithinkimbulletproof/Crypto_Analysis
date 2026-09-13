@@ -13,12 +13,13 @@
 Меняешь состав фич без смены таргета — landscape гиперов почти не меняется,
 но snapshot защищает от случайного дрейфа (забыли/сломали блок фич).
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -38,15 +39,38 @@ logger = logging.getLogger(__name__)
 # engineer_features НЕ менялась → freeze-хэш тот же, но реальный модельный вход
 # изменился (ушли _1-дубли), поэтому bump ради СЕГРЕГАЦИИ Optuna-студий:
 # clean-trials не должны смешаться с dup-space trials остановленного перебора.
-FEATURE_FREEZE_VERSION = "2026.07.06"
+# 2026.09.13 — чистка ML-слоя: (1) убран close-only прокси
+# create_multitimeframe_features (rsi_4h/bb_position_4h/ema_cross_4h/
+# volatility_4h + 1d-аналоги) — остался полноценный OHLC-ресемпл
+# create_real_mtf_features; (2) финальное заполнение пропусков переведено с
+# ffill().bfill() на чистый ffill — bfill протягивал будущее назад (утечка);
+# (3) NON_FEATURE_COLUMNS дополнены chunk_id/has_gap/symbol и др., они больше
+# не уезжают в X. Состав и значения фич изменились → новая студия Optuna.
+FEATURE_FREEZE_VERSION = "2026.09.13"
 
 SNAPSHOT_DIR = Path("hyperparams")
 
 # Колонки, не являющиеся признаками (target / служебные / цены-таргеты).
-_NON_FEATURE_COLUMNS = {
-    "date", "target", "series", "news_hour", "chunk_id",
-    "trend_strength", "market_regime",
-    "close_price_1h", "close_price_24h",
+#
+# ЕДИНЫЙ список для всего ML-слоя: train_models, tree_models и bar_sampling_ab
+# раньше дропали каждый свой набор, и в основном обучающем пайплайне в X
+# попадал `chunk_id` — монотонный int64-счётчик отрезков истории, ровно тот
+# «признак эпохи», против которого написан nonstationary_features.
+NON_FEATURE_COLUMNS = {
+    "date",
+    "target",
+    "series",
+    "symbol",
+    "cryptocurrency",
+    "news_hour",
+    "chunk_id",
+    "has_gap",
+    "time_since_last_bar_minutes",
+    "trend_strength",
+    "target_trend_strength_norm",
+    "market_regime",
+    "close_price_1h",
+    "close_price_24h",
 }
 
 
@@ -67,7 +91,7 @@ def reference_feature_columns(rows: int = 24 * 90) -> list[str]:
 
     sample = build_audit_sample(n=rows)
     out = FeatureEngineer().engineer_features(sample.copy())
-    return sorted(c for c in out.columns if c not in _NON_FEATURE_COLUMNS)
+    return sorted(c for c in out.columns if c not in NON_FEATURE_COLUMNS)
 
 
 def schema_hash(columns) -> str:
@@ -79,19 +103,19 @@ def snapshot_path(version: str = FEATURE_FREEZE_VERSION) -> Path:
     return SNAPSHOT_DIR / f"features_snapshot_{version}.json"
 
 
-def save_feature_snapshot(version: str = FEATURE_FREEZE_VERSION,
-                          rows: int = 24 * 90) -> dict:
+def save_feature_snapshot(version: str = FEATURE_FREEZE_VERSION, rows: int = 24 * 90) -> dict:
     cols = reference_feature_columns(rows=rows)
     snap = {
         "version": version,
         "hash": schema_hash(cols),
         "n_features": len(cols),
         "columns": cols,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
     }
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     snapshot_path(version).write_text(
-        json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8",
+        json.dumps(snap, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
     logger.info("Feature snapshot сохранён: %s (%d фич)", snapshot_path(version), len(cols))
     return snap
@@ -104,9 +128,9 @@ def load_feature_snapshot(version: str = FEATURE_FREEZE_VERSION) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def assert_feature_freeze(version: str = FEATURE_FREEZE_VERSION,
-                          autocreate: bool = True,
-                          rows: int = 24 * 90) -> dict:
+def assert_feature_freeze(
+    version: str = FEATURE_FREEZE_VERSION, autocreate: bool = True, rows: int = 24 * 90
+) -> dict:
     """Проверяет, что текущая схема фич совпадает со snapshot версии.
 
     autocreate=True: если snapshot отсутствует — создаёт его (первый запуск freeze).

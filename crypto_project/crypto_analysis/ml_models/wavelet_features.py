@@ -23,13 +23,16 @@ Chunk-aware: разложение считается отдельно внутр
 Зависимость: PyWavelets (``pywt``). При отсутствии библиотеки модуль делает
 no-op (backward-compat), пишет один warning.
 """
+
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +49,14 @@ DEFAULT_LEVEL = 3
 DEFAULT_WINDOW = 64
 
 WAVELET_FEATURE_COLUMNS = (
-    "wav_lf_ratio",          # доля энергии тренда (low-freq, approx)
-    "wav_hf_ratio",          # доля энергии шума (high-freq, D1)
-    "wav_energy_d2_ratio",   # mid-scale band 2
-    "wav_energy_d3_ratio",   # mid-scale band 3
-    "wav_entropy",           # нормализованная вейвлет-энтропия (0..1)
-    "wav_trend_dev",         # (логцена − денойзенный тренд) / тренд
-    "wav_trend_regime",      # флаг: энергия сконцентрирована в тренде
-    "wav_noise_regime",      # флаг: доминирует high-freq шум
+    "wav_lf_ratio",  # доля энергии тренда (low-freq, approx)
+    "wav_hf_ratio",  # доля энергии шума (high-freq, D1)
+    "wav_energy_d2_ratio",  # mid-scale band 2
+    "wav_energy_d3_ratio",  # mid-scale band 3
+    "wav_entropy",  # нормализованная вейвлет-энтропия (0..1)
+    "wav_trend_dev",  # (логцена − денойзенный тренд) / тренд
+    "wav_trend_regime",  # флаг: энергия сконцентрирована в тренде
+    "wav_noise_regime",  # флаг: доминирует high-freq шум
 )
 
 
@@ -91,9 +94,9 @@ def _edge_wavelet_stats(
             continue
         cA = coeffs[0]
         details = coeffs[1:]  # [cD_L, ..., cD_1]
-        e_a = float(np.sum(cA ** 2))
+        e_a = float(np.sum(cA**2))
         # details идут от грубого (D_L) к тонкому (D_1)
-        e_details = [float(np.sum(d ** 2)) for d in details]
+        e_details = [float(np.sum(d**2)) for d in details]
         e_details_fine_first = list(reversed(e_details))  # [D1, D2, D3, ...]
         total = e_a + sum(e_details) + 1e-12
 
@@ -105,12 +108,9 @@ def _edge_wavelet_stats(
         d2_ratio = d2 / total
         d3_ratio = d3 / total
 
-        bands = np.array([e_a] + e_details, dtype="float64") / total
+        bands = np.array([e_a, *e_details], dtype="float64") / total
         bands = bands[bands > 0]
-        if bands.size > 1:
-            ent = float(-np.sum(bands * np.log(bands)) / np.log(bands.size))
-        else:
-            ent = 0.0
+        ent = float(-np.sum(bands * np.log(bands)) / np.log(bands.size)) if bands.size > 1 else 0.0
 
         # Денойзенный тренд = реконструкция только по approx-коэффициентам.
         try:
@@ -149,26 +149,24 @@ def add_wavelet_features(
     if price_col not in df.columns:
         return df.copy()
     if not _PYWT_AVAILABLE:
-        logger.warning(
-            "PyWavelets не установлен — wavelet-фичи (Фаза 3.5.2) пропущены"
-        )
+        logger.warning("PyWavelets не установлен — wavelet-фичи (Фаза 3.5.2) пропущены")
         return df.copy()
 
     out = df.copy()
     for c in WAVELET_FEATURE_COLUMNS:
         out[c] = np.nan
 
-    logp = np.log(out[price_col].clip(lower=1e-12).astype("float64"))
+    logp = np.log(out[price_col].clip(lower=_EPS).astype("float64"))
 
-    group_cols: list[str] = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     stat_cols = [
-        "wav_lf_ratio", "wav_hf_ratio", "wav_energy_d2_ratio",
-        "wav_energy_d3_ratio", "wav_entropy", "wav_trend_dev",
+        "wav_lf_ratio",
+        "wav_hf_ratio",
+        "wav_energy_d2_ratio",
+        "wav_energy_d3_ratio",
+        "wav_entropy",
+        "wav_trend_dev",
     ]
 
     def _apply(idx: pd.Index) -> None:
@@ -177,11 +175,7 @@ def add_wavelet_features(
         for j, col in enumerate(stat_cols):
             out.loc[idx, col] = stats[:, j]
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
     out["wav_trend_regime"] = (out["wav_lf_ratio"] > trend_threshold).astype(float)
     out["wav_noise_regime"] = (out["wav_hf_ratio"] > noise_threshold).astype(float)

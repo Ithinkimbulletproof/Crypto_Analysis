@@ -22,14 +22,14 @@ latent data leak и одновременно источник мусорных �
 * Таймзоны не меняются — на входе ожидается UTC-aware DatetimeIndex / Series
   (unified_dataframe его уже локализует).
 """
+
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import timedelta
-from typing import Iterable, Optional, Union
 
 import numpy as np
 import pandas as pd
-
 
 # Значения по умолчанию подобраны под 1h-бар unified_dataframe.
 # - > 90 мин между barами = точно "дыра" (коллектор пропустил больше часа).
@@ -38,7 +38,7 @@ DEFAULT_GAP_THRESHOLD = timedelta(minutes=90)
 DEFAULT_CHUNK_THRESHOLD = timedelta(hours=4)
 
 
-TimeDeltaLike = Union[timedelta, pd.Timedelta, str]
+TimeDeltaLike = timedelta | pd.Timedelta | str
 
 
 def _to_timedelta(value: TimeDeltaLike) -> pd.Timedelta:
@@ -49,13 +49,24 @@ def _to_timedelta(value: TimeDeltaLike) -> pd.Timedelta:
     return pd.Timedelta(value)
 
 
-def _ensure_datetime_series(series: pd.Series) -> pd.Series:
-    """Привести серию к tz-aware UTC datetime, не меняя индекс."""
+def ensure_utc_series(series: pd.Series) -> pd.Series:
+    """Привести серию к tz-aware UTC datetime, не меняя индекс.
+
+    Единственное правило локализации времени в ``preprocess``: наивная
+    datetime-колонка считается уже записанной в UTC и просто локализуется,
+    не-datetime разбирается с ``utc=True`` (мусор → NaT). Раньше эти три
+    строки были скопированы в четыре модуля, и часть копий падала на
+    не-datetime колонке вместо того, чтобы её разобрать.
+    """
     if not pd.api.types.is_datetime64_any_dtype(series):
         series = pd.to_datetime(series, utc=True, errors="coerce")
     elif getattr(series.dt, "tz", None) is None:
         series = series.dt.tz_localize("UTC")
     return series
+
+
+#: Прежнее внутреннее имя — оставлено, чтобы не трогать вызовы ниже по файлу.
+_ensure_datetime_series = ensure_utc_series
 
 
 def detect_time_gaps(
@@ -74,11 +85,9 @@ def detect_time_gaps(
 
     ts = _ensure_datetime_series(timestamps)
     threshold_td = _to_timedelta(threshold)
-    deltas = ts.diff()
-    gaps = deltas > threshold_td
+    gaps = ts.diff() > threshold_td
     # diff() для первого элемента = NaT → False, но явно зафиксируем.
-    gaps = gaps.fillna(False).astype(bool)
-    return gaps
+    return gaps.fillna(False).astype(bool)
 
 
 def assign_chunk_ids(
@@ -101,14 +110,13 @@ def assign_chunk_ids(
         return pd.Series([], dtype=np.int64, index=timestamps.index)
 
     gaps = detect_time_gaps(timestamps, gap_threshold)
-    chunk_ids = gaps.cumsum().astype(np.int64)
-    return chunk_ids
+    return gaps.cumsum().astype(np.int64)
 
 
 def annotate_time_structure(
     df: pd.DataFrame,
     time_col: str = "date",
-    group_col: Optional[str] = "series",
+    group_col: str | None = "series",
     gap_threshold: TimeDeltaLike = DEFAULT_GAP_THRESHOLD,
     chunk_threshold: TimeDeltaLike = DEFAULT_CHUNK_THRESHOLD,
     inplace: bool = False,
@@ -154,21 +162,11 @@ def annotate_time_structure(
     out["time_since_last_bar_minutes"] = delta
 
     gap_td = _to_timedelta(gap_threshold)
-    out["has_gap"] = (
-        out.groupby(group_col)[time_col]
-        .diff()
-        .gt(gap_td)
-        .fillna(False)
-        .astype(bool)
-    )
+    out["has_gap"] = out.groupby(group_col)[time_col].diff().gt(gap_td).fillna(False).astype(bool)
 
     chunk_td = _to_timedelta(chunk_threshold)
     chunk_break = (
-        out.groupby(group_col)[time_col]
-        .diff()
-        .gt(chunk_td)
-        .fillna(False)
-        .astype(np.int64)
+        out.groupby(group_col)[time_col].diff().gt(chunk_td).fillna(False).astype(np.int64)
     )
     # Внутри каждой группы ID стартует с 0 и инкрементируется на chunk_break.
     out["chunk_id"] = chunk_break.groupby(out[group_col]).cumsum().astype(np.int64)
@@ -181,7 +179,7 @@ def rolling_by_chunk(
     window: int,
     agg: str = "mean",
     chunk_col: str = "chunk_id",
-    group_col: Optional[str] = "series",
+    group_col: str | None = "series",
     min_periods: int = 1,
 ) -> pd.Series:
     """
@@ -207,25 +205,15 @@ def rolling_by_chunk(
     grouped = df.groupby(keys, sort=False)[value_col]
 
     if agg == "mean":
-        result = grouped.transform(
-            lambda s: s.rolling(window, min_periods=min_periods).mean()
-        )
+        result = grouped.transform(lambda s: s.rolling(window, min_periods=min_periods).mean())
     elif agg == "sum":
-        result = grouped.transform(
-            lambda s: s.rolling(window, min_periods=min_periods).sum()
-        )
+        result = grouped.transform(lambda s: s.rolling(window, min_periods=min_periods).sum())
     elif agg == "std":
-        result = grouped.transform(
-            lambda s: s.rolling(window, min_periods=min_periods).std()
-        )
+        result = grouped.transform(lambda s: s.rolling(window, min_periods=min_periods).std())
     elif agg == "max":
-        result = grouped.transform(
-            lambda s: s.rolling(window, min_periods=min_periods).max()
-        )
+        result = grouped.transform(lambda s: s.rolling(window, min_periods=min_periods).max())
     elif agg == "min":
-        result = grouped.transform(
-            lambda s: s.rolling(window, min_periods=min_periods).min()
-        )
+        result = grouped.transform(lambda s: s.rolling(window, min_periods=min_periods).min())
     else:
         raise ValueError(f"agg={agg!r} не поддерживается (mean/sum/std/max/min)")
 
@@ -237,7 +225,7 @@ def forward_fill_with_max_gap(
     value_cols: Iterable[str],
     time_col: str = "date",
     max_gap: TimeDeltaLike = timedelta(days=2),
-    group_col: Optional[str] = None,
+    group_col: str | None = None,
 ) -> pd.DataFrame:
     """
     Forward-fill для медленно обновляющихся источников (sentiment, macro,
@@ -279,9 +267,7 @@ def forward_fill_with_max_gap(
         return group
 
     if group_col and group_col in out.columns:
-        parts = [
-            _fill_group(g) for _, g in out.groupby(group_col, sort=False)
-        ]
+        parts = [_fill_group(g) for _, g in out.groupby(group_col, sort=False)]
         out = pd.concat(parts).sort_index()
     else:
         out = _fill_group(out)
@@ -290,11 +276,11 @@ def forward_fill_with_max_gap(
 
 
 __all__ = [
-    "DEFAULT_GAP_THRESHOLD",
     "DEFAULT_CHUNK_THRESHOLD",
-    "detect_time_gaps",
-    "assign_chunk_ids",
+    "DEFAULT_GAP_THRESHOLD",
     "annotate_time_structure",
-    "rolling_by_chunk",
+    "assign_chunk_ids",
+    "detect_time_gaps",
     "forward_fill_with_max_gap",
+    "rolling_by_chunk",
 ]

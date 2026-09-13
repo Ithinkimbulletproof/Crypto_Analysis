@@ -1,5 +1,5 @@
 """
-Phase 3.2 — Multi-Horizon (4h + 24h + 7d) + Cross-Horizon Consensus.
+Multi-Horizon (4h + 24h + 7d) + Cross-Horizon Consensus.
 
 Покрываем:
 
@@ -10,18 +10,19 @@ Phase 3.2 — Multi-Horizon (4h + 24h + 7d) + Cross-Horizon Consensus.
 * HorizonConsensus: anchor / never-against-7d / 4h-alone-needs-very_strong /
   4h+24h strong sufficient / consensus boost / no-anchor skip
 """
+
 from __future__ import annotations
 
 import pytest
 
 from crypto_analysis.trading import strategy_config as cfg
 from crypto_analysis.trading.horizon_consensus import (
-    HorizonConsensus,
-    HorizonSignal,
+    CONSENSUS_BOOST,
+    HOLD,
     LONG,
     SHORT,
-    HOLD,
-    CONSENSUS_BOOST,
+    HorizonConsensus,
+    HorizonSignal,
 )
 
 
@@ -89,80 +90,96 @@ class TestHorizonConsensus:
         self.engine = HorizonConsensus()
 
     def test_all_agree_long_boost(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(LONG, "strong"),
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(LONG, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(LONG, "strong"),
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(LONG, "very_strong"),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.side == LONG
         assert res.consensus_score == 3
         assert res.confidence_multiplier == pytest.approx(CONSENSUS_BOOST)
 
     def test_all_agree_short_boost(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(SHORT, "strong"),
-            "24h": HorizonSignal(SHORT, "strong"),
-            "7d": HorizonSignal(SHORT, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(SHORT, "strong"),
+                "24h": HorizonSignal(SHORT, "strong"),
+                "7d": HorizonSignal(SHORT, "very_strong"),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.side == SHORT
         assert res.consensus_score == 3
 
     def test_against_7d_skips(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(LONG, "very_strong"),
-            "24h": HorizonSignal(HOLD),
-            "7d": HorizonSignal(SHORT, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(LONG, "very_strong"),
+                "24h": HorizonSignal(HOLD),
+                "7d": HorizonSignal(SHORT, "very_strong"),
+            }
+        )
         assert res.decision == "SKIP"
         assert "7d" in res.reason
 
     def test_4h_alone_weak_skips(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(LONG, "strong"),
-            "24h": HorizonSignal(HOLD),
-            "7d": HorizonSignal(HOLD),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(LONG, "strong"),
+                "24h": HorizonSignal(HOLD),
+                "7d": HorizonSignal(HOLD),
+            }
+        )
         assert res.decision == "SKIP"
         assert "4h" in res.reason
 
     def test_4h_alone_very_strong_trades(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(LONG, "very_strong"),
-            "24h": HorizonSignal(HOLD),
-            "7d": HorizonSignal(HOLD),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(LONG, "very_strong"),
+                "24h": HorizonSignal(HOLD),
+                "7d": HorizonSignal(HOLD),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.consensus_score == 1
         assert res.confidence_multiplier == pytest.approx(1.0)
 
     def test_4h_plus_24h_strong_sufficient(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(LONG, "strong"),
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(HOLD),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(LONG, "strong"),
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(HOLD),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.consensus_score == 2
         assert res.confidence_multiplier == pytest.approx(1.0)
 
     def test_24h_only_trades(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(HOLD),
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(HOLD),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(HOLD),
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(HOLD),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.side == LONG
         assert res.consensus_score == 1
 
     def test_no_anchor_skips(self):
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(HOLD),
-            "24h": HorizonSignal(HOLD),
-            "7d": HorizonSignal(HOLD),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(HOLD),
+                "24h": HorizonSignal(HOLD),
+                "7d": HorizonSignal(HOLD),
+            }
+        )
         assert res.decision == "SKIP"
         assert res.side == HOLD
 
@@ -170,37 +187,45 @@ class TestHorizonConsensus:
         assert self.engine.evaluate({}).decision == "SKIP"
 
     def test_7d_agrees_not_against(self):
-        res = self.engine.evaluate({
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(LONG, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(LONG, "very_strong"),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.consensus_score == 2
 
     def test_anchor_prefers_24h(self):
         # 24h LONG — якорь; 4h SHORT не делает кандидата SHORT
-        res = self.engine.evaluate({
-            "4h": HorizonSignal(SHORT, "strong"),
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(LONG, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": HorizonSignal(SHORT, "strong"),
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(LONG, "very_strong"),
+            }
+        )
         assert res.side == LONG
         assert res.decision == "TRADE"
         assert res.consensus_score == 2
 
     def test_lowercase_side_normalized(self):
-        res = self.engine.evaluate({
-            "24h": HorizonSignal("long", "strong"),
-            "7d": HorizonSignal("long", "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "24h": HorizonSignal("long", "strong"),
+                "7d": HorizonSignal("long", "very_strong"),
+            }
+        )
         assert res.side == LONG
         assert res.decision == "TRADE"
 
     def test_none_signal_ignored(self):
-        res = self.engine.evaluate({
-            "4h": None,
-            "24h": HorizonSignal(LONG, "strong"),
-            "7d": HorizonSignal(LONG, "very_strong"),
-        })
+        res = self.engine.evaluate(
+            {
+                "4h": None,
+                "24h": HorizonSignal(LONG, "strong"),
+                "7d": HorizonSignal(LONG, "very_strong"),
+            }
+        )
         assert res.decision == "TRADE"
         assert res.consensus_score == 2

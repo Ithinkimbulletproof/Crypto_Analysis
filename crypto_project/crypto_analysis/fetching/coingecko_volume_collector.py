@@ -24,85 +24,56 @@ Rate limit CoinGecko public ≈ 30 req/min. Для 21 пары:
 
 API-ключ НЕ требуется (public endpoints).
 """
+
 from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 
-import requests
+from crypto_analysis.fetching._http import build_session, get_json
+from crypto_analysis.fetching.coin_registry import CG_ID_BY_PAIR
 
 logger = logging.getLogger("coingecko_volume_collector")
 
 REQUEST_TIMEOUT = 20
 REQUEST_PAUSE = 6.5
 COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+# CoinGecko free tier на 429 требует долгой паузы: 60 с × номер попытки.
+RATE_LIMIT_BACKOFF_SEC = 60
 
 BACKFILL_DAYS = 90
 BACKFILL_THRESHOLD_ROWS_PER_SYMBOL = 60
 
+_SESSION = build_session()
 
-SYMBOL_TO_CG_ID: dict[str, str] = {
-    "BTC/USDT":  "bitcoin",
-    "ETH/USDT":  "ethereum",
-    "TON/USDT":  "the-open-network",
-    "JUP/USDT":  "jupiter-exchange-solana",
-    "BNB/USDT":  "binancecoin",
-    "SOL/USDT":  "solana",
-    "NEAR/USDT": "near",
-    "DOGE/USDT": "dogecoin",
-    "SUI/USDT":  "sui",
-    "APT/USDT":  "aptos",
-    "AVAX/USDT": "avalanche-2",
-    "TIA/USDT":  "celestia",
-    "SEI/USDT":  "sei-network",
-    "XRP/USDT":  "ripple",
-    "ADA/USDT":  "cardano",
-    "DOT/USDT":  "polkadot",
-    "LINK/USDT": "chainlink",
-    "INJ/USDT":  "injective-protocol",
-    "RUNE/USDT": "thorchain",
-    "ATOM/USDT": "cosmos",
-    "UNI/USDT":  "uniswap",
-}
+# 'BTC/USDT' → CoinGecko id: единый справочник монет (coin_registry).
+SYMBOL_TO_CG_ID: dict[str, str] = CG_ID_BY_PAIR
 
 
 def _get_json(url: str, params: dict | None = None, max_retries: int = 3) -> dict | list | None:
     """
     Robust GET с ретраями при 429 (rate-limit) и сетевых ошибках.
-    На 429 ждём exponential backoff (60 / 120 / 240s) и ПОВТОРЯЕМ запрос,
-    а не возвращаем None — иначе теряем пару полностью при всплеске RL.
+    На 429 ждём backoff 60/120/180 с и ПОВТОРЯЕМ запрос, а не возвращаем None —
+    иначе теряем пару полностью при всплеске rate limit.
     """
-    for attempt in range(1, max_retries + 1):
-        try:
-            resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            if resp.status_code == 429:
-                backoff = 60 * attempt
-                logger.warning(
-                    "CoinGecko 429 on %s (attempt %d/%d), sleeping %ds",
-                    url, attempt, max_retries, backoff,
-                )
-                time.sleep(backoff)
-                continue
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.RequestException as e:
-            logger.warning(
-                "GET %s failed (attempt %d/%d): %s",
-                url, attempt, max_retries, e,
-            )
-            time.sleep(5 * attempt)
-        except Exception as e:
-            logger.warning("GET %s unexpected error: %s", url, e)
-            return None
-    logger.error("GET %s: all %d retries exhausted", url, max_retries)
-    return None
+    return get_json(
+        url,
+        session=_SESSION,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=max_retries,
+        rate_limit_backoff=RATE_LIMIT_BACKOFF_SEC,
+        label="CoinGecko volume",
+        log=logger,
+    )
 
 
 def _resolve_pairs(pairs: list[str] | None = None) -> list[tuple[str, str]]:
     """[(symbol, cg_id), ...] only those mapped."""
     if pairs is None:
         from django.conf import settings
+
         pairs = list(getattr(settings, "CRYPTOPAIRS", []))
     out: list[tuple[str, str]] = []
     missing: list[str] = []
@@ -172,12 +143,12 @@ def fetch_coin_tickers(cg_id: str, max_pages: int = 3) -> dict:
         wash_ratio = raw / adj
 
     return {
-        "volume_raw_usd":      raw if raw > 0 else None,
+        "volume_raw_usd": raw if raw > 0 else None,
         "volume_adjusted_usd": adj if adj > 0 else None,
-        "wash_ratio":          wash_ratio,
+        "wash_ratio": wash_ratio,
         "anomaly_exchange_count": anom,
-        "stale_exchange_count":   stale,
-        "n_tickers":              n_tickers,
+        "stale_exchange_count": stale,
+        "n_tickers": n_tickers,
     }
 
 
@@ -209,7 +180,7 @@ def fetch_markets_snapshot(cg_ids: list[str]) -> dict[str, dict]:
             if not cg:
                 continue
             result[cg] = {
-                "price":      row.get("current_price"),
+                "price": row.get("current_price"),
                 "market_cap": row.get("market_cap"),
                 "total_volume": row.get("total_volume"),
             }
@@ -218,14 +189,15 @@ def fetch_markets_snapshot(cg_ids: list[str]) -> dict[str, dict]:
 
 def collect_live_snapshot(pairs: list[str] | None = None) -> int:
     """Один live-цикл: для каждой пары пишем сегодняшний срез."""
-    from crypto_analysis.models import CoinGeckoAdjustedVolume
     from django.db import close_old_connections
+
+    from crypto_analysis.models import CoinGeckoAdjustedVolume
 
     resolved = _resolve_pairs(pairs)
     if not resolved:
         return 0
 
-    today_utc = datetime.now(timezone.utc).date()
+    today_utc = datetime.now(UTC).date()
 
     markets = fetch_markets_snapshot([cg for _, cg in resolved])
 
@@ -241,24 +213,27 @@ def collect_live_snapshot(pairs: list[str] | None = None) -> int:
 
         mk = markets.get(cg_id, {})
         defaults = {
-            "cg_id":                  cg_id,
-            "volume_raw_usd":         agg["volume_raw_usd"],
-            "volume_adjusted_usd":    agg["volume_adjusted_usd"],
-            "wash_ratio":             agg["wash_ratio"],
-            "price_usd":              mk.get("price"),
-            "market_cap_usd":         mk.get("market_cap"),
+            "cg_id": cg_id,
+            "volume_raw_usd": agg["volume_raw_usd"],
+            "volume_adjusted_usd": agg["volume_adjusted_usd"],
+            "wash_ratio": agg["wash_ratio"],
+            "price_usd": mk.get("price"),
+            "market_cap_usd": mk.get("market_cap"),
             "anomaly_exchange_count": agg["anomaly_exchange_count"],
-            "stale_exchange_count":   agg["stale_exchange_count"],
+            "stale_exchange_count": agg["stale_exchange_count"],
         }
         CoinGeckoAdjustedVolume.objects.update_or_create(
-            symbol=symbol, date=today_utc, defaults=defaults,
+            symbol=symbol,
+            date=today_utc,
+            defaults=defaults,
         )
         written += 1
         if agg["wash_ratio"] is not None and agg["wash_ratio"] > 2.0:
             logger.info(
                 "%s wash_ratio=%.2f (raw=$%.0fM adj=$%.0fM anomaly=%d)",
-                symbol, agg["wash_ratio"],
-                (agg["volume_raw_usd"]      or 0) / 1e6,
+                symbol,
+                agg["wash_ratio"],
+                (agg["volume_raw_usd"] or 0) / 1e6,
                 (agg["volume_adjusted_usd"] or 0) / 1e6,
                 agg["anomaly_exchange_count"],
             )
@@ -273,8 +248,9 @@ def backfill_history(pairs: list[str] | None = None, days: int = BACKFILL_DAYS) 
     /coins/{id}/market_chart. Adjusted=NULL для истории (CoinGecko не
     публикует его задним числом). Идемпотентен: update_or_create.
     """
-    from crypto_analysis.models import CoinGeckoAdjustedVolume
     from django.db import close_old_connections
+
+    from crypto_analysis.models import CoinGeckoAdjustedVolume
 
     resolved = _resolve_pairs(pairs)
     if not resolved:
@@ -295,49 +271,31 @@ def backfill_history(pairs: list[str] | None = None, days: int = BACKFILL_DAYS) 
         if not data:
             continue
 
-        prices  = {int(ts / 1000): v for ts, v in (data.get("prices")        or [])}
-        caps    = {int(ts / 1000): v for ts, v in (data.get("market_caps")   or [])}
+        prices = {int(ts / 1000): v for ts, v in (data.get("prices") or [])}
+        caps = {int(ts / 1000): v for ts, v in (data.get("market_caps") or [])}
         volumes = {int(ts / 1000): v for ts, v in (data.get("total_volumes") or [])}
 
         close_old_connections()
 
         for ts_sec, vol in volumes.items():
-            day = datetime.fromtimestamp(ts_sec, tz=timezone.utc).date()
+            day = datetime.fromtimestamp(ts_sec, tz=UTC).date()
             defaults = {
-                "cg_id":                  cg_id,
-                "volume_raw_usd":         vol,
-                "volume_adjusted_usd":    None,
-                "wash_ratio":             None,
-                "price_usd":              prices.get(ts_sec),
-                "market_cap_usd":         caps.get(ts_sec),
+                "cg_id": cg_id,
+                "volume_raw_usd": vol,
+                "volume_adjusted_usd": None,
+                "wash_ratio": None,
+                "price_usd": prices.get(ts_sec),
+                "market_cap_usd": caps.get(ts_sec),
                 "anomaly_exchange_count": None,
-                "stale_exchange_count":   None,
+                "stale_exchange_count": None,
             }
-            obj, created = CoinGeckoAdjustedVolume.objects.update_or_create(
-                symbol=symbol, date=day, defaults=defaults,
+            _obj, created = CoinGeckoAdjustedVolume.objects.update_or_create(
+                symbol=symbol,
+                date=day,
+                defaults=defaults,
             )
             if created:
                 total_written += 1
 
     logger.info("Backfill total created: %d rows", total_written)
     return total_written
-
-
-def collect_volume_loop(interval_hours: int = 6, backfill_on_start: bool = True):
-    logger.info(
-        "CoinGecko volume loop started (interval=%dh, pairs=%d)",
-        interval_hours, len(SYMBOL_TO_CG_ID),
-    )
-    if backfill_on_start:
-        try:
-            backfill_history()
-        except Exception:
-            logger.exception("Backfill on startup failed (continuing loop)")
-
-    sleep_sec = max(interval_hours, 1) * 3600
-    while True:
-        try:
-            collect_live_snapshot()
-        except Exception:
-            logger.exception("Live snapshot cycle error")
-        time.sleep(sleep_sec)

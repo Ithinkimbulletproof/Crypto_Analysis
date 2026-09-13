@@ -20,6 +20,7 @@
 
 Зависимости — только numpy/pandas (никаких внешних библиотек).
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,16 +28,18 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import apply_per_group, group_cols
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_WINDOW = 24  # 1 день при 1h-барах
 
 SIGNATURE_FEATURE_COLUMNS = (
-    "sig_total_return",        # level-1: суммарный лог-возврат за окно
-    "sig_levy_price_time",     # площадь Леви (время, цена) → выпуклость пути
-    "sig_levy_price_volume",   # площадь Леви (цена, объём) → lead-lag vol↔price
-    "sig_path_length",         # полная вариация нормированного пути (активность)
-    "sig_curvature_sign",      # sign(levy_price_time): ускорение вверх / вниз
+    "sig_total_return",  # level-1: суммарный лог-возврат за окно
+    "sig_levy_price_time",  # площадь Леви (время, цена) → выпуклость пути
+    "sig_levy_price_volume",  # площадь Леви (цена, объём) → lead-lag vol↔price
+    "sig_path_length",  # полная вариация нормированного пути (активность)
+    "sig_curvature_sign",  # sign(levy_price_time): ускорение вверх / вниз
 )
 
 
@@ -133,32 +136,26 @@ def add_signature_features(
     else:
         vol = pd.Series(0.0, index=out.index)
 
-    group_cols: list[str] = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
 
     base_cols = [
-        "sig_total_return", "sig_levy_price_time",
-        "sig_levy_price_volume", "sig_path_length",
+        "sig_total_return",
+        "sig_levy_price_time",
+        "sig_levy_price_volume",
+        "sig_path_length",
     ]
 
     def _apply(idx: pd.Index) -> None:
         sigs = _edge_signatures(
-            logp.loc[idx].to_numpy(), vol.loc[idx].to_numpy(), window,
+            logp.loc[idx].to_numpy(),
+            vol.loc[idx].to_numpy(),
+            window,
         )
         for j, col in enumerate(base_cols):
             out.loc[idx, col] = sigs[:, j]
 
-    if group_cols:
-        for _, g in out.groupby(group_cols, sort=False, dropna=False):
-            _apply(g.index)
-    else:
-        _apply(out.index)
+    apply_per_group(out, gcols, _apply)
 
-    out["sig_curvature_sign"] = np.sign(
-        out["sig_levy_price_time"].fillna(0.0)
-    )
+    out["sig_curvature_sign"] = np.sign(out["sig_levy_price_time"].fillna(0.0))
 
     return out

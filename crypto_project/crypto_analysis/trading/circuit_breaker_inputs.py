@@ -9,6 +9,7 @@ CB пропускается. Порогов/действий тут НЕТ (эт
 cascade_risk — passthrough: `liq_cascade_risk_score` считается внутри
 `engineer_features` (не standalone), поэтому его передаёт live-путь; иначе None.
 """
+
 from __future__ import annotations
 
 import logging
@@ -19,13 +20,14 @@ from django.utils import timezone
 
 from crypto_analysis.models import MarketData, TradeRecord
 from crypto_analysis.trading.circuit_breaker import CircuitBreakerInputs
+from crypto_analysis.trading.strategy_config import ATR_WINDOW
+from crypto_analysis.trading.strategy_utils import compute_atr_series
 from crypto_analysis.trading.trade_journal import get_rolling_stats
 
 logger = logging.getLogger(__name__)
 
 VOL_RECENT_BARS = 24
 VOL_PREVIOUS_BARS = 72
-ATR_WINDOW = 14
 
 
 def daily_pnl_pct(currency: str | None = None) -> float | None:
@@ -64,15 +66,14 @@ def vol_ratio(currency: str) -> float | None:
         return None
     rows.reverse()
     df = pd.DataFrame(rows)
-    tr = pd.concat(
-        [
-            df["high_price"] - df["low_price"],
-            (df["high_price"] - df["close_price"].shift()).abs(),
-            (df["low_price"] - df["close_price"].shift()).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    atr = tr.rolling(ATR_WINDOW, min_periods=1).mean().to_numpy()
+    # ATR — общая SMA-реализация торгового контура (здесь лежала её копия:
+    # тот же True Range и то же rolling(min_periods=1).mean()).
+    atr = compute_atr_series(
+        df["high_price"],
+        df["low_price"],
+        df["close_price"],
+        window=ATR_WINDOW,
+    ).to_numpy()
     recent = atr[-VOL_RECENT_BARS:]
     previous = atr[-total:-VOL_RECENT_BARS]
     if len(previous) == 0:

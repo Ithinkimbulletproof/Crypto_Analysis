@@ -9,15 +9,14 @@
   - Profit Factor (20 сделок):            вес 0.10
   - Точность прогнозов vs реальность:     вес 0.10
 
-Пороги алертов:
-  < 0.3  — OK, система работает
-  0.3-0.5 — Предупреждение
-  0.5-0.7 — Серьёзное, рекомендуется переобучение, уменьшить позицию
-  > 0.7  — Критическое, остановить торговлю
+Пороги алертов (имена констант совпадают с фактическим маппингом):
+  < WARNING_AT  (0.3)          — alert_level="ok", система работает
+  >= WARNING_AT (0.3)          — alert_level="warning"
+  >= CRITICAL_AT (0.5)         — alert_level="critical": переобучение + меньше позиция
+  >= STOP_AT (0.7)             — alert_level="stopped": торговля останавливается
 """
 
 import logging
-from datetime import timedelta
 
 import numpy as np
 from django.utils import timezone
@@ -25,13 +24,13 @@ from django.utils import timezone
 from crypto_analysis.models import (
     ModelHealth,
     PerformanceSnapshot,
-    TradeRecord,
 )
+from crypto_analysis.trading.strategy_config import HORIZONS
 from crypto_analysis.trading.trade_journal import (
-    get_rolling_stats,
+    compute_model_version,
     get_period_stats,
     get_recent_trades,
-    _compute_model_version,
+    get_rolling_stats,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,10 +45,12 @@ WEIGHTS = {
     "confidence_accuracy": 0.10,
 }
 
-# Пороги алертов
-THRESHOLD_OK = 0.3
-THRESHOLD_WARNING = 0.5
-THRESHOLD_CRITICAL = 0.7
+# Пороги алертов: имя = уровень, который начинается с этого значения.
+# (Раньше константы назывались THRESHOLD_OK/WARNING/CRITICAL и использовались
+#  со сдвигом на ступень: THRESHOLD_CRITICAL на деле означал полную остановку.)
+WARNING_AT = 0.3  # >= — alert_level "warning"
+CRITICAL_AT = 0.5  # >= — alert_level "critical" (переобучение, меньше позиция)
+STOP_AT = 0.7  # >= — alert_level "stopped" (торговля остановлена)
 
 # Размер скользящего окна для метрик
 ROLLING_WINDOW = 20
@@ -156,11 +157,13 @@ def compute_degradation_score(
     Вычислить degradation_score только по сделкам текущей версии модели.
     После переобучения старые сделки не учитываются — деградация считается по новым.
     """
-    current_version = _compute_model_version(currency, horizon)
+    current_version = compute_model_version(currency, horizon)
 
     stats = get_rolling_stats(currency, last_n=ROLLING_WINDOW, model_version=current_version)
     stats_7d = get_period_stats(currency, days=7, model_version=current_version)
-    recent_trades = get_recent_trades(currency=currency, last_n=ROLLING_WINDOW, model_version=current_version)
+    recent_trades = get_recent_trades(
+        currency=currency, last_n=ROLLING_WINDOW, model_version=current_version
+    )
 
     # Нет сделок по текущей модели (только что переобучили или ещё не торговали) — считаем ок
     if not recent_trades or (stats.get("count") or 0) == 0:
@@ -190,7 +193,10 @@ def compute_degradation_score(
     wr_dropped = False
     if stats["win_rate"] is not None:
         stats_30d = get_period_stats(currency, days=30, model_version=current_version)
-        if stats_30d.get("win_rate") is not None and stats["win_rate"] < stats_30d["win_rate"] - 0.10:
+        if (
+            stats_30d.get("win_rate") is not None
+            and stats["win_rate"] < stats_30d["win_rate"] - 0.10
+        ):
             wr_dropped = True
     regime_score = _score_regime_change(regime_changed, wr_dropped)
 
@@ -211,19 +217,19 @@ def compute_degradation_score(
     degradation_score = max(0.0, min(1.0, degradation_score))
 
     # --- Определяем alert level ---
-    if degradation_score >= THRESHOLD_CRITICAL:
+    if degradation_score >= STOP_AT:
         alert_level = "stopped"
-    elif degradation_score >= THRESHOLD_WARNING:
+    elif degradation_score >= CRITICAL_AT:
         alert_level = "critical"
-    elif degradation_score >= THRESHOLD_OK:
+    elif degradation_score >= WARNING_AT:
         alert_level = "warning"
     else:
         alert_level = "ok"
 
     # --- Рекомендации ---
-    retrain_recommended = degradation_score >= THRESHOLD_WARNING
-    reduce_position = degradation_score >= THRESHOLD_WARNING
-    stop_trading = degradation_score >= THRESHOLD_CRITICAL
+    retrain_recommended = degradation_score >= CRITICAL_AT
+    reduce_position = degradation_score >= CRITICAL_AT
+    stop_trading = degradation_score >= STOP_AT
 
     retrain_reasons = []
     if wr_score > 0.7:
@@ -300,9 +306,10 @@ def save_performance_snapshot(currency: str, regime: str | None = None) -> Perfo
     stats_30d = get_period_stats(currency, days=30)
     rolling = get_rolling_stats(currency, last_n=ROLLING_WINDOW)
 
-    # Degradation score (только 24h — 1h убран из системы)
+    # Degradation score по всем активным горизонтам (HORIZONS зависит от
+    # MULTI_HORIZON_ENABLED: по умолчанию это один 24h).
     deg_scores = []
-    for horizon in ["24h"]:
+    for horizon in HORIZONS:
         result = compute_degradation_score(currency, horizon)
         deg_scores.append(result["degradation_score"])
     avg_deg = np.mean(deg_scores) if deg_scores else 0
@@ -347,11 +354,11 @@ def check_all_models(
 ) -> list[dict]:
     """
     Проверить здоровье всех моделей. Вызывается периодически.
-    
+
     Args:
         currencies: Список валют для проверки
         regime_changes: dict {currency: bool} — сменился ли режим
-    
+
     Returns:
         Список результатов с алертами
     """
@@ -361,17 +368,19 @@ def check_all_models(
     alerts = []
 
     for currency in currencies:
-        for horizon in ["24h"]:  # только 24h (1h убран из системы)
+        for horizon in HORIZONS:
             regime_changed = regime_changes.get(currency, False)
             result = compute_degradation_score(currency, horizon, regime_changed)
             save_health_snapshot(currency, horizon, result)
 
             if result["alert_level"] != "ok":
-                alerts.append({
-                    "currency": currency,
-                    "horizon": horizon,
-                    **result,
-                })
+                alerts.append(
+                    {
+                        "currency": currency,
+                        "horizon": horizon,
+                        **result,
+                    }
+                )
 
         # Сохраняем общий snapshot
         save_performance_snapshot(currency)

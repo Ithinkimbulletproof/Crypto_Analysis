@@ -23,12 +23,13 @@ watchdog), плюс любая `manage.py`-команда добавляет е�
 ``dictConfig`` в каждом процессе — любая тяжёлая/падающая зависимость здесь
 сломала бы логирование всему проекту.
 """
+
 from __future__ import annotations
 
 import logging.handlers
 import os
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -83,14 +84,17 @@ def process_log_name(argv=None) -> str:
 
     argv = list(sys.argv if argv is None else argv)
     try:
-        if len(argv) >= 2 and Path(argv[0]).name in ("manage.py", "manage"):
+        entry = Path(argv[0]) if (argv and argv[0]) else None
+        if entry is not None and len(argv) >= 2 and entry.name in ("manage.py", "manage"):
             name = (argv[1] or "").strip()
             if name and not name.startswith("-"):
                 return name.replace("/", "_").replace("\\", "_")
-    except Exception:
-        pass
+        stem = entry.stem if entry is not None else "app"
+    except (OSError, TypeError, ValueError):
+        # argv[0] — не путь (embedded-запуск, экзотические аргументы).
+        # Логирование важнее точного имени файла: откатываемся на "app".
+        return "app"
 
-    stem = Path(argv[0]).stem if (argv and argv[0]) else "app"
     if stem in ("manage", ""):
         return "app"
     return stem.replace("/", "_").replace("\\", "_")
@@ -105,7 +109,7 @@ def scan_logs(log_dir, tail_bytes: int = 262_144) -> list[dict]:
     ничего не пишет. Используется командой ``logs_status``.
     """
     rows: list[dict] = []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     log_dir = Path(log_dir)
     if not log_dir.exists():
         return rows
@@ -130,18 +134,23 @@ def scan_logs(log_dir, tail_bytes: int = 262_144) -> list[dict]:
             pass
 
         lines = [ln for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
-        errors = sum(1 for ln in lines if (" ERROR " in ln or " CRITICAL " in ln
-                                            or ln.startswith(("ERROR", "CRITICAL"))))
+        errors = sum(
+            1
+            for ln in lines
+            if (" ERROR " in ln or " CRITICAL " in ln or ln.startswith(("ERROR", "CRITICAL")))
+        )
         warnings = sum(1 for ln in lines if (" WARNING " in ln or ln.startswith("WARNING")))
         last = lines[-1] if lines else ""
 
-        mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
-        rows.append({
-            "name": p.name,
-            "size_mb": st.st_size / (1024 * 1024),
-            "age_min": max(0.0, (now - mtime).total_seconds() / 60.0),
-            "errors": errors,
-            "warnings": warnings,
-            "last": last,
-        })
+        mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+        rows.append(
+            {
+                "name": p.name,
+                "size_mb": st.st_size / (1024 * 1024),
+                "age_min": max(0.0, (now - mtime).total_seconds() / 60.0),
+                "errors": errors,
+                "warnings": warnings,
+                "last": last,
+            }
+        )
     return rows

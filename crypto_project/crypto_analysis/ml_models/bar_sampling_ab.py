@@ -20,18 +20,23 @@ Phase 3.0.C — A/B harness для сравнения схем сэмплиро�
   human-readable markdown), что облегчает unit-тесты структуры
   отчёта без запуска реального обучения.
 """
+
 from __future__ import annotations
 
 import dataclasses
 import json
 import logging
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Protocol
+from typing import Protocol
 
 import numpy as np
 import pandas as pd
+
+from crypto_analysis.ml_models.barrier_sim import build_sim_params, compute_atr, simulate_trade
+from crypto_analysis.ml_models.feature_freeze import NON_FEATURE_COLUMNS
 
 logger = logging.getLogger(__name__)
 
@@ -40,30 +45,33 @@ logger = logging.getLogger(__name__)
 # Result types
 # ──────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class BranchResult:
     """Метрики одной ветки (time / time_fracdiff / dollar)."""
+
     branch: str
     currency: str
     n_bars: int
     n_features: int
-    f1_weighted: Optional[float] = None
-    accuracy: Optional[float] = None
-    information_coefficient: Optional[float] = None
-    sharpe_oos: Optional[float] = None
-    cscv_overfit_probability: Optional[float] = None
-    gate_passed: Optional[bool] = None
+    f1_weighted: float | None = None
+    accuracy: float | None = None
+    information_coefficient: float | None = None
+    sharpe_oos: float | None = None
+    cscv_overfit_probability: float | None = None
+    gate_passed: bool | None = None
     elapsed_sec: float = 0.0
-    error: Optional[str] = None
+    error: str | None = None
 
 
 @dataclass
 class PairComparison:
     """Сравнение всех веток для одной валютной пары."""
+
     currency: str
     branches: list[BranchResult] = field(default_factory=list)
-    winner: Optional[str] = None
-    winner_reason: Optional[str] = None
+    winner: str | None = None
+    winner_reason: str | None = None
 
     def pick_winner(self, primary: str = "f1_weighted") -> None:
         """
@@ -88,8 +96,7 @@ class PairComparison:
         best = candidates[0]
         self.winner = best.branch
         self.winner_reason = (
-            f"{primary}={getattr(best, primary):.4f} "
-            f"(cscv={best.cscv_overfit_probability})"
+            f"{primary}={getattr(best, primary):.4f} (cscv={best.cscv_overfit_probability})"
         )
 
 
@@ -97,11 +104,13 @@ class PairComparison:
 # Protocols / factories — позволяют тестам передавать mocks
 # ──────────────────────────────────────────────────────────────────────
 
+
 class FeaturePipeline(Protocol):
     """
     Должен принимать сырой OHLCV-DataFrame (колонки close_price/...)
     и вернуть (X_features, y_target) DataFrame/Series для обучения.
     """
+
     def __call__(
         self,
         df: pd.DataFrame,
@@ -112,6 +121,7 @@ class FeaturePipeline(Protocol):
 
 class WfTrainer(Protocol):
     """Запускает walk-forward и возвращает dict с метриками."""
+
     def __call__(
         self,
         X: pd.DataFrame,
@@ -124,6 +134,7 @@ class WfTrainer(Protocol):
 # ──────────────────────────────────────────────────────────────────────
 # Branch evaluator
 # ──────────────────────────────────────────────────────────────────────
+
 
 def evaluate_branch(
     branch: str,
@@ -140,28 +151,36 @@ def evaluate_branch(
     ломал весь сравнительный прогон.
     """
     import time as _time
+
     start = _time.time()
 
     if bars_df is None or bars_df.empty:
         return BranchResult(
-            branch=branch, currency=currency,
-            n_bars=0, n_features=0, error="empty bars_df",
+            branch=branch,
+            currency=currency,
+            n_bars=0,
+            n_features=0,
+            error="empty bars_df",
         )
 
     try:
         X, y = feature_pipeline(bars_df, with_fracdiff=with_fracdiff)
     except Exception as exc:
         return BranchResult(
-            branch=branch, currency=currency,
-            n_bars=len(bars_df), n_features=0,
+            branch=branch,
+            currency=currency,
+            n_bars=len(bars_df),
+            n_features=0,
             error=f"feature_pipeline failed: {exc}",
             elapsed_sec=round(_time.time() - start, 2),
         )
 
     if X is None or len(X) == 0:
         return BranchResult(
-            branch=branch, currency=currency,
-            n_bars=len(bars_df), n_features=0,
+            branch=branch,
+            currency=currency,
+            n_bars=len(bars_df),
+            n_features=0,
             error="feature_pipeline produced empty X",
             elapsed_sec=round(_time.time() - start, 2),
         )
@@ -170,8 +189,10 @@ def evaluate_branch(
         metrics = wf_trainer(X, y, currency=currency, horizon=horizon)
     except Exception as exc:
         return BranchResult(
-            branch=branch, currency=currency,
-            n_bars=len(bars_df), n_features=X.shape[1],
+            branch=branch,
+            currency=currency,
+            n_bars=len(bars_df),
+            n_features=X.shape[1],
             error=f"wf_trainer failed: {exc}",
             elapsed_sec=round(_time.time() - start, 2),
         )
@@ -192,7 +213,7 @@ def evaluate_branch(
     )
 
 
-def _safe_float(x) -> Optional[float]:
+def _safe_float(x) -> float | None:
     if x is None:
         return None
     try:
@@ -207,6 +228,7 @@ def _safe_float(x) -> Optional[float]:
 # ──────────────────────────────────────────────────────────────────────
 # Comparison orchestrator
 # ──────────────────────────────────────────────────────────────────────
+
 
 def run_ab_comparison(
     currencies: Iterable[str],
@@ -238,13 +260,18 @@ def run_ab_comparison(
             try:
                 bars = bars_loader(currency, branch)
             except Exception as exc:
-                comp.branches.append(BranchResult(
-                    branch=branch, currency=currency, n_bars=0, n_features=0,
-                    error=f"bars_loader failed: {exc}",
-                ))
+                comp.branches.append(
+                    BranchResult(
+                        branch=branch,
+                        currency=currency,
+                        n_bars=0,
+                        n_features=0,
+                        error=f"bars_loader failed: {exc}",
+                    )
+                )
                 continue
 
-            with_fd = (branch == "time_fracdiff")
+            with_fd = branch == "time_fracdiff"
             result = evaluate_branch(
                 branch=branch,
                 currency=currency,
@@ -266,35 +293,38 @@ def run_ab_comparison(
 # Report formatters
 # ──────────────────────────────────────────────────────────────────────
 
+
 def to_json_payload(
     results: list[PairComparison],
-    extras: Optional[dict] = None,
+    extras: dict | None = None,
 ) -> dict:
     payload = {
-        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        "generated_at": datetime.now(tz=UTC).isoformat(),
         "phase": "3.0.C",
         "pairs": [],
     }
     if extras:
         payload["extras"] = extras
     for comp in results:
-        payload["pairs"].append({
-            "currency": comp.currency,
-            "winner": comp.winner,
-            "winner_reason": comp.winner_reason,
-            "branches": [dataclasses.asdict(b) for b in comp.branches],
-        })
+        payload["pairs"].append(
+            {
+                "currency": comp.currency,
+                "winner": comp.winner,
+                "winner_reason": comp.winner_reason,
+                "branches": [dataclasses.asdict(b) for b in comp.branches],
+            }
+        )
     return payload
 
 
 def to_markdown(
     results: list[PairComparison],
-    extras: Optional[dict] = None,
+    extras: dict | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append("# Phase 3.0 — Bar Sampling A/B Comparison Report")
     lines.append("")
-    lines.append(f"Generated: {datetime.now(tz=timezone.utc).isoformat()}")
+    lines.append(f"Generated: {datetime.now(tz=UTC).isoformat()}")
     if extras:
         lines.append("")
         lines.append("**Extras:**")
@@ -313,20 +343,20 @@ def to_markdown(
             "Elapsed (s) | Error |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---|")
-        for b in comp.branches:
-            lines.append(
-                f"| {b.branch} | {b.n_bars} | {b.n_features} | "
-                f"{_fmt(b.f1_weighted)} | {_fmt(b.accuracy)} | "
-                f"{_fmt(b.information_coefficient)} | {_fmt(b.sharpe_oos)} | "
-                f"{_fmt(b.cscv_overfit_probability)} | "
-                f"{'✅' if b.gate_passed else ('❌' if b.gate_passed is False else '—')} | "
-                f"{b.elapsed_sec} | {b.error or ''} |"
-            )
+        lines.extend(
+            f"| {b.branch} | {b.n_bars} | {b.n_features} | "
+            f"{_fmt(b.f1_weighted)} | {_fmt(b.accuracy)} | "
+            f"{_fmt(b.information_coefficient)} | {_fmt(b.sharpe_oos)} | "
+            f"{_fmt(b.cscv_overfit_probability)} | "
+            f"{'✅' if b.gate_passed else ('❌' if b.gate_passed is False else '—')} | "
+            f"{b.elapsed_sec} | {b.error or ''} |"
+            for b in comp.branches
+        )
         lines.append("")
     return "\n".join(lines)
 
 
-def _fmt(v: Optional[float]) -> str:
+def _fmt(v: float | None) -> str:
     if v is None:
         return "—"
     return f"{v:.4f}"
@@ -335,8 +365,8 @@ def _fmt(v: Optional[float]) -> str:
 def save_report(
     results: list[PairComparison],
     output_dir: str | Path,
-    filename_stem: Optional[str] = None,
-    extras: Optional[dict] = None,
+    filename_stem: str | None = None,
+    extras: dict | None = None,
 ) -> tuple[Path, Path]:
     """
     Сохранить JSON + markdown в ``output_dir``. Возвращает пути к обоим
@@ -345,9 +375,7 @@ def save_report(
     p = Path(output_dir)
     p.mkdir(parents=True, exist_ok=True)
     if filename_stem is None:
-        filename_stem = "bar_sampling_ab_" + datetime.now(tz=timezone.utc).strftime(
-            "%Y%m%d_%H%M%S"
-        )
+        filename_stem = "bar_sampling_ab_" + datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
     json_path = p / f"{filename_stem}.json"
     md_path = p / f"{filename_stem}.md"
     payload = to_json_payload(results, extras=extras)
@@ -360,6 +388,7 @@ def save_report(
 # Default production pipeline & trainer
 # ──────────────────────────────────────────────────────────────────────
 
+
 def default_feature_pipeline(
     df: pd.DataFrame,
     *,
@@ -371,15 +400,16 @@ def default_feature_pipeline(
 
     1. Прогоняет ``FeatureEngineer.engineer_features`` с/без
        ENABLE_FRACTIONAL_DIFF (override через env).
-    2. Строит path-aware target тем же способом, что и
-       walk_forward_backtest._prepare_data:
-       LONG если path PnL >= +fee, SHORT если <= -fee, иначе FLAT.
+    2. Строит path-aware target той же барьерной симуляцией
+       (``barrier_sim.simulate_trade``), что и обучение: LONG если длинная
+       сделка прибыльнее, SHORT если короткая, иначе FLAT.
 
     На выходе:
         X — DataFrame только с numeric features
         y — Series int64 ∈ {0, 1, 2} (SHORT/HOLD/LONG)
     """
     import os as _os
+
     from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 
     prev = _os.environ.get("ENABLE_FRACTIONAL_DIFF")
@@ -395,13 +425,10 @@ def default_feature_pipeline(
 
     y = _build_target(df_fe, horizon=horizon)
 
-    drop_cols = {
-        "target", "cryptocurrency", "series", "symbol", "date",
-        "news_hour", "chunk_id", "has_gap",
-    }
     feature_cols = [
-        c for c in df_fe.columns
-        if c not in drop_cols and pd.api.types.is_numeric_dtype(df_fe[c])
+        c
+        for c in df_fe.columns
+        if c not in NON_FEATURE_COLUMNS and pd.api.types.is_numeric_dtype(df_fe[c])
     ]
     X = df_fe[feature_cols].copy()
 
@@ -411,69 +438,30 @@ def default_feature_pipeline(
 
 
 def _build_target(df: pd.DataFrame, horizon: str = "24h") -> pd.Series:
-    """
-    Простая path-aware label: за следующие N баров после i ищем
-    первый барьер. LONG=2, FLAT=1, SHORT=0.
-    """
-    from crypto_analysis.trading.strategy_config import (
-        ADAPTIVE_SL_MULTIPLIERS, ADAPTIVE_TP_MULTIPLIERS,
-        ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX,
-        ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX,
-        MAX_HOLDING_PERIODS, DEFAULT_SLIPPAGE, TAKER_FEE,
-    )
-    max_hold = MAX_HOLDING_PERIODS.get(horizon, 36)
-    sl_mult = ADAPTIVE_SL_MULTIPLIERS.get("very_strong", 3.0)
-    tp_mult = ADAPTIVE_TP_MULTIPLIERS.get("very_strong", 2.0)
-    fee_rt = TAKER_FEE * 2 + DEFAULT_SLIPPAGE * 2
+    """Path-aware метки ТОЙ ЖЕ барьерной симуляцией, что и обучение.
 
+    Раньше здесь жила упрощённая копия: первый достигнутый барьер, без
+    трейлинга, и SL/TP-мультипликаторы брались из плоских legacy
+    ``ADAPTIVE_*_MULTIPLIERS`` вместо per-horizon резолверов. То есть A/B
+    сравнивал схемы сэмплирования баров по ТРЕТЬЕМУ, более старому таргету, и
+    его выводы формально не переносились на продакшн-модель.
+    """
+    p = build_sim_params(horizon)
     close = df["close_price"].to_numpy(dtype=np.float64)
     high = df["high_price"].to_numpy(dtype=np.float64)
     low = df["low_price"].to_numpy(dtype=np.float64)
+    atr = compute_atr(high, low, close)
     n = close.shape[0]
-
-    # ATR(14) simple
-    high_low = np.abs(high - low)
-    high_close = np.empty(n); high_close[0] = high_low[0]
-    low_close = np.empty(n); low_close[0] = high_low[0]
-    high_close[1:] = np.abs(high[1:] - close[:-1])
-    low_close[1:] = np.abs(low[1:] - close[:-1])
-    tr = np.maximum(high_low, np.maximum(high_close, low_close))
-    atr = pd.Series(tr).rolling(14, min_periods=1).mean().to_numpy()
 
     y = np.full(n, np.nan)
     for i in range(n - 1):
         if close[i] <= 0 or atr[i] <= 0 or np.isnan(atr[i]):
             continue
-        sl_pct = float(np.clip(atr[i] * sl_mult / close[i],
-                               ADAPTIVE_SL_MIN, ADAPTIVE_SL_MAX))
-        tp_pct = float(np.clip(atr[i] * tp_mult / close[i],
-                               ADAPTIVE_TP_MIN, ADAPTIVE_TP_MAX))
-        end = min(i + max_hold, n)
-        # LONG: TP first → LONG; SL first → not LONG
-        sl_l = close[i] * (1 - sl_pct)
-        tp_l = close[i] * (1 + tp_pct)
-        sl_s = close[i] * (1 + sl_pct)
-        tp_s = close[i] * (1 - tp_pct)
-
-        long_result = 1
-        short_result = 1
-        for j in range(i + 1, end):
-            if low[j] <= sl_l:
-                long_result = 0; break
-            if high[j] >= tp_l:
-                long_result = 2 if (tp_pct - fee_rt) > 0 else 1
-                break
-        for j in range(i + 1, end):
-            if high[j] >= sl_s:
-                short_result = 0; break
-            if low[j] <= tp_s:
-                short_result = 2 if (tp_pct - fee_rt) > 0 else 1
-                break
-
-        # Combine: prefer winning side; ties → FLAT
-        if long_result == 2 and short_result != 2:
+        pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p)
+        pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p)
+        if pnl_long > 0 and pnl_long >= pnl_short:
             y[i] = 2
-        elif short_result == 2 and long_result != 2:
+        elif pnl_short > 0 and pnl_short > pnl_long:
             y[i] = 0
         else:
             y[i] = 1
@@ -483,10 +471,10 @@ def _build_target(df: pd.DataFrame, horizon: str = "24h") -> pd.Series:
 __all__ = [
     "BranchResult",
     "PairComparison",
+    "default_feature_pipeline",
     "evaluate_branch",
     "run_ab_comparison",
+    "save_report",
     "to_json_payload",
     "to_markdown",
-    "save_report",
-    "default_feature_pipeline",
 ]

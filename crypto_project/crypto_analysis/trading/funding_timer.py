@@ -5,7 +5,7 @@ Phase 2.3 — Funding Cycle Alignment (AVOIDANCE-only).
 8h funding cutoff на Bybit (00:00 / 08:00 / 16:00 UTC) И funding на
 нашей стороне невыгодный — откладываем вход до +1 мин после cutoff.
 
-🚫 НЕ делаем (явно запрещено при VIP 0):
+НЕ делаем (явно запрещено при VIP 0):
   * сбор funding payment (capture/farm/collect)
   * вход за -5 мин ради захвата платежа
   * задержку закрытия ради funding
@@ -30,31 +30,31 @@ Phase 2.3 — Funding Cycle Alignment (AVOIDANCE-only).
         # отложить вход до resume_at
         ...
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
-from typing import Optional, Tuple
+from datetime import UTC, datetime, time, timedelta
 
 from crypto_analysis.trading.strategy_config import (
     FUNDING_AVOIDANCE_RESUME_DELAY_MIN,
     FUNDING_AVOIDANCE_WINDOW_MIN,
+    FUNDING_INTERVAL_HOURS,
 )
 
-UTC = timezone.utc
-
-DEFAULT_CUTOFFS_UTC: tuple[time, ...] = (
-    time(0, 0),
-    time(8, 0),
-    time(16, 0),
+# Cutoff-и выводятся из интервала начисления funding, а не перечисляются:
+# при FUNDING_INTERVAL_HOURS = 8 это 00:00 / 08:00 / 16:00 UTC.
+DEFAULT_CUTOFFS_UTC: tuple[time, ...] = tuple(
+    time(hour, 0) for hour in range(0, 24, FUNDING_INTERVAL_HOURS)
 )
 
 
 @dataclass(frozen=True)
 class FundingDelayDecision:
     """Подробный результат для логирования / тестов."""
+
     should_delay: bool
-    resume_at: Optional[datetime]
+    resume_at: datetime | None
     next_cutoff: datetime
     minutes_to_cutoff: float
     unfavorable: bool
@@ -77,19 +77,15 @@ class FundingCycleManager:
 
     def __init__(
         self,
-        avoid_window_min: Optional[int] = None,
-        resume_delay_min: Optional[int] = None,
-        cutoffs_utc: Optional[tuple[time, ...]] = None,
+        avoid_window_min: int | None = None,
+        resume_delay_min: int | None = None,
+        cutoffs_utc: tuple[time, ...] | None = None,
     ) -> None:
         self.avoid_window_min = (
-            avoid_window_min
-            if avoid_window_min is not None
-            else self.AVOID_WINDOW_MIN
+            avoid_window_min if avoid_window_min is not None else self.AVOID_WINDOW_MIN
         )
         self.resume_delay_min = (
-            resume_delay_min
-            if resume_delay_min is not None
-            else self.RESUME_DELAY_MIN
+            resume_delay_min if resume_delay_min is not None else self.RESUME_DELAY_MIN
         )
         if cutoffs_utc is None:
             self.cutoffs_utc = self.CUTOFFS_UTC
@@ -123,7 +119,8 @@ class FundingCycleManager:
         # все сегодняшние cutoffs прошли — берём первый завтра
         first_cut = self.cutoffs_utc[0]
         return today.replace(
-            hour=first_cut.hour, minute=first_cut.minute,
+            hour=first_cut.hour,
+            minute=first_cut.minute,
         ) + timedelta(days=1)
 
     def should_delay_entry(
@@ -131,7 +128,7 @@ class FundingCycleManager:
         now_utc: datetime,
         predicted_funding: float,
         side: str,
-    ) -> Tuple[bool, Optional[datetime]]:
+    ) -> tuple[bool, datetime | None]:
         """
         Returns (should_delay, resume_at).
 
@@ -195,14 +192,9 @@ class FundingCycleManager:
                 reason="predicted_funding is NaN — no avoidance applied",
             )
 
-        unfavorable = (
-            (side_norm == "LONG" and fr > 0.0)
-            or (side_norm == "SHORT" and fr < 0.0)
-        )
+        unfavorable = (side_norm == "LONG" and fr > 0.0) or (side_norm == "SHORT" and fr < 0.0)
 
-        in_window = (
-            0 <= minutes_to_cut <= self.avoid_window_min
-        )
+        in_window = 0 <= minutes_to_cut <= self.avoid_window_min
 
         if not in_window:
             return FundingDelayDecision(
@@ -212,13 +204,13 @@ class FundingCycleManager:
                 minutes_to_cutoff=minutes_to_cut,
                 unfavorable=unfavorable,
                 reason=f"out of avoid window ({minutes_to_cut:.1f} min > "
-                       f"{self.avoid_window_min} min)",
+                f"{self.avoid_window_min} min)",
             )
 
         if not unfavorable:
             # Сигнал в окне, но funding не наш проигрыш — НЕ задерживаем.
-            # ❌ Заходить специально ради захвата платежа здесь
-            #    запрещено (см. FUNDING_FARMING_ENABLED).
+            # Заходить специально ради захвата платежа здесь
+            # запрещено (см. FUNDING_FARMING_ENABLED).
             return FundingDelayDecision(
                 should_delay=False,
                 resume_at=None,
@@ -226,8 +218,7 @@ class FundingCycleManager:
                 minutes_to_cutoff=minutes_to_cut,
                 unfavorable=False,
                 reason=(
-                    "in window but funding favorable — entering immediately "
-                    "(no farming allowed)"
+                    "in window but funding favorable — entering immediately (no farming allowed)"
                 ),
             )
 

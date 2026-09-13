@@ -7,7 +7,7 @@ Data Aggregator Integration (Фаза 2.1).
     * LiquidationData /
       BinanceLiquidationData — перпы, long/short/velocity/volume
     * TakerBuySellData     — taker buy/sell ratio (1h bars Binance)
-    * SentimentData (all)  — lunarcrush / news / reddit / twitter + fear_greed
+    * SentimentData (all)  — fear_greed / cg_trending / finbert (см. коллекторы)
     * NewsHeadline         — news_count_1h per symbol
     * CrossAssetData       — btc_dominance / eth_btc_ratio / us10y_yield / etc
     * OnchainData          — btc_hashrate / etf_flows / stable_supply / …
@@ -30,15 +30,21 @@ IndicatorData + DerivativesData + Fear & Greed + CoinGeckoAdjustedVolume
 * Функция ``add_integrated_features`` идемпотентна: повторный вызов на
   том же DF не ломает выдачу (merge с пустой таблицей → no-op).
 """
+
 from __future__ import annotations
 
 import logging
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 import numpy as np
 import pandas as pd
 
-from crypto_analysis.preprocess.dataset_stitching import annotate_time_structure
+from crypto_analysis.preprocess._queries import filter_as_of
+from crypto_analysis.preprocess.dataset_stitching import (
+    annotate_time_structure,
+    ensure_utc_series,
+)
+from crypto_analysis.symbols import from_base, to_base, to_series
 
 log = logging.getLogger(__name__)
 
@@ -55,37 +61,43 @@ log = logging.getLogger(__name__)
 # Все pull-функции конвертируют в единый формат "BTC/USDT", чтобы merge_asof
 # c by='series' работал out-of-the-box.
 
-def _perp_to_series(perp_symbol: str) -> Optional[str]:
-    """``"BTCUSDT"`` → ``"BTC/USDT"``. Если не заканчивается на USDT — None."""
-    if not isinstance(perp_symbol, str):
-        return None
-    s = perp_symbol.upper().strip()
-    for suffix in ("USDT", "USDC", "USD"):
-        if s.endswith(suffix) and len(s) > len(suffix):
-            return f"{s[:-len(suffix)]}/{suffix}"
-    return None
+
+def _perp_to_series(perp_symbol: object) -> str | None:
+    """``"BTCUSDT"`` → ``"BTC/USDT"``. Неразборчивый символ — ``None``.
+
+    Тонкая обёртка над общей :func:`crypto_analysis.symbols.to_series` в
+    строгом режиме; имя оставлено — его импортируют тесты.
+    """
+    return to_series(perp_symbol, strict=True)
 
 
-def _base_to_series(base: str, quote: str = "USDT") -> str:
-    return f"{base.upper()}/{quote}"
+def _base_to_series(base: object, quote: str = "USDT") -> str:
+    """``"btc"`` → ``"BTC/USDT"``. Алиас :func:`crypto_analysis.symbols.from_base`."""
+    return from_base(base, quote)
 
 
-def _series_to_base(series: str) -> Optional[str]:
-    """``"BTC/USDT"`` → ``"BTC"``."""
+def _series_to_base(series: object) -> str | None:
+    """``"BTC/USDT"`` → ``"BTC"``; строка без ``"/"`` — ``None``.
+
+    Общий :func:`crypto_analysis.symbols.to_base` намеренно мягче (вернул бы
+    ``"BTCUSDT"`` целиком), а здесь нужен именно строгий вариант: результат
+    уходит в фильтр по BASE-символам, и склеенный тикер, принятый за BASE,
+    молча выбрал бы пустое подмножество. Поэтому разделитель проверяем на
+    стороне вызова, как и предписывает контракт модуля.
+    """
     if not isinstance(series, str) or "/" not in series:
         return None
-    return series.split("/", 1)[0].upper()
+    return to_base(series)
 
 
 # ───────────────────────────────────────────────────────────────
 # Pull helpers
 # ───────────────────────────────────────────────────────────────
 
-def _filter_as_of(qs, as_of_date, field="timestamp"):
-    if as_of_date is None:
-        return qs
-    ts = pd.to_datetime(as_of_date, unit="s", utc=True)
-    return qs.filter(**{f"{field}__lte": ts})
+
+#: Обрезка истории моментом as_of_date — общее правило (``_queries``).
+#: Имя оставлено: на него завязаны все двенадцать pull-функций ниже.
+_filter_as_of = filter_as_of
 
 
 def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
@@ -100,15 +112,23 @@ def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import OrderbookSnapshot
 
     qs = _filter_as_of(OrderbookSnapshot.objects.all(), as_of_date).values(
-        "symbol", "timestamp",
+        "symbol",
+        "timestamp",
         "spread_bps",
-        "imbalance_top1", "imbalance_top5", "imbalance_top10",
+        "imbalance_top1",
+        "imbalance_top5",
+        "imbalance_top10",
         "microprice_bias",
-        "total_bid_depth", "total_ask_depth",
+        "total_bid_depth",
+        "total_ask_depth",
         "depth_gradient",
-        "max_single_bid", "max_single_ask",
+        "max_single_bid",
+        "max_single_ask",
         # A1 (16.06.2026): best-level price+size для Cont OFI
-        "best_bid", "best_ask", "best_bid_size", "best_ask_size",
+        "best_bid",
+        "best_ask",
+        "best_bid_size",
+        "best_ask_size",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -121,14 +141,8 @@ def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
         return df
 
     df["_hour"] = df["timestamp"].dt.floor("h")
-    df = (
-        df.sort_values(["series", "timestamp"])
-        .groupby(["series", "_hour"], as_index=False)
-        .last()
-    )
-    df = df.rename(columns={"_hour": "date"}).drop(
-        columns=["timestamp", "symbol"], errors="ignore"
-    )
+    df = df.sort_values(["series", "timestamp"]).groupby(["series", "_hour"], as_index=False).last()
+    df = df.rename(columns={"_hour": "date"}).drop(columns=["timestamp", "symbol"], errors="ignore")
     # Добавим ob_-префикс, чтобы не конфликтовать с прочими колонками.
     rename = {
         "spread_bps": "ob_spread_bps",
@@ -147,7 +161,7 @@ def get_orderbook_df(as_of_date=None) -> pd.DataFrame:
         "best_ask_size": "ob_best_ask_size",
     }
     df = df.rename(columns=rename)
-    return df[["series", "date"] + list(rename.values())]
+    return df[["series", "date", *rename.values()]]
 
 
 def get_liquidations_df(as_of_date=None) -> pd.DataFrame:
@@ -159,12 +173,16 @@ def get_liquidations_df(as_of_date=None) -> pd.DataFrame:
         liq_long_volume_usd_1h, liq_short_volume_usd_1h,
         liq_imbalance_1h, liq_max_single_usd_1h].
     """
-    from crypto_analysis.models import LiquidationData, BinanceLiquidationData
+    from crypto_analysis.models import BinanceLiquidationData, LiquidationData
 
     frames: list[pd.DataFrame] = []
     for model in (LiquidationData, BinanceLiquidationData):
         qs = _filter_as_of(model.objects.all(), as_of_date).values(
-            "symbol", "timestamp", "side", "size", "price",
+            "symbol",
+            "timestamp",
+            "side",
+            "size",
+            "price",
         )
         part = pd.DataFrame.from_records(qs)
         if not part.empty:
@@ -183,23 +201,22 @@ def get_liquidations_df(as_of_date=None) -> pd.DataFrame:
     df["usd"] = df["size"].astype(float) * df["price"].astype(float)
     # Унифицируем сторону (Bybit: Buy/Sell, Binance: BUY/SELL).
     df["_side_norm"] = df["side"].astype(str).str.upper().str[:4]
-    df["is_long_liq"] = (df["_side_norm"] == "SELL")  # SELL side = long liquidated
-    df["is_short_liq"] = (df["_side_norm"] == "BUY")
+    df["is_long_liq"] = df["_side_norm"] == "SELL"  # SELL side = long liquidated
+    df["is_short_liq"] = df["_side_norm"] == "BUY"
 
     df["_hour"] = df["timestamp"].dt.floor("h")
-    agg = (
-        df.groupby(["series", "_hour"], as_index=False)
-        .agg(
-            liq_volume_usd_1h=("usd", "sum"),
-            liq_count_1h=("usd", "size"),
-            liq_long_volume_usd_1h=(
-                "usd", lambda s: s[df.loc[s.index, "is_long_liq"]].sum()
-            ),
-            liq_short_volume_usd_1h=(
-                "usd", lambda s: s[df.loc[s.index, "is_short_liq"]].sum()
-            ),
-            liq_max_single_usd_1h=("usd", "max"),
-        )
+    # Разносим объём по сторонам ДО группировки: лямбда с df.loc[s.index] внутри
+    # agg делала полный label-lookup по фрейму на каждую группу (symbol × час за
+    # годы — десятки тысяч групп).
+    df["_usd_long"] = df["usd"].where(df["is_long_liq"], 0.0)
+    df["_usd_short"] = df["usd"].where(df["is_short_liq"], 0.0)
+
+    agg = df.groupby(["series", "_hour"], as_index=False).agg(
+        liq_volume_usd_1h=("usd", "sum"),
+        liq_count_1h=("usd", "size"),
+        liq_long_volume_usd_1h=("_usd_long", "sum"),
+        liq_short_volume_usd_1h=("_usd_short", "sum"),
+        liq_max_single_usd_1h=("usd", "max"),
     )
     total = agg["liq_long_volume_usd_1h"] + agg["liq_short_volume_usd_1h"]
     agg["liq_imbalance_1h"] = np.where(
@@ -207,8 +224,7 @@ def get_liquidations_df(as_of_date=None) -> pd.DataFrame:
         (agg["liq_long_volume_usd_1h"] - agg["liq_short_volume_usd_1h"]) / total,
         0.0,
     )
-    agg = agg.rename(columns={"_hour": "date"})
-    return agg
+    return agg.rename(columns={"_hour": "date"})
 
 
 def get_taker_buy_sell_df(as_of_date=None) -> pd.DataFrame:
@@ -221,8 +237,11 @@ def get_taker_buy_sell_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import TakerBuySellData
 
     qs = _filter_as_of(TakerBuySellData.objects.all(), as_of_date).values(
-        "symbol", "timestamp",
-        "buy_sell_ratio", "buy_volume", "sell_volume",
+        "symbol",
+        "timestamp",
+        "buy_sell_ratio",
+        "buy_volume",
+        "sell_volume",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -242,10 +261,15 @@ def get_taker_buy_sell_df(as_of_date=None) -> pd.DataFrame:
             "sell_volume": "taker_sell_volume",
         }
     )
-    return df[[
-        "series", "date",
-        "taker_buy_sell_ratio", "taker_buy_volume", "taker_sell_volume",
-    ]]
+    return df[
+        [
+            "series",
+            "date",
+            "taker_buy_sell_ratio",
+            "taker_buy_volume",
+            "taker_sell_volume",
+        ]
+    ]
 
 
 def get_sentiment_df(as_of_date=None) -> pd.DataFrame:
@@ -279,8 +303,7 @@ def get_sentiment_df(as_of_date=None) -> pd.DataFrame:
     df = (
         df.sort_values(["series", "source", "timestamp"])
         .groupby(["series", "source", "_hour"], as_index=False)
-        .agg(sentiment_score=("sentiment_score", "last"),
-             volume_score=("volume_score", "last"))
+        .agg(sentiment_score=("sentiment_score", "last"), volume_score=("volume_score", "last"))
     )
 
     score_wide = df.pivot_table(
@@ -300,11 +323,10 @@ def get_sentiment_df(as_of_date=None) -> pd.DataFrame:
     vol_wide.columns = [f"sentiment_{c}_volume" for c in vol_wide.columns]
 
     out = pd.concat([score_wide, vol_wide], axis=1).reset_index()
-    out = out.rename(columns={"_hour": "date"})
-    return out
+    return out.rename(columns={"_hour": "date"})
 
 
-def get_news_count_df(as_of_date=None, symbols: Optional[Iterable[str]] = None) -> pd.DataFrame:
+def get_news_count_df(as_of_date=None, symbols: Iterable[str] | None = None) -> pd.DataFrame:
     """
     news_count_1h per symbol: сколько заголовков за последний час упомянули
     данный символ в ``symbols_mentioned``.
@@ -326,26 +348,22 @@ def get_news_count_df(as_of_date=None, symbols: Optional[Iterable[str]] = None) 
 
     allowed_bases = {s.upper().strip() for s in symbols} if symbols else None
 
-    rows: list[dict] = []
-    for _, row in df.iterrows():
-        for sym in row["mentions"]:
-            sym = sym.strip()
-            if not sym:
-                continue
-            if allowed_bases is not None and sym not in allowed_bases:
-                continue
-            rows.append({"base": sym, "date": row["_hour"]})
-
-    if not rows:
+    # explode вместо построчного цикла: на сотнях тысяч заголовков iterrows
+    # превращал сборку unified из секунд в минуты.
+    exploded = df[["_hour", "mentions"]].explode("mentions")
+    exploded["base"] = exploded["mentions"].astype(str).str.strip()
+    exploded = exploded[exploded["base"] != ""]
+    if allowed_bases is not None:
+        exploded = exploded[exploded["base"].isin(allowed_bases)]
+    if exploded.empty:
         return pd.DataFrame()
 
-    exploded = pd.DataFrame(rows)
     agg = (
-        exploded.groupby(["base", "date"], as_index=False)
+        exploded.groupby(["base", "_hour"], as_index=False)
         .size()
-        .rename(columns={"size": "news_count_1h"})
+        .rename(columns={"size": "news_count_1h", "_hour": "date"})
     )
-    agg["series"] = agg["base"].apply(lambda b: _base_to_series(b))
+    agg["series"] = agg["base"].apply(_base_to_series)
     return agg[["series", "date", "news_count_1h"]]
 
 
@@ -361,8 +379,14 @@ def get_cross_asset_df(as_of_date=None) -> pd.DataFrame:
 
     qs = _filter_as_of(CrossAssetData.objects.all(), as_of_date).values(
         "timestamp",
-        "btc_dominance", "total_crypto_mcap", "eth_btc_ratio",
-        "spx_price", "dxy_price", "vix_price", "gold_price", "us10y_yield",
+        "btc_dominance",
+        "total_crypto_mcap",
+        "eth_btc_ratio",
+        "spx_price",
+        "dxy_price",
+        "vix_price",
+        "gold_price",
+        "us10y_yield",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -401,7 +425,10 @@ def get_onchain_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import OnchainData
 
     qs = _filter_as_of(OnchainData.objects.all(), as_of_date).values(
-        "symbol", "timestamp", "metric_name", "value",
+        "symbol",
+        "timestamp",
+        "metric_name",
+        "value",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -417,7 +444,10 @@ def get_onchain_df(as_of_date=None) -> pd.DataFrame:
 
     if not df_global.empty:
         wide_g = df_global.pivot_table(
-            index="date", columns="metric_name", values="value", aggfunc="last",
+            index="date",
+            columns="metric_name",
+            values="value",
+            aggfunc="last",
         )
         wide_g.columns = [f"onchain_{c}" for c in wide_g.columns]
         wide_g = wide_g.reset_index()
@@ -425,12 +455,12 @@ def get_onchain_df(as_of_date=None) -> pd.DataFrame:
         parts.append(wide_g)
 
     if not df_symbols.empty:
-        df_symbols["series"] = df_symbols["symbol"].apply(
-            lambda s: _base_to_series(s)
-        )
+        df_symbols["series"] = df_symbols["symbol"].apply(lambda s: _base_to_series(s))
         wide_s = df_symbols.pivot_table(
             index=["series", "date"],
-            columns="metric_name", values="value", aggfunc="last",
+            columns="metric_name",
+            values="value",
+            aggfunc="last",
         )
         wide_s.columns = [f"onchain_{c}" for c in wide_s.columns]
         wide_s = wide_s.reset_index()
@@ -451,7 +481,9 @@ def get_coinbase_premium_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import CoinbasePremium
 
     qs = _filter_as_of(CoinbasePremium.objects.all(), as_of_date).values(
-        "symbol", "timestamp", "premium_bps",
+        "symbol",
+        "timestamp",
+        "premium_bps",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -475,14 +507,18 @@ def get_deribit_options_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import DeribitOptionsData
 
     qs = _filter_as_of(DeribitOptionsData.objects.all(), as_of_date).values(
-        "currency", "timestamp", "dvol", "skew_25d", "put_call_oi_ratio",
+        "currency",
+        "timestamp",
+        "dvol",
+        "skew_25d",
+        "put_call_oi_ratio",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
         return pd.DataFrame()
 
     df["date"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("h")
-    df["series"] = df["currency"].str.upper() + "/USDT"
+    df["series"] = df["currency"].apply(_base_to_series)
     df = (
         df.sort_values("timestamp")
         .groupby(["series", "date"], as_index=False)
@@ -498,41 +534,50 @@ def get_miner_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import MinerData
 
     qs = _filter_as_of(MinerData.objects.all(), as_of_date).values(
-        "timestamp", "hashrate", "difficulty",
-        "mempool_vbytes", "mempool_total_fee", "fee_fastest",
+        "timestamp",
+        "hashrate",
+        "difficulty",
+        "mempool_vbytes",
+        "mempool_total_fee",
+        "fee_fastest",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
         return pd.DataFrame()
 
     df["date"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("h")
-    df = df.rename(columns={
-        "hashrate": "miner_hashrate",
-        "difficulty": "miner_difficulty",
-        "mempool_vbytes": "miner_mempool_vbytes",
-        "mempool_total_fee": "miner_mempool_total_fee",
-        "fee_fastest": "miner_fee_fastest",
-    })
+    df = df.rename(
+        columns={
+            "hashrate": "miner_hashrate",
+            "difficulty": "miner_difficulty",
+            "mempool_vbytes": "miner_mempool_vbytes",
+            "mempool_total_fee": "miner_mempool_total_fee",
+            "fee_fastest": "miner_fee_fastest",
+        }
+    )
     df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last")
-    return df[[
-        "date", "miner_hashrate", "miner_difficulty",
-        "miner_mempool_vbytes", "miner_mempool_total_fee", "miner_fee_fastest",
-    ]]
+    return df[
+        [
+            "date",
+            "miner_hashrate",
+            "miner_difficulty",
+            "miner_mempool_vbytes",
+            "miner_mempool_total_fee",
+            "miner_fee_fastest",
+        ]
+    ]
 
 
-def _funding_symbol_to_series(sym) -> Optional[str]:
+def _funding_symbol_to_series(sym: object) -> str | None:
     """Нормализация символа funding в series для ВСЕХ трёх бирж:
     Bybit/Binance ``"BTCUSDT"`` и OKX ``"BTC-USDT-SWAP"`` / ``"BTC-USDT"``
-    → ``"BTC/USDT"``."""
-    if not isinstance(sym, str):
-        return None
-    s = sym.upper().strip()
-    if "-" in s:  # OKX-формат
-        parts = s.split("-")
-        if len(parts) >= 2 and parts[1] in ("USDT", "USDC", "USD"):
-            return f"{parts[0]}/{parts[1]}"
-        return None
-    return _perp_to_series(s)
+    → ``"BTC/USDT"``.
+
+    Отдельная ветка под OKX больше не нужна: dash-формат разбирает сам
+    :func:`crypto_analysis.symbols.to_series`. Имя оставлено как точка
+    документации источника (три биржи в одной колонке ``symbol``).
+    """
+    return to_series(sym, strict=True)
 
 
 def get_funding_precise_df(as_of_date=None) -> pd.DataFrame:
@@ -545,10 +590,16 @@ def get_funding_precise_df(as_of_date=None) -> pd.DataFrame:
     from crypto_analysis.models import FundingRatePrecise
 
     qs = _filter_as_of(
-        FundingRatePrecise.objects.all(), as_of_date, field="funding_time",
+        FundingRatePrecise.objects.all(),
+        as_of_date,
+        field="funding_time",
     ).values(
-        "exchange", "symbol", "funding_time",
-        "funding_rate", "predicted_rate", "mark_price_at_funding",
+        "exchange",
+        "symbol",
+        "funding_time",
+        "funding_rate",
+        "predicted_rate",
+        "mark_price_at_funding",
     )
     df = pd.DataFrame.from_records(qs)
     if df.empty:
@@ -563,8 +614,10 @@ def get_funding_precise_df(as_of_date=None) -> pd.DataFrame:
     df["exchange"] = df["exchange"].str.lower()
 
     funding = df.pivot_table(
-        index=["series", "date"], columns="exchange",
-        values="funding_rate", aggfunc="last",
+        index=["series", "date"],
+        columns="exchange",
+        values="funding_rate",
+        aggfunc="last",
     )
     funding.columns = [f"fp_funding_{c}" for c in funding.columns]
 
@@ -572,91 +625,101 @@ def get_funding_precise_df(as_of_date=None) -> pd.DataFrame:
         df[df["exchange"] == "bybit"]
         .sort_values("funding_time")
         .groupby(["series", "date"])
-        .agg(fp_mark_price=("mark_price_at_funding", "last"),
-             fp_predicted_bybit=("predicted_rate", "last"))
+        .agg(
+            fp_mark_price=("mark_price_at_funding", "last"),
+            fp_predicted_bybit=("predicted_rate", "last"),
+        )
     )
 
-    out = funding.join(bybit, how="outer").reset_index()
-    return out
+    return funding.join(bybit, how="outer").reset_index()
 
 
 # ───────────────────────────────────────────────────────────────
 # Merge pipeline
 # ───────────────────────────────────────────────────────────────
 
-def _merge_per_series_asof(
+
+def _merge_asof_safe(
     df_merged: pd.DataFrame,
     df_src: pd.DataFrame,
-    tolerance: Optional[pd.Timedelta] = None,
+    tolerance: pd.Timedelta | None = None,
     label: str = "source",
+    by_series: bool = True,
 ) -> pd.DataFrame:
-    """Safe merge_asof by series, direction='backward'."""
+    """
+    Безопасный ``merge_asof(direction='backward')`` для источника.
+
+    ``by_series=True`` — источник с колонкой ``series`` (per-symbol), иначе
+    глобальный фон (cross-asset, on-chain GLOBAL) без ключа символа.
+
+    Общая для обоих режимов: нормализация tz, стабильная сортировка и
+    переименование конфликтующих колонок с предупреждением в лог. Раньше это
+    были две почти одинаковые функции, и глобальная переименовывала колонки
+    МОЛЧА — конфликт имени источника с существующей фичей никак не всплывал.
+    """
     if df_src is None or df_src.empty:
         log.debug("Skip merge '%s' — source DF empty", label)
         return df_merged
-    if "date" not in df_src.columns or "series" not in df_src.columns:
-        log.warning("Skip merge '%s' — source DF missing date/series", label)
+
+    required = {"date", "series"} if by_series else {"date"}
+    missing = required - set(df_src.columns)
+    if missing:
+        log.warning("Skip merge '%s' — source DF missing %s", label, sorted(missing))
         return df_merged
 
-    # Нормализация tz.
-    if df_merged["date"].dt.tz is None:
-        df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
-    if df_src["date"].dt.tz is None:
-        df_src["date"] = df_src["date"].dt.tz_localize("UTC")
+    # Нормализация tz — общее правило (dataset_stitching.ensure_utc_series).
+    df_merged["date"] = ensure_utc_series(df_merged["date"])
+    df_src["date"] = ensure_utc_series(df_src["date"])
 
     # merge_asof требует, чтобы ключ ``on`` был монотонно возрастающим
     # globally в каждом DF (даже когда есть ``by``). Используем ``date``
     # как primary ключ сортировки и сохраняем стабильный порядок внутри
     # группы с помощью stable mergesort.
     left = df_merged.sort_values("date", kind="mergesort").reset_index(drop=True)
-    right = df_src.sort_values("date", kind="mergesort").reset_index(drop=True)
+    right = df_src.sort_values("date", kind="mergesort")
+    if by_series:
+        key_cols = {"series", "date"}
+    else:
+        # Глобальный источник: колонка series не нужна, иначе тянет NaN.
+        right = right.drop(columns=[c for c in ("series",) if c in right.columns])
+        right = right.drop_duplicates(subset=["date"], keep="last")
+        key_cols = {"date"}
+    right = right.reset_index(drop=True)
 
-    # Конфликты имен — префиксуем правую сторону.
-    dupes = (set(right.columns) - {"series", "date"}) & set(left.columns)
+    # Конфликты имён — префиксуем правую сторону.
+    dupes = (set(right.columns) - key_cols) & set(left.columns)
     if dupes:
         log.warning("merge '%s' — duplicate columns %s, suffix '_%s'", label, dupes, label)
         right = right.rename(columns={c: f"{c}_{label}" for c in dupes})
 
-    merged = pd.merge_asof(
-        left, right,
-        on="date", by="series", direction="backward",
+    return pd.merge_asof(
+        left,
+        right,
+        on="date",
+        by="series" if by_series else None,
+        direction="backward",
         tolerance=tolerance,
     )
-    return merged
+
+
+def _merge_per_series_asof(
+    df_merged: pd.DataFrame,
+    df_src: pd.DataFrame,
+    tolerance: pd.Timedelta | None = None,
+    label: str = "source",
+) -> pd.DataFrame:
+    """Merge источника с ключом symbol (``series``)."""
+    return _merge_asof_safe(df_merged, df_src, tolerance=tolerance, label=label, by_series=True)
 
 
 def _merge_global_asof(
     df_merged: pd.DataFrame,
     df_src: pd.DataFrame,
-    tolerance: Optional[pd.Timedelta] = None,
+    tolerance: pd.Timedelta | None = None,
     label: str = "global",
 ) -> pd.DataFrame:
-    """Merge_asof без ``by`` (cross-asset / global onchain)."""
-    if df_src is None or df_src.empty:
-        return df_merged
-    if "date" not in df_src.columns:
-        return df_merged
-
-    if df_merged["date"].dt.tz is None:
-        df_merged["date"] = df_merged["date"].dt.tz_localize("UTC")
-    if df_src["date"].dt.tz is None:
-        df_src["date"] = df_src["date"].dt.tz_localize("UTC")
-
-    # Global DF — колонка series не нужна, убираем чтобы не тянула NaN.
-    right = df_src.drop(columns=[c for c in ("series",) if c in df_src.columns])
-    right = right.sort_values("date").drop_duplicates(subset=["date"], keep="last")
-
-    left = df_merged.sort_values("date").reset_index(drop=True)
-    dupes = (set(right.columns) - {"date"}) & set(left.columns)
-    if dupes:
-        right = right.rename(columns={c: f"{c}_{label}" for c in dupes})
-
-    merged = pd.merge_asof(
-        left, right,
-        on="date", direction="backward",
-        tolerance=tolerance,
-    )
-    return merged
+    """Merge глобального источника (cross-asset / global onchain) без ``by``."""
+    return _merge_asof_safe(df_merged, df_src, tolerance=tolerance, label=label, by_series=False)
 
 
 def add_integrated_features(
@@ -705,36 +768,44 @@ def add_integrated_features(
 
     if include_orderbook:
         out = _merge_per_series_asof(
-            out, get_orderbook_df(as_of_date),
-            tolerance=TWO_H, label="ob",
+            out,
+            get_orderbook_df(as_of_date),
+            tolerance=TWO_H,
+            label="ob",
         )
 
     if include_liquidations:
         out = _merge_per_series_asof(
-            out, get_liquidations_df(as_of_date),
-            tolerance=TWO_H, label="liq",
+            out,
+            get_liquidations_df(as_of_date),
+            tolerance=TWO_H,
+            label="liq",
         )
 
     if include_taker:
         out = _merge_per_series_asof(
-            out, get_taker_buy_sell_df(as_of_date),
-            tolerance=TWO_H, label="taker",
+            out,
+            get_taker_buy_sell_df(as_of_date),
+            tolerance=TWO_H,
+            label="taker",
         )
 
     if include_sentiment:
         out = _merge_per_series_asof(
-            out, get_sentiment_df(as_of_date),
-            tolerance=ONE_D, label="sent",
+            out,
+            get_sentiment_df(as_of_date),
+            tolerance=ONE_D,
+            label="sent",
         )
 
     if include_news:
         # Определяем набор валют, которые реально в unified.
-        bases = (
-            out["series"].dropna().apply(_series_to_base).dropna().unique().tolist()
-        )
+        bases = out["series"].dropna().apply(_series_to_base).dropna().unique().tolist()
         out = _merge_per_series_asof(
-            out, get_news_count_df(as_of_date, symbols=bases),
-            tolerance=TWO_H, label="news",
+            out,
+            get_news_count_df(as_of_date, symbols=bases),
+            tolerance=TWO_H,
+            label="news",
         )
         # news_count_1h: если NaN после merge — значит новостей не было, это 0.
         if "news_count_1h" in out.columns:
@@ -742,32 +813,42 @@ def add_integrated_features(
 
     if include_cross_asset:
         out = _merge_global_asof(
-            out, get_cross_asset_df(as_of_date),
-            tolerance=ONE_D, label="cross",
+            out,
+            get_cross_asset_df(as_of_date),
+            tolerance=ONE_D,
+            label="cross",
         )
 
     if include_coinbase:
         out = _merge_per_series_asof(
-            out, get_coinbase_premium_df(as_of_date),
-            tolerance=TWO_H, label="cbprem",
+            out,
+            get_coinbase_premium_df(as_of_date),
+            tolerance=TWO_H,
+            label="cbprem",
         )
 
     if include_deribit:
         out = _merge_per_series_asof(
-            out, get_deribit_options_df(as_of_date),
-            tolerance=TWO_H, label="deribit",
+            out,
+            get_deribit_options_df(as_of_date),
+            tolerance=TWO_H,
+            label="deribit",
         )
 
     if include_miner:
         out = _merge_global_asof(
-            out, get_miner_df(as_of_date),
-            tolerance=SEVEN_D, label="miner",
+            out,
+            get_miner_df(as_of_date),
+            tolerance=SEVEN_D,
+            label="miner",
         )
 
     if include_funding_precise:
         out = _merge_per_series_asof(
-            out, get_funding_precise_df(as_of_date),
-            tolerance=pd.Timedelta(hours=9), label="fp",
+            out,
+            get_funding_precise_df(as_of_date),
+            tolerance=pd.Timedelta(hours=9),
+            label="fp",
         )
 
     if include_onchain:
@@ -781,37 +862,46 @@ def add_integrated_features(
             # в каждой части → global-мерж отдаёт только глобальные метрики,
             # per-symbol только свои → нет дублей-суффиксов `_onchain_s` (пустышек).
             if mask_global is not None and mask_global.any():
-                global_part = (onchain[mask_global].drop(columns=["series"])
-                               .dropna(axis=1, how="all"))
+                global_part = (
+                    onchain[mask_global].drop(columns=["series"]).dropna(axis=1, how="all")
+                )
                 out = _merge_global_asof(
-                    out, global_part, tolerance=SEVEN_D, label="onchain_g",
+                    out,
+                    global_part,
+                    tolerance=SEVEN_D,
+                    label="onchain_g",
                 )
             if mask_global is None or (~mask_global).any():
-                per_sym = (onchain[~mask_global] if mask_global is not None else onchain)
+                per_sym = onchain[~mask_global] if mask_global is not None else onchain
                 per_sym = per_sym.dropna(axis=1, how="all")
                 out = _merge_per_series_asof(
-                    out, per_sym, tolerance=SEVEN_D, label="onchain_s",
+                    out,
+                    per_sym,
+                    tolerance=SEVEN_D,
+                    label="onchain_s",
                 )
 
     if annotate_gaps:
         out = annotate_time_structure(
-            out, time_col="date", group_col="series",
+            out,
+            time_col="date",
+            group_col="series",
         )
 
     return out
 
 
 __all__ = [
-    "get_orderbook_df",
-    "get_liquidations_df",
-    "get_taker_buy_sell_df",
-    "get_sentiment_df",
-    "get_news_count_df",
-    "get_cross_asset_df",
-    "get_onchain_df",
-    "get_coinbase_premium_df",
-    "get_deribit_options_df",
-    "get_miner_df",
-    "get_funding_precise_df",
     "add_integrated_features",
+    "get_coinbase_premium_df",
+    "get_cross_asset_df",
+    "get_deribit_options_df",
+    "get_funding_precise_df",
+    "get_liquidations_df",
+    "get_miner_df",
+    "get_news_count_df",
+    "get_onchain_df",
+    "get_orderbook_df",
+    "get_sentiment_df",
+    "get_taker_buy_sell_df",
 ]

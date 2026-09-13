@@ -11,3 +11,16 @@ __pycache__/
 *.env
 
 research/data/
+
+.idea/
+*.iml
+
+# Артефакты рантайма и обучения: пересоздаются, в репозитории им не место
+models/
+wf_reports/
+data_exports/
+latest_predictions/
+hyperparams/
+logs/
+*.log
+*.log.*

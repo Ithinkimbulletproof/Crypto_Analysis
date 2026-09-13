@@ -21,75 +21,76 @@ def build_audit_sample(n: int = 24 * 120, seed: int = 42) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     dates = pd.date_range("2024-01-01", periods=n, freq="h")
     close = np.maximum(100.0 + np.cumsum(rng.normal(0, 0.5, n)), 1.0)
-    df = pd.DataFrame({
-        "date": dates,
-        "open_price": close + rng.normal(0, 0.1, n),
-        "high_price": close + rng.uniform(0, 0.5, n),
-        "low_price": close - rng.uniform(0, 0.5, n),
-        "close_price": close,
-        "volume": rng.uniform(100, 1000, n),
-        "series": ["BTC/USDT"] * n,
-        "chunk_id": 0,
-        "funding_rate": rng.normal(0.0001, 0.0005, n),
-        "open_interest": rng.uniform(1e6, 2e6, n),
-        "long_ratio": rng.uniform(0.4, 0.6, n),
-        "short_ratio": rng.uniform(0.4, 0.6, n),
-        "liq_volume_usd_1h": rng.uniform(0, 1e5, n),
-        "liq_count_1h": rng.integers(0, 50, n),
-        "liq_long_volume_usd_1h": rng.uniform(0, 5e4, n),
-        "liq_short_volume_usd_1h": rng.uniform(0, 5e4, n),
-        "liq_imbalance_1h": rng.uniform(-1, 1, n),
-        "liq_max_single_usd_1h": rng.uniform(0, 2e6, n),
-        "ob_spread_bps": rng.uniform(1, 10, n),
-        "ob_imbalance_top1": rng.uniform(-0.5, 0.5, n),
-        "ob_imbalance_top5": rng.uniform(-0.5, 0.5, n),
-        "ob_imbalance_top10": rng.uniform(-0.5, 0.5, n),
-        "ob_microprice_bias": rng.uniform(-0.01, 0.01, n),
-        "onchain_FlowInExNtv": rng.uniform(0, 1000, n),
-        "onchain_FlowOutExNtv": rng.uniform(0, 1000, n),
-        "onchain_CapMVRVCur": rng.uniform(0.5, 4, n),
-        "onchain_NUPL": rng.uniform(-0.5, 0.8, n),
-        "onchain_AdrActCnt": rng.uniform(1e5, 1e6, n),
-        "sentiment_finbert_score": rng.uniform(-1, 1, n),
-        "sentiment_news_score": rng.uniform(-1, 1, n),
-        "sentiment_lunarcrush_score": rng.uniform(-1, 1, n),
-        "news_count_1h": rng.integers(0, 10, n),
-        "cross_btc_dominance": rng.uniform(40, 60, n),
-        "cross_eth_btc_ratio": rng.uniform(0.04, 0.07, n),
-        "cross_vix_price": rng.uniform(10, 30, n),
-        "fear_greed_index": rng.uniform(10, 90, n),
-        # B3 (16.06.2026) — on-chain valuation source columns
-        "cross_total_crypto_mcap": rng.uniform(1.8e12, 2.2e12, n),
-        "onchain_stablecoin_mcap_total_usd": rng.uniform(1.4e11, 1.6e11, n),
-        "onchain_CapMrktCurUSD": rng.uniform(0.9e12, 1.1e12, n),
-        "onchain_TxTfrValAdjUSD": rng.uniform(4e9, 6e9, n),
-        # A3 (16.06.2026) — Coinbase premium source column
-        "cb_premium_bps": rng.normal(0.0, 8.0, n),
-        # A4/C2 (16.06.2026) — Deribit options-implied source columns
-        "dvol": rng.uniform(40, 80, n),
-        "skew_25d": rng.normal(2.0, 3.0, n),
-        "put_call_oi_ratio": rng.uniform(0.5, 1.8, n),
-        # A1 (16.06.2026) — OFI source columns (depth + best-level)
-        "ob_total_bid_depth": rng.uniform(5e5, 2e6, n),
-        "ob_total_ask_depth": rng.uniform(5e5, 2e6, n),
-        "ob_best_bid_price": close - rng.uniform(0.01, 0.1, n),
-        "ob_best_bid_size": rng.uniform(1e4, 1e5, n),
-        "ob_best_ask_price": close + rng.uniform(0.01, 0.1, n),
-        "ob_best_ask_size": rng.uniform(1e4, 1e5, n),
-        # C1 (16.06.2026) — miner/network source columns (GLOBAL BTC)
-        "miner_hashrate": 6e20 + np.cumsum(rng.normal(0, 1e18, n)),
-        "miner_difficulty": 8e13 + np.cumsum(rng.normal(0, 1e11, n)),
-        "miner_mempool_vbytes": rng.uniform(2e6, 2e8, n),
-        "miner_mempool_total_fee": rng.uniform(0.5, 50.0, n),
-        "miner_fee_fastest": rng.uniform(5, 200, n),
-        # B2 (16.06.2026) — perp basis / funding term structure source columns
-        "fp_funding_bybit": rng.normal(0.0001, 0.0003, n),
-        "fp_funding_binance": rng.normal(0.0001, 0.0003, n),
-        "fp_funding_okx": rng.normal(0.0001, 0.0003, n),
-        "fp_mark_price": close + rng.normal(0, 0.05, n),
-        "fp_predicted_bybit": rng.normal(0.0001, 0.0003, n),
-    })
-    return df
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "open_price": close + rng.normal(0, 0.1, n),
+            "high_price": close + rng.uniform(0, 0.5, n),
+            "low_price": close - rng.uniform(0, 0.5, n),
+            "close_price": close,
+            "volume": rng.uniform(100, 1000, n),
+            "series": ["BTC/USDT"] * n,
+            "chunk_id": 0,
+            "funding_rate": rng.normal(0.0001, 0.0005, n),
+            "open_interest": rng.uniform(1e6, 2e6, n),
+            "long_ratio": rng.uniform(0.4, 0.6, n),
+            "short_ratio": rng.uniform(0.4, 0.6, n),
+            "liq_volume_usd_1h": rng.uniform(0, 1e5, n),
+            "liq_count_1h": rng.integers(0, 50, n),
+            "liq_long_volume_usd_1h": rng.uniform(0, 5e4, n),
+            "liq_short_volume_usd_1h": rng.uniform(0, 5e4, n),
+            "liq_imbalance_1h": rng.uniform(-1, 1, n),
+            "liq_max_single_usd_1h": rng.uniform(0, 2e6, n),
+            "ob_spread_bps": rng.uniform(1, 10, n),
+            "ob_imbalance_top1": rng.uniform(-0.5, 0.5, n),
+            "ob_imbalance_top5": rng.uniform(-0.5, 0.5, n),
+            "ob_imbalance_top10": rng.uniform(-0.5, 0.5, n),
+            "ob_microprice_bias": rng.uniform(-0.01, 0.01, n),
+            "onchain_FlowInExNtv": rng.uniform(0, 1000, n),
+            "onchain_FlowOutExNtv": rng.uniform(0, 1000, n),
+            "onchain_CapMVRVCur": rng.uniform(0.5, 4, n),
+            "onchain_NUPL": rng.uniform(-0.5, 0.8, n),
+            "onchain_AdrActCnt": rng.uniform(1e5, 1e6, n),
+            "sentiment_finbert_score": rng.uniform(-1, 1, n),
+            "sentiment_news_score": rng.uniform(-1, 1, n),
+            "sentiment_lunarcrush_score": rng.uniform(-1, 1, n),
+            "news_count_1h": rng.integers(0, 10, n),
+            "cross_btc_dominance": rng.uniform(40, 60, n),
+            "cross_eth_btc_ratio": rng.uniform(0.04, 0.07, n),
+            "cross_vix_price": rng.uniform(10, 30, n),
+            "fear_greed_index": rng.uniform(10, 90, n),
+            # B3 (16.06.2026) — on-chain valuation source columns
+            "cross_total_crypto_mcap": rng.uniform(1.8e12, 2.2e12, n),
+            "onchain_stablecoin_mcap_total_usd": rng.uniform(1.4e11, 1.6e11, n),
+            "onchain_CapMrktCurUSD": rng.uniform(0.9e12, 1.1e12, n),
+            "onchain_TxTfrValAdjUSD": rng.uniform(4e9, 6e9, n),
+            # A3 (16.06.2026) — Coinbase premium source column
+            "cb_premium_bps": rng.normal(0.0, 8.0, n),
+            # A4/C2 (16.06.2026) — Deribit options-implied source columns
+            "dvol": rng.uniform(40, 80, n),
+            "skew_25d": rng.normal(2.0, 3.0, n),
+            "put_call_oi_ratio": rng.uniform(0.5, 1.8, n),
+            # A1 (16.06.2026) — OFI source columns (depth + best-level)
+            "ob_total_bid_depth": rng.uniform(5e5, 2e6, n),
+            "ob_total_ask_depth": rng.uniform(5e5, 2e6, n),
+            "ob_best_bid_price": close - rng.uniform(0.01, 0.1, n),
+            "ob_best_bid_size": rng.uniform(1e4, 1e5, n),
+            "ob_best_ask_price": close + rng.uniform(0.01, 0.1, n),
+            "ob_best_ask_size": rng.uniform(1e4, 1e5, n),
+            # C1 (16.06.2026) — miner/network source columns (GLOBAL BTC)
+            "miner_hashrate": 6e20 + np.cumsum(rng.normal(0, 1e18, n)),
+            "miner_difficulty": 8e13 + np.cumsum(rng.normal(0, 1e11, n)),
+            "miner_mempool_vbytes": rng.uniform(2e6, 2e8, n),
+            "miner_mempool_total_fee": rng.uniform(0.5, 50.0, n),
+            "miner_fee_fastest": rng.uniform(5, 200, n),
+            # B2 (16.06.2026) — perp basis / funding term structure source columns
+            "fp_funding_bybit": rng.normal(0.0001, 0.0003, n),
+            "fp_funding_binance": rng.normal(0.0001, 0.0003, n),
+            "fp_funding_okx": rng.normal(0.0001, 0.0003, n),
+            "fp_mark_price": close + rng.normal(0, 0.05, n),
+            "fp_predicted_bybit": rng.normal(0.0001, 0.0003, n),
+        }
+    )
 
 
 def run_audit(n: int = 24 * 120, nan_warn_threshold: float = 0.20) -> dict:
@@ -132,8 +133,9 @@ def run_audit(n: int = 24 * 120, nan_warn_threshold: float = 0.20) -> dict:
     blocks: dict[str, dict] = {}
     for name in mandatory:
         spec = FEATURE_REGISTRY[name]
-        b = blocks.setdefault(spec.block, {"phase": spec.phase, "total": 0,
-                                           "present": 0, "missing": []})
+        b = blocks.setdefault(
+            spec.block, {"phase": spec.phase, "total": 0, "present": 0, "missing": []}
+        )
         b["total"] += 1
         if name in produced:
             b["present"] += 1
@@ -181,14 +183,26 @@ def render_markdown(result: dict) -> str:
         lines.append(f"| {block} | {b['phase']} | {b['present']}/{b['total']} | {miss} |")
 
     if result["missing_engineering"]:
-        lines += ["", "## [CRITICAL] не созданы engineer_features",
-                  "", *[f"- {m}" for m in result["missing_engineering"]]]
+        lines += [
+            "",
+            "## [CRITICAL] не созданы engineer_features",
+            "",
+            *[f"- {m}" for m in result["missing_engineering"]],
+        ]
     if result["missing_transformer"]:
-        lines += ["", "## [CRITICAL] отфильтрованы DataTransformer",
-                  "", *[f"- {m}" for m in result["missing_transformer"]]]
+        lines += [
+            "",
+            "## [CRITICAL] отфильтрованы DataTransformer",
+            "",
+            *[f"- {m}" for m in result["missing_transformer"]],
+        ]
     if result["schema_drift"]:
-        lines += ["", "## [CRITICAL] нестабильная схема (зависит от длины окна)",
-                  "", *[f"- {m}" for m in result["schema_drift"]]]
+        lines += [
+            "",
+            "## [CRITICAL] нестабильная схема (зависит от длины окна)",
+            "",
+            *[f"- {m}" for m in result["schema_drift"]],
+        ]
     if result["nan_warnings"]:
         lines += ["", "## [WARN] warm-up / разреженность (NaN > порога)", ""]
         lines += [f"- {w['feature']}: NaN={w['nan_frac']}" for w in result["nan_warnings"]]
@@ -201,14 +215,20 @@ class Command(BaseCommand):
     help = "Аудит покрытия фич перед Feature Freeze / bulk-tune."
 
     def add_arguments(self, parser):
-        parser.add_argument("--rows", type=int, default=24 * 120,
-                            help="Размер синтетического окна (часов).")
-        parser.add_argument("--json", type=str, default=None,
-                            help="Путь для сохранения машинного JSON-отчёта.")
-        parser.add_argument("--nan-threshold", type=float, default=0.20,
-                            help="Порог доли NaN для WARN.")
-        parser.add_argument("--strict", action="store_true",
-                            help="Ненулевой exit при CRITICAL (для CI / pre-tune gate).")
+        parser.add_argument(
+            "--rows", type=int, default=24 * 120, help="Размер синтетического окна (часов)."
+        )
+        parser.add_argument(
+            "--json", type=str, default=None, help="Путь для сохранения машинного JSON-отчёта."
+        )
+        parser.add_argument(
+            "--nan-threshold", type=float, default=0.20, help="Порог доли NaN для WARN."
+        )
+        parser.add_argument(
+            "--strict",
+            action="store_true",
+            help="Ненулевой exit при CRITICAL (для CI / pre-tune gate).",
+        )
 
     def handle(self, *args, **opts):
         result = run_audit(n=opts["rows"], nan_warn_threshold=opts["nan_threshold"])

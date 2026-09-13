@@ -19,6 +19,10 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import group_cols
+from crypto_analysis.ml_models.indicators import compute_adx
+from crypto_analysis.trading.strategy_utils import compute_atr_feature
+
 logger = logging.getLogger(__name__)
 
 OHLC_COLS = ("open_price", "high_price", "low_price", "close_price")
@@ -79,28 +83,15 @@ def _bb(close: pd.Series, window: int = 20, std_dev: float = 2.0):
 
 
 def _atr(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.Series:
-    tr = pd.concat(
-        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-        axis=1,
-    ).max(axis=1)
-    return tr.rolling(window=window).mean()
+    """ATR higher-TF бара: SMA от True Range БЕЗ ``min_periods``.
 
-
-def _adx(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.Series:
-    up = high.diff()
-    down = -low.diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=high.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=high.index)
-    tr = pd.concat(
-        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-        axis=1,
-    ).max(axis=1)
-    atr = tr.rolling(window=window, min_periods=window).mean().replace(0, np.nan)
-    plus_di = 100 * plus_dm.rolling(window=window, min_periods=window).mean() / atr
-    minus_di = 100 * minus_dm.rolling(window=window, min_periods=window).mean() / atr
-    di_sum = (plus_di + minus_di).replace(0, np.nan)
-    dx = 100 * (plus_di - minus_di).abs() / di_sum
-    return dx.rolling(window=window, min_periods=window).mean()
+    Тонкая обёртка над ``strategy_utils.compute_atr_feature`` — общей
+    реализацией фичевого ATR (её же зовёт ``TechnicalIndicators.atr``).
+    Намеренно отличается от ``compute_atr_series`` (там ``min_periods=1``):
+    фича ``mtf_4h_atr_normalized`` обязана быть NaN на прогреве, иначе модель
+    получит значение, которого на этом баре ещё не существовало.
+    """
+    return compute_atr_feature(high, low, close, window=window)
 
 
 def _resample_ohlcv(g: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -131,7 +122,7 @@ def _htf_features_4h(bars: pd.DataFrame) -> pd.DataFrame:
     out["mtf_4h_atr_normalized"] = _atr(
         bars["high_price"], bars["low_price"], close
     ) / close.replace(0, np.nan)
-    out["mtf_4h_adx"] = _adx(bars["high_price"], bars["low_price"], close)
+    out["mtf_4h_adx"] = compute_adx(bars["high_price"], bars["low_price"], close)
     return out
 
 
@@ -237,23 +228,16 @@ def add_mtf_features(
     if "volume" in out.columns:
         work["volume"] = out["volume"].values
 
-    group_cols = []
-    if series_col in out.columns and out[series_col].nunique(dropna=False) > 1:
-        work[series_col] = out[series_col].values
-        group_cols.append(series_col)
-    if chunk_col in out.columns:
-        work[chunk_col] = out[chunk_col].values
-        group_cols.append(chunk_col)
+    gcols = group_cols(out, series_col, chunk_col)
+    for c in gcols:
+        work[c] = out[c].values
 
     work = work.dropna(subset=["_ts"])
     if work.empty:
         return out
 
-    if group_cols:
-        blocks = [
-            _process_group(gw)
-            for _, gw in work.groupby(group_cols, sort=False, dropna=False)
-        ]
+    if gcols:
+        blocks = [_process_group(gw) for _, gw in work.groupby(gcols, sort=False, dropna=False)]
         result = pd.concat(blocks)
     else:
         result = _process_group(work)

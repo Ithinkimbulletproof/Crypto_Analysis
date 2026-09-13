@@ -1,7 +1,9 @@
-from pathlib import Path
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
 
+from crypto_project.log_handlers import process_log_name
 
 load_dotenv()
 
@@ -12,9 +14,7 @@ SECRET_KEY = os.getenv("SECRET_KEY")
 DEBUG = os.getenv("DEBUG", "False").lower() in ("true", "1", "yes")
 
 ALLOWED_HOSTS = [
-    h.strip()
-    for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
-    if h.strip()
+    h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()
 ]
 
 INSTALLED_APPS = [
@@ -99,210 +99,63 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 LOG_DIR = BASE_DIR / "logs"
-LOG_DIR.mkdir(exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Per-process лог-файл: каждый процесс (коллектор/команда/live_monitor) пишет в
 # logs/<команда>.log. Один писатель на файл ⇒ rename-ротация работает на Windows
 # и сразу видно, чем занят и не падает ли конкретный инструмент. См. log_handlers.
-from crypto_project.log_handlers import process_log_name  # noqa: E402
 PROC_LOG_NAME = process_log_name()
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
 
 LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'verbose': {
-            'format': '{levelname} {asctime} {name} {message}',
-            'style': '{',
-        },
-        'simple': {
-            'format': '{levelname} {message}',
-            'style': '{',
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "verbose": {
+            "format": "{levelname} {asctime} {name} {message}",
+            "style": "{",
         },
     },
-    'handlers': {
-        'console': {
-            'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
         },
-        'file': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / f'{PROC_LOG_NAME}.log'),
-            'maxBytes': 10 * 1024 * 1024,
-            'backupCount': 5,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_monitor': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'live_monitor.log'),
-            'maxBytes': 10 * 1024 * 1024,
-            'backupCount': 5,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_liquidation': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_liquidation.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_orderbook': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_orderbook.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_derivatives': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_derivatives.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_crossasset': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_crossasset.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_sentiment': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_sentiment.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_news': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_news.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_trades': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_trades.log'),
-            'maxBytes': 10 * 1024 * 1024,
-            'backupCount': 5,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_onchain': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_onchain.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_funding': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_funding.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
-        },
-        'file_gtrends': {
-            'class': 'crypto_project.log_handlers.SafeRotatingFileHandler',
-            'filename': str(LOG_DIR / 'collector_gtrends.log'),
-            'maxBytes': 5 * 1024 * 1024,
-            'backupCount': 3,
-            'formatter': 'verbose',
-            'encoding': 'utf-8',
+        # Единственный файловый хендлер: имя файла уже зависит от процесса
+        # (PROC_LOG_NAME), поэтому отдельные хендлеры под каждый коллектор не
+        # нужны — они лишь создавали второго писателя в тот же файл.
+        "file": {
+            "class": "crypto_project.log_handlers.SafeRotatingFileHandler",
+            "filename": str(LOG_DIR / f"{PROC_LOG_NAME}.log"),
+            "maxBytes": LOG_MAX_BYTES,
+            "backupCount": LOG_BACKUP_COUNT,
+            "formatter": "verbose",
+            "encoding": "utf-8",
         },
     },
-    'root': {
-        'handlers': ['console', 'file'],
-        'level': 'INFO',
+    "root": {
+        "handlers": ["console", "file"],
+        "level": "INFO",
     },
-    'loggers': {
-        'django': {
-            'handlers': ['console', 'file'],
-            'level': 'WARNING',
-            'propagate': False,
+    "loggers": {
+        "django": {
+            "handlers": ["console", "file"],
+            "level": "WARNING",
+            "propagate": False,
         },
         # Сторонние шумные логгеры: режем INFO/DEBUG, чтобы не топить per-tool
         # файлы (наследуют root-хендлеры через propagate).
-        'urllib3': {'level': 'WARNING'},
-        'websocket': {'level': 'ERROR'},
-        'optuna': {'level': 'WARNING'},
-        'ccxt': {'level': 'WARNING'},
-        'matplotlib': {'level': 'WARNING'},
-        'crypto_analysis': {
-            'handlers': ['console', 'file'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'crypto_analysis.management.commands.live_monitor': {
-            'handlers': ['console', 'file_monitor'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'liquidation_collector': {
-            'handlers': ['console', 'file_liquidation'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'binance_liquidation_collector': {
-            'handlers': ['console', 'file_liquidation'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'orderbook_collector': {
-            'handlers': ['console', 'file_orderbook'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'derivatives_extra_collector': {
-            'handlers': ['console', 'file_derivatives'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'cross_asset_collector': {
-            'handlers': ['console', 'file_crossasset'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'sentiment_collector': {
-            'handlers': ['console', 'file_sentiment'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'news_collector': {
-            'handlers': ['console', 'file_news'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'trades_collector': {
-            'handlers': ['console', 'file_trades'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'onchain_collector': {
-            'handlers': ['console', 'file_onchain'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'funding_rate_collector': {
-            'handlers': ['console', 'file_funding'],
-            'level': 'INFO',
-            'propagate': False,
-        },
-        'google_trends_collector': {
-            'handlers': ['console', 'file_gtrends'],
-            'level': 'INFO',
-            'propagate': False,
+        "urllib3": {"level": "WARNING"},
+        "websocket": {"level": "ERROR"},
+        "optuna": {"level": "WARNING"},
+        "ccxt": {"level": "WARNING"},
+        "matplotlib": {"level": "WARNING"},
+        "lightgbm": {"level": "WARNING"},
+        "crypto_analysis": {
+            "handlers": ["console", "file"],
+            "level": "INFO",
+            "propagate": False,
         },
     },
 }
@@ -321,23 +174,20 @@ BYBIT_API_KEY_2 = os.getenv("BYBIT_API_KEY_2", "")
 BYBIT_API_SECRET_2 = os.getenv("BYBIT_API_SECRET_2", "")
 BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "False").lower() in ("true", "1", "yes")
 
-# Live Monitor настройки
-LIVE_MONITOR_INTERVAL = 15 * 60  # Интервал мониторинга в секундах (15 минут)
-# Торговые константы (POSITION_SIZE_PCT, MIN_ORDER_USD и др.)
-# определены в crypto_analysis.trading.strategy_config
+# Торговые константы (POSITION_SIZE_PCT, MIN_ORDER_USD, интервалы live_monitor
+# и др.) живут в crypto_analysis.trading.strategy_config и в самих командах —
+# в settings их не дублируем.
 
-# --- Пары для торговли (из .env) ---
-_raw_crypto = os.getenv("CRYPTOPAIRS")
-_raw_signal = os.getenv("SIGNAL_PAIRS")
+# --- Пары для торговли (из .env, см. .env.example) ---
+# Дефолт нужен, чтобы свежий клон без .env импортировался и `manage.py check`
+# проходил: реальный набор пар всё равно задаётся CRYPTOPAIRS/SIGNAL_PAIRS.
+DEFAULT_PAIRS = "BTC/USDT,ETH/USDT,SOL/USDT"
+_raw_crypto = os.getenv("CRYPTOPAIRS", DEFAULT_PAIRS)
+_raw_signal = os.getenv("SIGNAL_PAIRS", DEFAULT_PAIRS)
 CRYPTOPAIRS = [s.strip() for s in _raw_crypto.split(",") if s.strip()]
 SIGNAL_PAIRS = [s.strip() for s in _raw_signal.split(",") if s.strip()]
 CRYPTOPAIRS_UNDERSCORE = [s.replace("/", "_") for s in CRYPTOPAIRS]
-SIGNAL_PAIRS_UNDERSCORE = set(s.replace("/", "_") for s in SIGNAL_PAIRS)
+SIGNAL_PAIRS_UNDERSCORE = {s.replace("/", "_") for s in SIGNAL_PAIRS}
 
 _raw_external = os.getenv("EXTERNAL_ASSETS", "")
 EXTERNAL_ASSETS = [s.strip() for s in _raw_external.split(",") if s.strip()]
-
-# Пороги деградации моделей
-DEGRADATION_THRESHOLD_WARNING = 0.3
-DEGRADATION_THRESHOLD_CRITICAL = 0.5
-DEGRADATION_THRESHOLD_STOP = 0.7

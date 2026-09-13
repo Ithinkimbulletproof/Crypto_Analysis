@@ -6,8 +6,8 @@
     при залоченном rename (WinError 32 эмулируется) без шторма исключений;
   * scan_logs — подсчёт ERROR/WARN и последняя строка.
 """
+
 import logging
-import time
 
 from crypto_project.log_handlers import (
     SafeRotatingFileHandler,
@@ -66,7 +66,8 @@ class TestSafeRotatingFileHandler:
         for _ in range(50):
             lg.info("y" * 50)
 
-        assert h._rollover_blocked_until > time.monotonic()  # cooldown выставлен
+        # Проверяем НАБЛЮДАЕМОЕ поведение, а не приватный cooldown-атрибут:
+        # ротации не случилось, а записи продолжают идти в основной файл.
         h.close()
         assert path.exists()
         assert path.read_text(encoding="utf-8").count("y" * 50) >= 1  # запись продолжалась

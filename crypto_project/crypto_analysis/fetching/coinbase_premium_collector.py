@@ -8,9 +8,13 @@ Coinbase USD-цена — публичный ccxt `fetch_ticker` (без клю�
 USDT-цена (та же, что система и так тянет). НЕ бэкфиллится (point-in-time спред),
 поэтому копим с момента запуска.
 """
+
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
+from crypto_analysis.fetching.collector_runtime import run_collector_loop
+from crypto_analysis.symbols import to_base
 
 logger = logging.getLogger("coinbase_premium_collector")
 
@@ -22,6 +26,7 @@ _pair_map_cache = None  # {offshore_sym 'BTC/USDT': coinbase_sym 'BTC/USD'}
 def _exchanges():
     global _coinbase, _bybit
     import ccxt
+
     # Явный timeout + rate-limit: без него подвисший сокет (TLS/DNS stall) на
     # fetch_ticker может заморозить весь while-True цикл на ЧАСЫ (cb_premium НЕ
     # бэкфиллится → безвозвратно потерянные данные, а это датчик зрелости 3.6).
@@ -44,6 +49,7 @@ def _build_pair_map():
         return _pair_map_cache
 
     from django.conf import settings
+
     cb, _ = _exchanges()
     try:
         markets = cb.load_markets()
@@ -51,12 +57,11 @@ def _build_pair_map():
         logger.warning("Coinbase load_markets failed: %s — fallback BTC/ETH/SOL", e)
         markets = {}
 
-    pairs = list(getattr(settings, "CRYPTOPAIRS", []) or
-                 ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
+    pairs = list(getattr(settings, "CRYPTOPAIRS", []) or ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
     pair_map = {}
     skipped = []
     for offshore_sym in pairs:
-        base = offshore_sym.split("/", 1)[0].upper()
+        base = to_base(offshore_sym)
         cb_sym = f"{base}/USD"
         # При успешном load_markets проверяем наличие; иначе доверяем символу.
         if not markets or cb_sym in markets:
@@ -65,8 +70,11 @@ def _build_pair_map():
             skipped.append(base)
 
     _pair_map_cache = pair_map
-    logger.info("Coinbase premium: %d пар покрыто, пропущено (нет USD на Coinbase): %s",
-                len(pair_map), ", ".join(skipped) or "—")
+    logger.info(
+        "Coinbase premium: %d пар покрыто, пропущено (нет USD на Coinbase): %s",
+        len(pair_map),
+        ", ".join(skipped) or "—",
+    )
     return pair_map
 
 
@@ -82,11 +90,12 @@ def _last_price(exchange, symbol):
 
 def collect_coinbase_premium_snapshot():
     """Один срез premium по всем поддерживаемым Coinbase парам из CRYPTOPAIRS."""
-    from crypto_analysis.models import CoinbasePremium
     from django.db import close_old_connections
 
+    from crypto_analysis.models import CoinbasePremium
+
     cb, bybit = _exchanges()
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
 
     saved = 0
     for offshore_sym, cb_sym in _build_pair_map().items():
@@ -94,14 +103,16 @@ def collect_coinbase_premium_snapshot():
         time.sleep(0.2)
         off_price = _last_price(bybit, offshore_sym)
         if not cb_price or not off_price:
-            logger.warning("premium %s: missing price (cb=%s off=%s)",
-                           offshore_sym, cb_price, off_price)
+            logger.warning(
+                "premium %s: missing price (cb=%s off=%s)", offshore_sym, cb_price, off_price
+            )
             continue
         premium_bps = (cb_price - off_price) / off_price * 1e4
 
         close_old_connections()
         CoinbasePremium.objects.update_or_create(
-            symbol=offshore_sym, timestamp=now,
+            symbol=offshore_sym,
+            timestamp=now,
             defaults={
                 "coinbase_price": round(cb_price, 6),
                 "offshore_price": round(off_price, 6),
@@ -109,8 +120,13 @@ def collect_coinbase_premium_snapshot():
             },
         )
         saved += 1
-        logger.info("premium %s = %.2f bps (cb=%.2f off=%.2f)",
-                    offshore_sym, premium_bps, cb_price, off_price)
+        logger.info(
+            "premium %s = %.2f bps (cb=%.2f off=%.2f)",
+            offshore_sym,
+            premium_bps,
+            cb_price,
+            off_price,
+        )
         time.sleep(0.2)
 
     return saved
@@ -118,10 +134,9 @@ def collect_coinbase_premium_snapshot():
 
 def collect_coinbase_premium_loop(interval_min: int = 15):
     """Бесконечный цикл. Backfill невозможен (point-in-time спред)."""
-    logger.info("Starting Coinbase Premium collector (interval=%d min).", interval_min)
-    while True:
-        try:
-            collect_coinbase_premium_snapshot()
-        except Exception:
-            logger.exception("Coinbase premium collection error")
-        time.sleep(interval_min * 60)
+    run_collector_loop(
+        collect_coinbase_premium_snapshot,
+        interval_min * 60,
+        name="coinbase_premium",
+        log=logger,
+    )

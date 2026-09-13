@@ -1,6 +1,6 @@
 """Вселенная на дату t и недельные форвардные доходности.
 
-Три принципа раздела 3 соблюдаются буквально:
+Три принципа раздела 3 протокола (README) соблюдаются буквально:
   1. состав определяется таким, каким он был на момент t;
   2. пары, ставшие неактивными, из истории НЕ удаляются;
   3. для отбора используется только информация, доступная до t.
@@ -17,15 +17,23 @@
 
 Смещённый вариант вселенной строится тем же кодом с флагом alive_at_end:
 это и есть «сегодняшний список», обязательный для сравнения.
+
+Вход:  data/panel/daily_ohlcv_usdt.parquet (build_daily_panel).
+Выход: data/universe/universe_survivorship_free.parquet и
+       data/universe/universe_biased_today.parquet.
+Код возврата 1, если во вселенной остались наблюдения с неправдоподобной
+доходностью: это признак незамеченной деноминации, и сорты по такой вселенной
+считать нельзя.
 """
+
 import argparse
 import sys
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+from .common import DATA_DIR, WEEKS_PER_YEAR
+
 PANEL = DATA_DIR / "panel" / "daily_ohlcv_usdt.parquet"
 OUT_DIR = DATA_DIR / "universe"
 
@@ -40,8 +48,19 @@ THRESHOLD_GRID = [0, 1e5, 3e5, 1e6, 3e6, 1e7]
 LEVERAGE_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR")
 
 STABLE_BASES = {
-    "BUSD", "USDC", "TUSD", "USDP", "DAI", "FDUSD", "EUR", "AEUR",
-    "USD1", "PAX", "SUSD", "USDS", "XUSD",
+    "BUSD",
+    "USDC",
+    "TUSD",
+    "USDP",
+    "DAI",
+    "FDUSD",
+    "EUR",
+    "AEUR",
+    "USD1",
+    "PAX",
+    "SUSD",
+    "USDS",
+    "XUSD",
 }
 
 SANITY_RETURN = 5.0
@@ -67,9 +86,8 @@ def redenomination_breaks(panel: pd.DataFrame) -> pd.DataFrame:
     ratio = ordered["close"] / grouped["close"].shift()
     gap = (ordered["date"] - grouped["date"].shift()).dt.days
 
-    suspect = (
-        ((ratio >= REDENOM_JUMP) | (ratio <= 1 / REDENOM_JUMP))
-        & (gap >= REDENOM_MIN_GAP_DAYS)
+    suspect = ((ratio >= REDENOM_JUMP) | (ratio <= 1 / REDENOM_JUMP)) & (
+        gap >= REDENOM_MIN_GAP_DAYS
     )
     breaks = ordered.loc[suspect, ["symbol", "date", "close"]].copy()
     breaks["ratio"] = ratio[suspect].values
@@ -113,7 +131,7 @@ def non_coin_symbols(symbols: set[str]) -> set[str]:
             continue
         base = symbol[:-4]
         for suffix in LEVERAGE_SUFFIXES:
-            if base.endswith(suffix) and f"{base[:-len(suffix)]}USDT" in symbols:
+            if base.endswith(suffix) and f"{base[: -len(suffix)]}USDT" in symbols:
                 excluded.add(symbol)
                 break
 
@@ -127,20 +145,26 @@ def load_panel() -> pd.DataFrame:
     symbols = set(panel["symbol"].unique())
     excluded = non_coin_symbols(symbols)
     panel = panel[~panel["symbol"].isin(excluded)]
-    print(f"исключено не-монет: {len(excluded)} "
-          f"(левериджированные токены и стейблкоины), "
-          f"осталось {panel.symbol.nunique()}")
+    print(
+        f"исключено не-монет: {len(excluded)} "
+        f"(левериджированные токены и стейблкоины), "
+        f"осталось {panel.symbol.nunique()}"
+    )
 
     breaks = redenomination_breaks(panel)
     if not breaks.empty:
         before = len(panel)
         panel = drop_pre_break_history(panel, breaks)
-        print(f"смен номинала: {len(breaks)} у {breaks.symbol.nunique()} монет, "
-              f"отброшено баров до свопа: {before - len(panel):,}")
+        print(
+            f"смен номинала: {len(breaks)} у {breaks.symbol.nunique()} монет, "
+            f"отброшено баров до свопа: {before - len(panel):,}"
+        )
         top = breaks.nlargest(5, "ratio")[["symbol", "date", "ratio", "gap_days"]]
         for row in top.itertuples(index=False):
-            print(f"    {row.symbol:<12} {row.date:%Y-%m-%d}  "
-                  f"x{row.ratio:>8.1f}  пропуск {row.gap_days} дн.")
+            print(
+                f"    {row.symbol:<12} {row.date:%Y-%m-%d}  "
+                f"x{row.ratio:>8.1f}  пропуск {row.gap_days} дн."
+            )
 
     return panel.sort_values(["symbol", "date"]).reset_index(drop=True)
 
@@ -161,49 +185,59 @@ def delisting_dates(panel: pd.DataFrame) -> tuple[pd.Series, pd.Timestamp]:
     return last_bar, sample_end - pd.Timedelta(days=DEAD_BUFFER_DAYS)
 
 
+UNIVERSE_COLUMNS = ["date", "symbol", "close", "exit_close", "adv", "delisted"]
+
+
 def build(panel: pd.DataFrame, min_volume: float, survivorship_free: bool) -> pd.DataFrame:
     last_bar, dead_cutoff = delisting_dates(panel)
     alive_at_end = last_bar[last_bar > dead_cutoff].index
 
     close = panel.pivot_table(index="date", columns="symbol", values="close")
-    eligible = panel.copy()
-    eligible = eligible[
-        (eligible["history_days"] >= MIN_HISTORY_DAYS)
-        & (eligible["adv"] >= min_volume)
-    ]
+    eligible = panel[(panel["history_days"] >= MIN_HISTORY_DAYS) & (panel["adv"] >= min_volume)]
     if not survivorship_free:
         eligible = eligible[eligible["symbol"].isin(alive_at_end)]
 
     panel_end = panel["date"].max()
-    dates = sorted(close.index)
     rebal = [
-        d for d in dates
-        if d.weekday() == REBALANCE_WEEKDAY
-        and d + pd.Timedelta(days=HOLD_DAYS) <= panel_end
+        d
+        for d in close.index
+        if d.weekday() == REBALANCE_WEEKDAY and d + pd.Timedelta(days=HOLD_DAYS) <= panel_end
     ]
+    # Одна группировка вместо булева прохода по всей таблице на каждую из ~280
+    # дат ребаланса: в режиме --bias-grid build() вызывается двенадцать раз.
+    by_date = dict(tuple(eligible.groupby("date", sort=False)))
 
-    rows = []
+    parts = []
     for t in rebal:
-        members = eligible.loc[eligible["date"] == t, ["symbol", "close", "adv"]]
-        if members.empty:
+        members = by_date.get(t)
+        if members is None or members.empty:
             continue
 
         exit_date = t + pd.Timedelta(days=HOLD_DAYS)
-        for symbol, entry, adv in members.itertuples(index=False):
-            series = close[symbol]
-            future = series.loc[(series.index > t) & (series.index <= exit_date)].dropna()
+        # Цена выхода — последнее доступное закрытие ВНУТРИ недели удержания.
+        # ffill идёт только по окну (t, t+7], поэтому цена входа и всё, что
+        # было до неё, в выход просочиться не может.
+        window = close.loc[(close.index > t) & (close.index <= exit_date)]
+        exit_price = (
+            window.ffill().iloc[-1] if len(window) else pd.Series(np.nan, index=close.columns)
+        )
 
-            # Делистинг — это когда у пары ВООБЩЕ нет баров после даты выхода.
-            # Отсутствие бара ровно на дату выхода при живой паре — это дырка
-            # в торговле, а не смерть, и делистингом считаться не должно:
-            # иначе флаг ловит ещё и хвост выборки, где t+7 выходит за её край,
-            # и «сегодняшний список» получает 202 делистинга при нуле по смыслу.
-            delisted = last_bar[symbol] < exit_date
-            exit_price = future.iloc[-1] if len(future) else np.nan
+        part = members[["symbol", "close", "adv"]].copy()
+        part.insert(0, "date", t)
+        part["exit_close"] = part["symbol"].map(exit_price)
+        # Делистинг — это когда у пары ВООБЩЕ нет баров после даты выхода.
+        # Отсутствие бара ровно на дату выхода при живой паре — это дырка
+        # в торговле, а не смерть, и делистингом считаться не должно:
+        # иначе флаг ловит ещё и хвост выборки, где t+7 выходит за её край,
+        # и «сегодняшний список» получает 202 делистинга при нуле по смыслу.
+        part["delisted"] = part["symbol"].map(last_bar) < exit_date
+        parts.append(part)
 
-            rows.append((t, symbol, entry, exit_price, adv, delisted))
-
-    out = pd.DataFrame(rows, columns=["date", "symbol", "close", "exit_close", "adv", "delisted"])
+    out = (
+        pd.concat(parts, ignore_index=True)[UNIVERSE_COLUMNS]
+        if parts
+        else pd.DataFrame(columns=UNIVERSE_COLUMNS)
+    )
     out["fwd_ret_7d"] = out["exit_close"] / out["close"] - 1.0
     return out
 
@@ -231,8 +265,9 @@ def summarize(name: str, uni: pd.DataFrame) -> dict:
         "монет медиана": int(per_date.median()),
         "монет мин": int(per_date.min()),
         "делистингов": len(delisted),
-        "дох. на делистинге": (f"{trimmed_mean(delisted['fwd_ret_7d']):.2%}"
-                               if len(delisted) else "-"),
+        "дох. на делистинге": (
+            f"{trimmed_mean(delisted['fwd_ret_7d']):.2%}" if len(delisted) else "-"
+        ),
         "нед. дох. медиана": f"{returns.median():.3%}",
         "нед. дох. среднее": f"{trimmed_mean(returns):.3%}",
     }
@@ -240,17 +275,22 @@ def summarize(name: str, uni: pd.DataFrame) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--min-volume", type=float, default=1e6,
-                        help="порог среднего дневного оборота в USDT")
-    parser.add_argument("--grid", action="store_true",
-                        help="только показать размер вселенной по сетке порогов")
-    parser.add_argument("--bias-grid", action="store_true",
-                        help="смещение выживания по сетке порогов оборота")
+    parser.add_argument(
+        "--min-volume", type=float, default=1e6, help="порог среднего дневного оборота в USDT"
+    )
+    parser.add_argument(
+        "--grid", action="store_true", help="только показать размер вселенной по сетке порогов"
+    )
+    parser.add_argument(
+        "--bias-grid", action="store_true", help="смещение выживания по сетке порогов оборота"
+    )
     args = parser.parse_args()
 
     panel = add_rolling_features(load_panel())
-    print(f"панель: {len(panel):,} строк, {panel.symbol.nunique()} символов, "
-          f"{panel.date.min():%Y-%m-%d} .. {panel.date.max():%Y-%m-%d}\n")
+    print(
+        f"панель: {len(panel):,} строк, {panel.symbol.nunique()} символов, "
+        f"{panel.date.min():%Y-%m-%d} .. {panel.date.max():%Y-%m-%d}\n"
+    )
 
     if args.grid:
         print("размер вселенной по порогу оборота (survivorship-free):")
@@ -258,8 +298,10 @@ def main() -> int:
         for threshold in THRESHOLD_GRID:
             uni = build(panel, threshold, survivorship_free=True)
             per_date = uni.groupby("date")["symbol"].nunique()
-            print(f"{threshold:>12,.0f}{per_date.median():>10.0f}"
-                  f"{per_date.min():>7.0f}{per_date.max():>7.0f}")
+            print(
+                f"{threshold:>12,.0f}{per_date.median():>10.0f}"
+                f"{per_date.min():>7.0f}{per_date.max():>7.0f}"
+            )
         return 0
 
     if args.bias_grid:
@@ -267,16 +309,19 @@ def main() -> int:
         # снижении порога, потому что низкий порог пускает во вселенную те
         # самые умирающие монеты. Если оно не растёт — сломано построение.
         print("смещение выживания по порогу оборота:")
-        print(f"{'порог USDT':>12}{'монет':>8}{'делистингов':>13}"
-              f"{'разрыв/нед':>12}{'разрыв/год':>12}")
+        print(
+            f"{'порог USDT':>12}{'монет':>8}{'делистингов':>13}{'разрыв/нед':>12}{'разрыв/год':>12}"
+        )
         for threshold in THRESHOLD_GRID:
             free_u = build(panel, threshold, survivorship_free=True)
             biased_u = build(panel, threshold, survivorship_free=False)
             gap = free_u["fwd_ret_7d"].mean() - biased_u["fwd_ret_7d"].mean()
             n_coins = int(free_u.groupby("date")["symbol"].nunique().median())
-            print(f"{threshold:>12,.0f}{n_coins:>8}"
-                  f"{int(free_u['delisted'].sum()):>13}"
-                  f"{gap:>11.4%}{((1 + gap) ** 52 - 1):>12.2%}")
+            print(
+                f"{threshold:>12,.0f}{n_coins:>8}"
+                f"{int(free_u['delisted'].sum()):>13}"
+                f"{gap:>11.4%}{((1 + gap) ** WEEKS_PER_YEAR - 1):>12.2%}"
+            )
         return 0
 
     free = build(panel, args.min_volume, survivorship_free=True)
@@ -286,28 +331,37 @@ def main() -> int:
     free.to_parquet(OUT_DIR / "universe_survivorship_free.parquet", index=False)
     biased.to_parquet(OUT_DIR / "universe_biased_today.parquet", index=False)
 
-    report = pd.DataFrame([
-        summarize("survivorship-free", free),
-        summarize("сегодняшний список", biased),
-    ])
+    report = pd.DataFrame(
+        [
+            summarize("survivorship-free", free),
+            summarize("сегодняшний список", biased),
+        ]
+    )
     print(f"порог оборота: {args.min_volume:,.0f} USDT\n")
     print(report.to_string(index=False))
 
+    gap = trimmed_mean(free["fwd_ret_7d"]) - trimmed_mean(biased["fwd_ret_7d"])
+    print(f"\nсмещение выживания на недельной доходности (free минус biased): {gap:.4%}")
+    print(f"в годовом выражении: {((1 + gap) ** WEEKS_PER_YEAR - 1):.2%}")
+    print("для сравнения, Ammann et al. на equal-weighted: -0.934% в неделю, -62.19% в год")
+
+    # Стоп-кран раздела 7: неправдоподобная доходность означает незамеченную
+    # деноминацию или миграцию токена. Сорты по такой вселенной считать нельзя,
+    # поэтому шаг завершается ошибкой, а не предупреждением.
     extreme = free[free["fwd_ret_7d"].abs() > SANITY_RETURN]
     if len(extreme):
-        print(f"\nВНИМАНИЕ: {len(extreme)} наблюдений с |доходностью| > "
-              f"{SANITY_RETURN:.0%} за неделю. Это похоже на деноминацию или "
-              f"миграцию токена, а не на доходность — проверить перед сортами:")
-        print(extreme.nlargest(8, "fwd_ret_7d")[
-            ["date", "symbol", "close", "exit_close", "fwd_ret_7d"]
-        ].to_string(index=False))
+        print(
+            f"\nСТОП: {len(extreme)} наблюдений с |доходностью| > "
+            f"{SANITY_RETURN:.0%} за неделю. Это похоже на деноминацию или "
+            f"миграцию токена, а не на доходность — разобрать перед сортами:"
+        )
+        print(
+            extreme.nlargest(8, "fwd_ret_7d")[
+                ["date", "symbol", "close", "exit_close", "fwd_ret_7d"]
+            ].to_string(index=False)
+        )
+        return 1
 
-    gap = trimmed_mean(free["fwd_ret_7d"]) - trimmed_mean(biased["fwd_ret_7d"])
-    print(f"\nсмещение выживания на недельной доходности "
-          f"(free минус biased): {gap:.4%}")
-    print(f"в годовом выражении: {((1 + gap) ** 52 - 1):.2%}")
-    print(f"для сравнения, Ammann et al. на equal-weighted: -0.934% в неделю, "
-          f"-62.19% в год")
     return 0
 
 

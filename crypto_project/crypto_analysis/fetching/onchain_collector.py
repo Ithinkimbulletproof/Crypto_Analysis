@@ -19,14 +19,16 @@ On-chain / macro-crypto коллектор из БЕСПЛАТНЫХ источ�
 ETF-flows обновляются 1 раз в день после закрытия рынка США (~23:00 UTC).
 Скачиваем один раз в сутки + backfill.
 """
-import csv
-import io
+
+import contextlib
 import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 
-import requests
+from crypto_analysis.fetching import _http
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.fetching.coin_registry import BASE_BY_CG_ID, CG_ID_BY_BASE
 
 try:
     import cloudscraper  # optional; used only for Cloudflare-protected pages (Farside)
@@ -47,8 +49,7 @@ BROWSER_UA = (
 BROWSER_HEADERS = {
     "User-Agent": BROWSER_UA,
     "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,*/*;q=0.8"
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
     ),
     "Accept-Language": "en-US,en;q=0.9",
     "Accept-Encoding": "gzip, deflate",
@@ -57,19 +58,8 @@ BROWSER_HEADERS = {
 }
 
 
-# CoinGecko IDs для crypto_symbol → coin_id
-COINGECKO_COIN_IDS = {
-    "BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana",
-    "BNB": "binancecoin", "XRP": "ripple", "ADA": "cardano",
-    "DOGE": "dogecoin", "DOT": "polkadot", "AVAX": "avalanche-2",
-    "LINK": "chainlink", "NEAR": "near", "SUI": "sui",
-    "APT": "aptos", "TON": "the-open-network", "INJ": "injective-protocol",
-    "SEI": "sei-network", "TIA": "celestia", "JUP": "jupiter-exchange-solana",
-    "ATOM": "cosmos", "UNI": "uniswap", "RUNE": "thorchain",
-    "ARB": "arbitrum", "OP": "optimism", "MATIC": "matic-network",
-    "LTC": "litecoin", "BCH": "bitcoin-cash", "TRX": "tron",
-    "FIL": "filecoin", "ICP": "internet-computer", "ETC": "ethereum-classic",
-}
+# CoinGecko IDs для crypto_symbol → coin_id (единый справочник: coin_registry)
+COINGECKO_COIN_IDS = CG_ID_BY_BASE
 
 FARSIDE_BTC_ETF_URL = "https://farside.co.uk/btc/"  # HTML, парсится через regex
 
@@ -77,32 +67,24 @@ FARSIDE_BTC_ETF_URL = "https://farside.co.uk/btc/"  # HTML, парсится ч�
 # Helpers
 # ============================================================
 
+
 def _get_json(url: str, params: dict | None = None) -> dict | list | None:
-    try:
-        resp = requests.get(
-            url, params=params, timeout=REQUEST_TIMEOUT,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-        )
-        if resp.status_code == 429:
-            logger.warning("Rate limited at %s, backing off 30s", url)
-            time.sleep(30)
-            return None
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        logger.warning("GET %s failed: %s", url, e)
-        return None
+    """GET JSON через общий HTTP-слой (ретраи и обработка 429 — там)."""
+    return _http.get_json(
+        url,
+        params=params,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        timeout=REQUEST_TIMEOUT,
+        label="Onchain",
+        log=logger,
+    )
 
 
 def _get_text(url: str, browser: bool = False) -> str | None:
     headers = BROWSER_HEADERS if browser else {"User-Agent": USER_AGENT}
-    try:
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT, headers=headers)
-        resp.raise_for_status()
-        return resp.text
-    except Exception as e:
-        logger.warning("GET %s failed: %s", url, e)
-        return None
+    return _http.get_text(
+        url, headers=headers, timeout=REQUEST_TIMEOUT, label="Onchain", log=logger
+    )
 
 
 def _get_text_cloudflare(url: str) -> str | None:
@@ -132,46 +114,44 @@ def _save_metrics(rows: list[dict]) -> int:
     if not rows:
         return 0
     from crypto_analysis.models import OnchainData
-    from django.db import close_old_connections
 
-    close_old_connections()
-    objs = [OnchainData(**r) for r in rows]
-    try:
-        OnchainData.objects.bulk_create(objs, ignore_conflicts=True)
-        return len(objs)
-    except Exception:
-        logger.exception("OnchainData bulk_create failed")
-        saved = 0
-        for o in objs:
-            try:
-                o.save()
-                saved += 1
-            except Exception:
-                pass
-        return saved
+    return bulk_save_with_fallback(
+        OnchainData,
+        [OnchainData(**r) for r in rows],
+        log=logger,
+        label="onchain",
+        ignore_conflicts=True,
+        per_object_fallback=True,
+    )
 
 
 # ============================================================
 # 1. CoinGecko /global (BTC/ETH dominance, total mcap, 24h vol)
 # ============================================================
 
+
 def fetch_coingecko_global() -> list[dict]:
     data = _get_json("https://api.coingecko.com/api/v3/global")
     if not data or "data" not in data:
         return []
     d = data["data"]
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     mcap_pct = d.get("market_cap_percentage", {})
     rows = []
 
     def _row(metric, value, raw=None, symbol="GLOBAL"):
         if value is None:
             return
-        rows.append({
-            "symbol": symbol, "timestamp": now,
-            "source": "coingecko_global", "metric_name": metric,
-            "value": float(value), "raw_value": float(raw) if raw is not None else None,
-        })
+        rows.append(
+            {
+                "symbol": symbol,
+                "timestamp": now,
+                "source": "coingecko_global",
+                "metric_name": metric,
+                "value": float(value),
+                "raw_value": float(raw) if raw is not None else None,
+            }
+        )
 
     _row("btc_dominance_pct", mcap_pct.get("btc"))
     _row("eth_dominance_pct", mcap_pct.get("eth"))
@@ -190,12 +170,13 @@ def fetch_coingecko_global() -> list[dict]:
 # 2. CoinGecko /global/decentralized_finance_defi (DeFi TVL)
 # ============================================================
 
+
 def fetch_coingecko_defi() -> list[dict]:
     data = _get_json("https://api.coingecko.com/api/v3/global/decentralized_finance_defi")
     if not data or "data" not in data:
         return []
     d = data["data"]
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     rows = []
 
     def _num(x):
@@ -221,11 +202,16 @@ def fetch_coingecko_defi() -> list[dict]:
     ]:
         if val is None:
             continue
-        rows.append({
-            "symbol": "GLOBAL", "timestamp": now,
-            "source": "coingecko_defi", "metric_name": metric,
-            "value": val, "raw_value": None,
-        })
+        rows.append(
+            {
+                "symbol": "GLOBAL",
+                "timestamp": now,
+                "source": "coingecko_defi",
+                "metric_name": metric,
+                "value": val,
+                "raw_value": None,
+            }
+        )
     return rows
 
 
@@ -233,10 +219,11 @@ def fetch_coingecko_defi() -> list[dict]:
 # 3. CoinGecko per-coin circulating/total supply
 # ============================================================
 
+
 def fetch_coingecko_coin_supply(symbols: list[str]) -> list[dict]:
     """symbols like ['BTC', 'ETH', ...]; для неизвестных пар просто пропустит."""
     rows = []
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     ids = [COINGECKO_COIN_IDS[s] for s in symbols if s in COINGECKO_COIN_IDS]
     if not ids:
         return []
@@ -249,10 +236,9 @@ def fetch_coingecko_coin_supply(symbols: list[str]) -> list[dict]:
     if not isinstance(data, list):
         return []
 
-    id_to_symbol = {v: k for k, v in COINGECKO_COIN_IDS.items()}
     for coin in data:
         cid = coin.get("id")
-        sym = id_to_symbol.get(cid)
+        sym = BASE_BY_CG_ID.get(cid)
         if not sym:
             continue
         for metric, val in [
@@ -268,11 +254,16 @@ def fetch_coingecko_coin_supply(symbols: list[str]) -> list[dict]:
             if val is None:
                 continue
             try:
-                rows.append({
-                    "symbol": sym, "timestamp": now,
-                    "source": "coingecko_coin", "metric_name": metric,
-                    "value": float(val), "raw_value": None,
-                })
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "timestamp": now,
+                        "source": "coingecko_coin",
+                        "metric_name": metric,
+                        "value": float(val),
+                        "raw_value": None,
+                    }
+                )
             except (TypeError, ValueError):
                 continue
     return rows
@@ -282,11 +273,12 @@ def fetch_coingecko_coin_supply(symbols: list[str]) -> list[dict]:
 # 4. DefiLlama stablecoins (free, без ключа)
 # ============================================================
 
+
 def fetch_defillama_stablecoins() -> list[dict]:
     data = _get_json("https://stablecoins.llama.fi/stablecoins?includePrices=false")
     if not data or "peggedAssets" not in data:
         return []
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
 
     total_supply = 0.0
     per_coin = {}  # symbol → supply_usd
@@ -303,18 +295,27 @@ def fetch_defillama_stablecoins() -> list[dict]:
         if sym in ("USDT", "USDC", "DAI", "TUSD", "FDUSD", "USDE", "PYUSD"):
             per_coin[sym] = circ_f
 
-    rows = [{
-        "symbol": "GLOBAL", "timestamp": now,
-        "source": "defillama_stables", "metric_name": "stablecoin_mcap_total_usd",
-        "value": total_supply, "raw_value": None,
-    }]
-    for sym, val in per_coin.items():
-        rows.append({
-            "symbol": "GLOBAL", "timestamp": now,
+    rows = [
+        {
+            "symbol": "GLOBAL",
+            "timestamp": now,
             "source": "defillama_stables",
-            "metric_name": f"stable_{sym}_supply_usd",
-            "value": val, "raw_value": None,
-        })
+            "metric_name": "stablecoin_mcap_total_usd",
+            "value": total_supply,
+            "raw_value": None,
+        }
+    ]
+    for sym, val in per_coin.items():
+        rows.append(
+            {
+                "symbol": "GLOBAL",
+                "timestamp": now,
+                "source": "defillama_stables",
+                "metric_name": f"stable_{sym}_supply_usd",
+                "value": val,
+                "raw_value": None,
+            }
+        )
     return rows
 
 
@@ -367,7 +368,7 @@ def fetch_farside_btc_etf_flows() -> list[dict]:
     for m in _FARSIDE_ROW_RE.finditer(html):
         date_str, inner = m.group(1), m.group(2)
         try:
-            dt = datetime.strptime(date_str, "%d %b %Y").replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(date_str, "%d %b %Y").replace(tzinfo=UTC)
         except ValueError:
             continue
         cells = _FARSIDE_CELL_RE.findall(inner)
@@ -382,11 +383,16 @@ def fetch_farside_btc_etf_flows() -> list[dict]:
                 break
         if net_flow_m is None:
             continue
-        rows.append({
-            "symbol": "BTC", "timestamp": dt,
-            "source": "farside_etf", "metric_name": "btc_spot_etf_net_flow_usd_daily",
-            "value": net_flow_m * 1_000_000.0, "raw_value": net_flow_m,
-        })
+        rows.append(
+            {
+                "symbol": "BTC",
+                "timestamp": dt,
+                "source": "farside_etf",
+                "metric_name": "btc_spot_etf_net_flow_usd_daily",
+                "value": net_flow_m * 1_000_000.0,
+                "raw_value": net_flow_m,
+            }
+        )
     logger.info("FarSide BTC ETF: parsed %d daily rows", len(rows))
     return rows
 
@@ -395,26 +401,31 @@ def fetch_farside_btc_etf_flows() -> list[dict]:
 # 6. Blockchair BTC/ETH chain stats
 # ============================================================
 
+
 def _fetch_blockchair_stats(chain: str, sym: str) -> list[dict]:
     """chain='bitcoin' | 'ethereum'; sym='BTC' | 'ETH'."""
     data = _get_json(f"https://api.blockchair.com/{chain}/stats")
     if not data or "data" not in data:
         return []
     d = data["data"]
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
 
     rows = []
+
     def _row(metric, val):
         if val is None:
             return
-        try:
-            rows.append({
-                "symbol": sym, "timestamp": now,
-                "source": f"blockchair_{sym.lower()}",
-                "metric_name": metric, "value": float(val), "raw_value": None,
-            })
-        except (TypeError, ValueError):
-            pass
+        with contextlib.suppress(TypeError, ValueError):
+            rows.append(
+                {
+                    "symbol": sym,
+                    "timestamp": now,
+                    "source": f"blockchair_{sym.lower()}",
+                    "metric_name": metric,
+                    "value": float(val),
+                    "raw_value": None,
+                }
+            )
 
     _row("mempool_tx_count", d.get("mempool_transactions"))
     _row("mempool_size_bytes", d.get("mempool_size"))
@@ -447,8 +458,9 @@ def fetch_blockchair_eth() -> list[dict]:
 # 7. Mempool.space — BTC real-time mempool / fees
 # ============================================================
 
+
 def fetch_mempool_space() -> list[dict]:
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     rows = []
 
     fees = _get_json("https://mempool.space/api/v1/fees/recommended")
@@ -463,11 +475,16 @@ def fetch_mempool_space() -> list[dict]:
             val = fees.get(key)
             if val is None:
                 continue
-            rows.append({
-                "symbol": "BTC", "timestamp": now,
-                "source": "mempool_space", "metric_name": metric,
-                "value": float(val), "raw_value": None,
-            })
+            rows.append(
+                {
+                    "symbol": "BTC",
+                    "timestamp": now,
+                    "source": "mempool_space",
+                    "metric_name": metric,
+                    "value": float(val),
+                    "raw_value": None,
+                }
+            )
 
     mempool = _get_json("https://mempool.space/api/mempool")
     if isinstance(mempool, dict):
@@ -479,28 +496,36 @@ def fetch_mempool_space() -> list[dict]:
             val = mempool.get(key)
             if val is None:
                 continue
-            rows.append({
-                "symbol": "BTC", "timestamp": now,
-                "source": "mempool_space", "metric_name": metric,
-                "value": float(val), "raw_value": None,
-            })
+            rows.append(
+                {
+                    "symbol": "BTC",
+                    "timestamp": now,
+                    "source": "mempool_space",
+                    "metric_name": metric,
+                    "value": float(val),
+                    "raw_value": None,
+                }
+            )
 
     hashrate = _get_json("https://mempool.space/api/v1/mining/hashrate/3d")
     if isinstance(hashrate, dict):
         curr = hashrate.get("currentHashrate")
-        curr_diff = hashrate.get("currentDifficulty")
         if curr is not None:
-            rows.append({
-                "symbol": "BTC", "timestamp": now,
-                "source": "mempool_space", "metric_name": "hashrate_eh_s",
-                "value": float(curr) / 1e18, "raw_value": float(curr),
-            })
-        if curr_diff is not None:
-            rows.append({
-                "symbol": "BTC", "timestamp": now,
-                "source": "mempool_space", "metric_name": "difficulty",
-                "value": float(curr_diff), "raw_value": None,
-            })
+            rows.append(
+                {
+                    "symbol": "BTC",
+                    "timestamp": now,
+                    "source": "mempool_space",
+                    "metric_name": "hashrate_eh_s",
+                    "value": float(curr) / 1e18,
+                    "raw_value": float(curr),
+                }
+            )
+        # currentDifficulty здесь намеренно НЕ пишем: ту же величину под тем же
+        # metric_name='difficulty' даёт Blockchair (медленный цикл). Два источника
+        # с разной периодичностью делали колонку onchain_difficulty зависимой от
+        # расписания коллектора, а не от данных: get_onchain_df пивотит по
+        # metric_name с aggfunc='last' и не смотрит на source.
 
     return rows
 
@@ -509,10 +534,15 @@ def fetch_mempool_space() -> list[dict]:
 # Orchestration
 # ============================================================
 
+
 def collect_onchain_fast(symbols: list[str] | None = None) -> int:
     """
     Быстрый цикл: метрики, которые часто меняются (global mcap, mempool, fees).
     Цель: каждые 5-10 минут.
+
+    ``symbols`` не используется: быстрый цикл собирает только глобальные и
+    BTC-метрики. Параметр оставлен ради единообразия вызова с
+    ``collect_onchain_slow`` (обе функции вызываются из одной команды).
     """
     rows = []
     rows.extend(fetch_coingecko_global())
@@ -536,8 +566,9 @@ def collect_onchain_slow(symbols: list[str] | None = None) -> int:
     time.sleep(1.5)
 
     if symbols:
-        base_syms = [s.replace("USDT", "").replace("/USDT", "").replace("_USDT", "")
-                     for s in symbols]
+        base_syms = [
+            s.replace("USDT", "").replace("/USDT", "").replace("_USDT", "") for s in symbols
+        ]
         base_syms = list(dict.fromkeys(base_syms))
         rows.extend(fetch_coingecko_coin_supply(base_syms))
         time.sleep(2.0)
@@ -555,34 +586,3 @@ def collect_onchain_slow(symbols: list[str] | None = None) -> int:
     n = _save_metrics(rows)
     logger.info("Onchain SLOW cycle: +%d rows (DeFi, stables, chain stats, ETF flows)", n)
     return n
-
-
-def collect_onchain_loop(
-    fast_interval_min: int = 10,
-    slow_interval_min: int = 60,
-    symbols: list[str] | None = None,
-):
-    """
-    Бесконечный цикл с двумя таймингами.
-    """
-    logger.info(
-        "Onchain collector loop started (fast=%d min, slow=%d min, symbols=%d)",
-        fast_interval_min, slow_interval_min, len(symbols or []),
-    )
-    last_slow = 0.0
-    slow_sec = slow_interval_min * 60
-
-    while True:
-        try:
-            collect_onchain_fast(symbols)
-        except Exception:
-            logger.exception("Onchain fast cycle error")
-
-        if time.time() - last_slow >= slow_sec:
-            try:
-                collect_onchain_slow(symbols)
-                last_slow = time.time()
-            except Exception:
-                logger.exception("Onchain slow cycle error")
-
-        time.sleep(fast_interval_min * 60)

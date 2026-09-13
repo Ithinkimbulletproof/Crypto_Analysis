@@ -1,4 +1,5 @@
 """Тесты HRP allocation (Фаза 4.4) — чистый evaluator."""
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -48,12 +49,14 @@ class TestHRPWeights:
 
     def test_clustered_structure(self):
         # два кластера: (a1,a2) сильно коррелированы, (b1,b2) сильно коррелированы
-        cov = np.array([
-            [0.02, 0.018, 0.0, 0.0],
-            [0.018, 0.02, 0.0, 0.0],
-            [0.0, 0.0, 0.02, 0.018],
-            [0.0, 0.0, 0.018, 0.02],
-        ])
+        cov = np.array(
+            [
+                [0.02, 0.018, 0.0, 0.0],
+                [0.018, 0.02, 0.0, 0.0],
+                [0.0, 0.0, 0.02, 0.018],
+                [0.0, 0.0, 0.018, 0.02],
+            ]
+        )
         w = hrp_weights(_returns(["a1", "a2", "b1", "b2"], cov))
         assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
         assert all(v > 0 for v in w.values())

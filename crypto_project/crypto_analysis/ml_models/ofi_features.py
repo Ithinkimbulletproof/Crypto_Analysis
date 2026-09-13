@@ -14,6 +14,7 @@ ob_pressure_score / ob_imbalance_* (УРОВЕНЬ дисбаланса в мо�
 Инварианты: look-ahead-safe (diff/shift только назад) + chunk-aware (поток не
 пересекает chunk_id/series). No-op если нет ни depth-, ни best-колонок.
 """
+
 from __future__ import annotations
 
 import logging
@@ -21,28 +22,30 @@ import logging
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.ml_models._chunk_utils import EPS as _EPS
+from crypto_analysis.ml_models._chunk_utils import (
+    MIN_PERIODS_FRAC_DEFAULT as MIN_PERIODS_FRAC,
+)
+from crypto_analysis.ml_models._chunk_utils import (
+    apply_per_group,
+    chunk_zscore,
+    group_cols,
+)
+
 logger = logging.getLogger(__name__)
 
 ZWINDOW = 24
 MA_WINDOW = 6
-MIN_PERIODS_FRAC = 1.0 / 3.0
-_EPS = 1e-9
 
 OFI_DEPTH_COLUMNS = (
-    "ofi_depth", "ofi_depth_norm", "ofi_depth_zscore",
-    "ofi_depth_ma_6h", "ofi_sign_persistence",
+    "ofi_depth",
+    "ofi_depth_norm",
+    "ofi_depth_zscore",
+    "ofi_depth_ma_6h",
+    "ofi_sign_persistence",
 )
 OFI_BEST_COLUMNS = ("ofi_best", "ofi_best_zscore")
 OFI_FEATURE_COLUMNS = OFI_DEPTH_COLUMNS + OFI_BEST_COLUMNS
-
-
-def _group_cols(df: pd.DataFrame, series_col: str, chunk_col: str) -> list[str]:
-    cols: list[str] = []
-    if series_col in df.columns and df[series_col].nunique(dropna=False) > 1:
-        cols.append(series_col)
-    if chunk_col in df.columns:
-        cols.append(chunk_col)
-    return cols
 
 
 def add_ofi_features(
@@ -57,28 +60,21 @@ def add_ofi_features(
         return df.copy() if df is not None else df
 
     has_depth = "ob_total_bid_depth" in df.columns and "ob_total_ask_depth" in df.columns
-    has_best = all(c in df.columns for c in (
-        "ob_best_bid_price", "ob_best_bid_size",
-        "ob_best_ask_price", "ob_best_ask_size",
-    ))
+    has_best = all(
+        c in df.columns
+        for c in (
+            "ob_best_bid_price",
+            "ob_best_bid_size",
+            "ob_best_ask_price",
+            "ob_best_ask_size",
+        )
+    )
     if not has_depth and not has_best:
         return df.copy()
 
     out = df.copy()
     min_periods = max(2, int(zwindow * MIN_PERIODS_FRAC))
-    group_cols = _group_cols(out, series_col, chunk_col)
-
-    def _zscore_into(value: pd.Series, target: pd.Series) -> None:
-        def _apply(idx):
-            v = value.loc[idx]
-            m = v.rolling(zwindow, min_periods=min_periods).mean()
-            s = v.rolling(zwindow, min_periods=min_periods).std()
-            target.loc[idx] = (v - m) / s.where(s > _EPS, np.nan)
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply(g.index)
-        else:
-            _apply(out.index)
+    gcols = group_cols(out, series_col, chunk_col)
 
     # ── Depth-OFI ──────────────────────────────────────────────────────
     if has_depth:
@@ -98,20 +94,14 @@ def add_ofi_features(
             run = sign.groupby(block).cumcount() + 1
             streak.loc[idx] = (run * sign).to_numpy()
 
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply_depth(g.index)
-        else:
-            _apply_depth(out.index)
+        apply_per_group(out, gcols, _apply_depth)
 
         out["ofi_depth"] = ofi
         total = (bid + ask).where((bid + ask) > _EPS, np.nan)
         out["ofi_depth_norm"] = (ofi / total).clip(-1.0, 1.0)
         out["ofi_depth_ma_6h"] = ma
         out["ofi_sign_persistence"] = streak
-        z = pd.Series(np.nan, index=out.index)
-        _zscore_into(ofi, z)
-        out["ofi_depth_zscore"] = z
+        out["ofi_depth_zscore"] = chunk_zscore(out, ofi, gcols, zwindow, min_periods)
 
     # ── Best-level Cont OFI ────────────────────────────────────────────
     if has_best:
@@ -133,15 +123,9 @@ def add_ofi_features(
             e[Pb1.isna()] = np.nan
             ofi_b.loc[idx] = e.to_numpy()
 
-        if group_cols:
-            for _, g in out.groupby(group_cols, sort=False, dropna=False):
-                _apply_best(g.index)
-        else:
-            _apply_best(out.index)
+        apply_per_group(out, gcols, _apply_best)
 
         out["ofi_best"] = ofi_b
-        zb = pd.Series(np.nan, index=out.index)
-        _zscore_into(ofi_b, zb)
-        out["ofi_best_zscore"] = zb
+        out["ofi_best_zscore"] = chunk_zscore(out, ofi_b, gcols, zwindow, min_periods)
 
     return out

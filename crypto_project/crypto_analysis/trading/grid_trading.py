@@ -15,91 +15,79 @@ Grid Trading — спотовый грид для боковика (HMM state 0)
 При появлении сигнала грид автоматически не закрывается.
 """
 
+import csv
 import json
 import logging
-from dataclasses import dataclass, asdict, replace
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
 
 from crypto_analysis.trading.bybit_executor import (
-    get_session,
-    get_spot_instrument_info,
-    check_balance,
-    place_spot_limit_order,
-    place_spot_market_order,
+    calc_order_qty,
     cancel_all_spot_orders,
     cancel_spot_order,
+    check_balance,
+    floor_to_step,
+    get_coin_available_balance,
+    get_session,
+    get_spot_instrument_info,
     get_spot_open_orders,
     get_spot_order_detail,
-    calc_order_qty,
-    get_coin_balance,
-    get_coin_available_balance,
+    place_spot_limit_order,
+    place_spot_market_order,
 )
-
 from crypto_analysis.trading.strategy_config import (
+    ADX_WINDOW,
+    GRID_ATR_WINDOW,
+    GRID_BB_WINDOW,
+    GRID_BLOCK_STRONG_SIGNAL,
+    GRID_BUY_PENDING_STALE_HOURS,
+    GRID_FEE_FLOOR_ENABLED,
     GRID_FEE_PER_FILL,
-    DATA_DIR,
+    GRID_FILLS_SCALE_MAX,
+    GRID_FILLS_SCALE_MIN,
+    GRID_IDEAL_ATR_PRICE_PCT,
+    GRID_IDEAL_BB_WIDTH_PCT,
+    GRID_MAX_ADX,
+    GRID_MAX_OPEN_FILLS,
+    GRID_MIN_NET_EDGE,
+    GRID_MIN_RANGE_PCT,
+    GRID_MIN_STEP_ATR_MULT,
+    GRID_NUM_LEVELS,
+    GRID_ORDER_SIZE_USD,
+    GRID_POSITIONS_FILE,
+    GRID_RECENTER_BB_MULT,
+    GRID_SHADOW_HALF_LIFE_HI,
+    GRID_SHADOW_HALF_LIFE_LO,
+    GRID_SHADOW_HURST_MR_MAX,
+    GRID_SHADOW_REGIME_ENABLED,
+    GRID_SHADOW_TAIL_BARS,
+    GRID_SIZE_SCALE_MAX,
+    GRID_SIZE_SCALE_MIN,
+    GRID_STALE_HOURS,
+    GRID_TRADES_CSV,
+)
+from crypto_analysis.trading.strategy_utils import (
+    compute_adx_last,
+    compute_atr_series,
+    compute_bb_series,
 )
 
 logger = logging.getLogger(__name__)
 
-# =====================================================================
-# Константы грида — единый источник истины для live и backtest
-# =====================================================================
-GRID_ORDER_SIZE_USD = 5.0       # размер ордера на уровень ($)
-GRID_NUM_LEVELS = 10            # макс. кол-во уровней
-GRID_MAX_OPEN_FILLS = 3         # макс. незакрытых buy-fills (контроль риска)
-GRID_BB_WINDOW = 20             # окно Bollinger Bands
-GRID_MIN_RANGE_PCT = 0.03       # мин. ширина BB для активации (3%)
-GRID_ATR_WINDOW = 14            # окно ATR для мин. grid spacing
-GRID_MIN_STEP_ATR_MULT = 1.0   # мин. step = ATR × множитель
-GRID_STALE_HOURS = 24           # TTL bought-уровня: после этого — market sell и сброс
-GRID_BUY_PENDING_STALE_HOURS = 48  # TTL неисполненного buy-ордера: после этого — отмена
-GRID_RECENTER_BB_MULT = 2.0     # если цена ушла > 2× BB width — перестроить сетку
-_GRID_DIR = Path(__file__).resolve().parent.parent.parent / DATA_DIR
-GRID_POSITIONS_FILE = str(_GRID_DIR / "grid_positions.json")
-
-# =====================================================================
-# Grid: ADX-фильтр + адаптивный sizing
-# =====================================================================
-GRID_MAX_ADX = 30.0                # не грид, если ADX > порога (тренд)
-GRID_BLOCK_STRONG_SIGNAL = False   # ML-фильтр отключён
-
-# Адаптивный sizing: раз ADX отсёк плохие бары, в оставшихся можно быть агрессивнее
-GRID_SIZE_SCALE_MIN = 0.7          # мин. множитель размера ордера (не ниже 70% от базы)
-GRID_SIZE_SCALE_MAX = 2.5          # макс. множитель (до $5 при широком канале)
-GRID_FILLS_SCALE_MIN = 3           # мин. одновременных fill-ов (как в старой версии)
-GRID_FILLS_SCALE_MAX = 5           # макс. одновременных fill-ов при низком ADX
-
-GRID_IDEAL_BB_WIDTH_PCT = 0.04     # BB width при котором order_size = 1× базы
-GRID_IDEAL_ATR_PRICE_PCT = 0.02    # ATR/price при котором step_mult = 1×
-
-# Per-currency overrides: {"BTC_USDT": {"order_size_usd": 3.0, "max_fills": 4, "max_adx": 25}}
-GRID_CURRENCY_CONFIG: dict[str, dict] = {}
-
-# =====================================================================
-# G0.4 — Fee-floor guard
-# Спот round-trip ≈ GRID_FEE_PER_FILL (maker buy + maker sell). Шаг сетки
-# должен покрывать комиссии + минимальный чистый edge, иначе каждый круг в
-# минус. Узкие сетки раздвигаются до прибыльного шага (не отключаются).
-# =====================================================================
-GRID_FEE_FLOOR_ENABLED = True
-GRID_MIN_NET_EDGE = 0.0005          # доп. чистый edge сверх round-trip-fee (0.05%)
-
-# =====================================================================
-# G0.5 — Shadow режим-фичи (OU half-life / Hurst), ТОЛЬКО ЛОГ
-# Считаем на хвосте df и логируем, что решил бы augment-гейт. Поведение
-# грида НЕ меняем (пороги подберёт харнесс в G1). Окно Hurst=128 — нижняя
-# граница надёжности, поэтому опираемся и на hurst_regime, не только сырое H.
-# =====================================================================
-GRID_SHADOW_REGIME_ENABLED = True
-GRID_SHADOW_TAIL_BARS = 400         # хвост для расчёта (покрывает окно Hurst=128 + warm-up)
-GRID_SHADOW_HALF_LIFE_LO = 2.0      # торгуемый коридор half-life (бары) — нижняя
-GRID_SHADOW_HALF_LIFE_HI = 48.0     # верхняя
-GRID_SHADOW_HURST_MR_MAX = 0.45     # H < порог → mean-reverting (анти-персистентный)
+# Все константы сетки (GRID_*) живут в strategy_config — он объявлен единым
+# источником истины. Здесь только реализация. Имена импортированы выше и
+# доступны как grid_trading.GRID_* для бэктеста, тюнера и тестов.
+#
+# Пояснения к группам:
+#   * GRID_FEE_FLOOR_ENABLED / GRID_MIN_NET_EDGE (G0.4) — шаг сетки должен
+#     покрывать round-trip-комиссию + чистый edge, иначе каждый круг в минус;
+#   * GRID_SHADOW_* (G0.5) — OU half-life / Hurst считаются на хвосте df и
+#     ТОЛЬКО логируются: поведение грида они не меняют.
 
 
 # =====================================================================
@@ -109,6 +97,7 @@ GRID_SHADOW_HURST_MR_MAX = 0.45     # H < порог → mean-reverting (ант�
 @dataclass(frozen=True)
 class GridParams:
     """Тюнящиеся параметры грида. Дефолты повторяют модульные константы."""
+
     order_size_usd: float = GRID_ORDER_SIZE_USD
     num_levels: int = GRID_NUM_LEVELS
     max_fills: int = GRID_MAX_OPEN_FILLS
@@ -116,7 +105,7 @@ class GridParams:
     min_range_pct: float = GRID_MIN_RANGE_PCT
     atr_window: int = GRID_ATR_WINDOW
     min_step_atr_mult: float = GRID_MIN_STEP_ATR_MULT
-    stale_hours: int = GRID_STALE_HOURS
+    stale_hours: int = GRID_STALE_HOURS  # ЧАСЫ удержания уровня (и в live, и в бэктесте)
     recenter_bb_mult: float = GRID_RECENTER_BB_MULT
     max_adx: float = GRID_MAX_ADX
     size_scale_min: float = GRID_SIZE_SCALE_MIN
@@ -148,6 +137,43 @@ def apply_fee_floor(
     return max(grid_step, min_step)
 
 
+# =====================================================================
+# Журнал реальных кругов сетки (buy-fill -> sell-fill)
+# =====================================================================
+GRID_TRADE_CSV_FIELDS = (
+    "closed_at",
+    "currency",
+    "level_price",
+    "buy_price",
+    "sell_price",
+    "qty",
+    "gross_pnl_usd",
+    "fee_usd",
+    "net_pnl_usd",
+)
+
+
+def _append_grid_trade(row: dict) -> None:
+    """Дописать закрытый круг сетки в GRID_TRADES_CSV.
+
+    Раньше «прибыль» существовала только оценкой в logger.info (шаг сетки ×
+    номинальный размер ордера), а фактические цены исполнения выбрасывались —
+    сверить грид с биржей было нечем. Здесь пишутся ФАКТИЧЕСКИЕ цены обеих
+    сторон круга.
+    """
+    try:
+        path = Path(GRID_TRADES_CSV)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not path.exists() or os.path.getsize(path) == 0
+        with open(path, "a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(GRID_TRADE_CSV_FIELDS))
+            if write_header:
+                writer.writeheader()
+            writer.writerow({k: row.get(k) for k in GRID_TRADE_CSV_FIELDS})
+    except Exception as e:
+        logger.warning(f"[GRID] не удалось записать круг сетки в {GRID_TRADES_CSV}: {e}")
+
+
 def _shadow_f(val) -> float | None:
     """Безопасно привести значение фичи к float или None (для лога shadow)."""
     try:
@@ -162,8 +188,8 @@ def _compute_shadow_regime(df: pd.DataFrame) -> dict | None:
     """G0.5: посчитать OU half-life + Hurst на хвосте df и вернуть, что решил бы
     augment-гейт. ЛОГ-ОНЛИ — грид не меняет. None при ошибке/нехватке данных."""
     try:
-        from crypto_analysis.ml_models.ou_features import add_ou_features
         from crypto_analysis.ml_models.complexity_features import add_complexity_features
+        from crypto_analysis.ml_models.ou_features import add_ou_features
     except Exception as e:  # pragma: no cover - зависит от окружения
         logger.debug(f"[GRID-SHADOW] импорт фич не удался: {e}")
         return None
@@ -180,7 +206,8 @@ def _compute_shadow_regime(df: pd.DataFrame) -> dict | None:
         hurst_regime = last.get("hurst_regime")
 
         hl_ok = (
-            hl is not None and not pd.isna(hl)
+            hl is not None
+            and not pd.isna(hl)
             and GRID_SHADOW_HALF_LIFE_LO <= float(hl) <= GRID_SHADOW_HALF_LIFE_HI
         )
         mr_ok = bool(is_mr) if (is_mr is not None and not pd.isna(is_mr)) else False
@@ -227,11 +254,10 @@ def compute_grid_params(
         active, order_size_usd, max_fills, step_mult, block_reason
     """
     p = params if params is not None else DEFAULT_GRID_PARAMS
-    cur_cfg = GRID_CURRENCY_CONFIG.get(currency, {})
-    base_size = cur_cfg.get("order_size_usd", p.order_size_usd)
-    base_fills = cur_cfg.get("max_fills", p.max_fills)
-    min_bb = cur_cfg.get("min_bb_pct", p.min_range_pct)
-    max_adx = cur_cfg.get("max_adx", p.max_adx)
+    base_size = p.order_size_usd
+    base_fills = p.max_fills
+    min_bb = p.min_range_pct
+    max_adx = p.max_adx
 
     result = {
         "active": False,
@@ -303,6 +329,7 @@ def get_hmm_state(currency: str, df: pd.DataFrame) -> int:
     if currency not in _hmm_cache:
         try:
             from crypto_analysis.ml_models.hmm_regime import load_hmm
+
             model = load_hmm(currency, "24h")
             _hmm_cache[currency] = model
         except Exception as e:
@@ -315,6 +342,7 @@ def get_hmm_state(currency: str, df: pd.DataFrame) -> int:
 
     try:
         from crypto_analysis.ml_models.hmm_regime import predict_regime
+
         result = predict_regime(model, df)
         return result["state"]
     except Exception as e:
@@ -323,33 +351,31 @@ def get_hmm_state(currency: str, df: pd.DataFrame) -> int:
 
 
 # =====================================================================
-# Bollinger Bands & ATR (синхрон с backtest._compute_bb / _compute_atr)
+# Bollinger Bands & ATR — общие реализации из strategy_utils
+#
+# Раньше здесь лежали свои копии, причём BB считался с популяционным σ
+# (деление на len), а grid_backtest использовал strategy_utils.compute_bb_series
+# с выборочным σ (pandas .std(), ddof=1). При window=20 это ~2.6% разницы в σ,
+# то есть live и бэктест применяли фильтр «BB width >= GRID_MIN_RANGE_PCT»
+# к чуть разным числам. Теперь обе стороны считают одинаково.
 # =====================================================================
-def _compute_bb(prices: list[float], window: int = GRID_BB_WINDOW) -> tuple[float, float] | None:
-    """BB из последних window цен. Возвращает (lower, upper) или None."""
-    if len(prices) < window:
+def _compute_bb(df: pd.DataFrame, window: int = GRID_BB_WINDOW) -> tuple[float, float] | None:
+    """Последние (lower, upper) BB по df. None, если данных мало."""
+    if len(df) < window:
         return None
-    recent = prices[-window:]
-    mean = sum(recent) / len(recent)
-    variance = sum((p - mean) ** 2 for p in recent) / len(recent)
-    std = variance ** 0.5
-    if std <= 0:
+    lower, upper = compute_bb_series(df["close_price"], window)
+    lo, up = lower.iloc[-1], upper.iloc[-1]
+    if pd.isna(lo) or pd.isna(up) or up <= lo:
         return None
-    return mean - 2 * std, mean + 2 * std
+    return float(lo), float(up)
 
 
-def _compute_atr(highs: list[float], lows: list[float], closes: list[float],
-                 window: int = GRID_ATR_WINDOW) -> float | None:
-    """ATR из последних window баров."""
-    if len(closes) < window + 1:
+def _compute_atr(df: pd.DataFrame, window: int = GRID_ATR_WINDOW) -> float | None:
+    """Последний ATR по df. None, если данных мало."""
+    if len(df) < window + 1:
         return None
-    trs = []
-    for i in range(-window, 0):
-        hl = highs[i] - lows[i]
-        hc = abs(highs[i] - closes[i - 1])
-        lc = abs(lows[i] - closes[i - 1])
-        trs.append(max(hl, hc, lc))
-    return sum(trs) / len(trs)
+    atr = compute_atr_series(df["high_price"], df["low_price"], df["close_price"], window).iloc[-1]
+    return None if pd.isna(atr) else float(atr)
 
 
 # =====================================================================
@@ -407,7 +433,9 @@ def close_all_grid_positions() -> list[str]:
             sold_ok = False
             if inventory_qty and float(inventory_qty) > 0:
                 base_coin = currency.replace("_USDT", "").replace("/USDT", "")
-                actual_balance = get_coin_balance(base_coin) or 0
+                # Именно ДОСТУПНЫЙ баланс: залоченное под лимитниками продать
+                # нельзя (170131), а аварийное закрытие обязано пройти.
+                actual_balance = get_coin_available_balance(base_coin) or 0
                 to_sell = min(float(inventory_qty), actual_balance)
                 if to_sell > 0:
                     result = place_spot_market_order(session, currency, "Sell", str(to_sell))
@@ -415,11 +443,17 @@ def close_all_grid_positions() -> list[str]:
                         logger.info(f"[GRID] Продан инвентарь {currency} qty={to_sell}")
                         sold_ok = True
                     else:
-                        logger.warning(f"[GRID] {currency}: market sell не выполнен, оставляем в состоянии для повтора")
+                        logger.warning(
+                            f"[GRID] {currency}: market sell не выполнен, оставляем в состоянии для повтора"
+                        )
                     if to_sell < float(inventory_qty):
-                        logger.warning(f"[GRID] {currency}: в состоянии было {inventory_qty}, на балансе {actual_balance} — продано {to_sell}")
+                        logger.warning(
+                            f"[GRID] {currency}: в состоянии было {inventory_qty}, на балансе {actual_balance} — продано {to_sell}"
+                        )
                 else:
-                    logger.warning(f"[GRID] {currency}: в состоянии инвентарь {inventory_qty}, на балансе 0 — возможно уже продан")
+                    logger.warning(
+                        f"[GRID] {currency}: в состоянии инвентарь {inventory_qty}, на балансе 0 — возможно уже продан"
+                    )
                     sold_ok = True
             else:
                 sold_ok = True
@@ -439,26 +473,14 @@ def close_all_grid_positions() -> list[str]:
 # =====================================================================
 # Main grid cycle
 # =====================================================================
-def _compute_adx(df: pd.DataFrame, window: int = 14) -> float | None:
-    """ADX из DataFrame (последнее значение). Используется для фильтра грида."""
-    try:
-        import ta
-        adx_indicator = ta.trend.ADXIndicator(
-            df["high_price"], df["low_price"], df["close_price"], window=window,
-        )
-        adx_series = adx_indicator.adx()
-        val = adx_series.iloc[-1]
-        return float(val) if not pd.isna(val) else None
-    except Exception:
-        return None
-
-
 def run_grid_cycle(
     currency: str,
     df: pd.DataFrame,
     open_currencies: set[str],
     max_new_grid_usdt: float | None = None,
     params: "GridParams | None" = None,
+    ml_signal: str = "HOLD",
+    ml_signal_strength: str = "weak",
 ) -> dict:
     """
     Один цикл грид-торговли для одной монеты.
@@ -467,6 +489,7 @@ def run_grid_cycle(
       - HMM state == 0  (low-vol / боковик)
       - BB width >= GRID_MIN_RANGE_PCT
       - ADX < GRID_MAX_ADX (не тренд)
+      - нет сильного ML-сигнала (только при GRID_BLOCK_STRONG_SIGNAL=True)
 
     Адаптивный sizing:
       - order_size масштабируется по BB width
@@ -478,6 +501,11 @@ def run_grid_cycle(
         df: DataFrame с close_price, high_price, low_price (минимум 50 строк)
         open_currencies: множество валют с открытыми направленными позициями
         max_new_grid_usdt: лимит USDT для открытия НОВОЙ сетки в этом цикле
+        ml_signal / ml_signal_strength: текущий сигнал модели по паре. Нужны
+            для паритета с бэктестом: там compute_grid_params вызывается С
+            сигналами, и при GRID_BLOCK_STRONG_SIGNAL=True грид блокируется на
+            сильном сигнале. Вызывающий код (live_monitor) сигнал знает —
+            если он их не передаёт, ветка остаётся недостижимой.
 
     Returns: {"action": "opened"|"managed"|"skipped"|"closed", "details": str, "reserved_usd": float}
     """
@@ -496,22 +524,20 @@ def run_grid_cycle(
     # --- Вычисляем все фичи для compute_grid_params ---
     hmm_state = get_hmm_state(currency, df)
 
-    closes = df["close_price"].tolist()[-50:]
-    highs = df["high_price"].tolist()[-50:]
-    lows = df["low_price"].tolist()[-50:]
-
-    bb = _compute_bb(closes)
+    bb = _compute_bb(df)
     if not bb:
         return {"action": "skipped", "details": "мало данных для BB", "reserved_usd": 0.0}
 
     bb_lower, bb_upper = bb
-    current_price = closes[-1]
+    current_price = float(df["close_price"].iloc[-1])
     bb_width_pct = (bb_upper - bb_lower) / current_price if current_price > 0 else 0
 
-    atr = _compute_atr(highs, lows, closes)
+    atr = _compute_atr(df)
     atr_pct = atr / current_price if atr and current_price > 0 else 0
 
-    adx_value = _compute_adx(df)
+    # Окно ADX — именованное ADX_WINDOW: тот же ряд обязан видеть тюнер
+    # (grid_tuner.build_adx_series), иначе подобранный max_adx не про live.
+    adx_value = compute_adx_last(df, window=ADX_WINDOW)
 
     # --- Единый вызов compute_grid_params (синхрон с бэктестом) ---
     gp = compute_grid_params(
@@ -519,6 +545,8 @@ def run_grid_cycle(
         atr_pct=atr_pct,
         adx_value=adx_value,
         hmm_state=hmm_state,
+        ml_signal=ml_signal,
+        ml_signal_strength=ml_signal_strength,
         currency=currency,
         params=p,
     )
@@ -543,8 +571,9 @@ def run_grid_cycle(
 
     # Orphan cleanup: снять всё, что висит на бирже, но не числится в state.
     # Защита от потерянных grid_positions.json или недочищенных close/recenter.
+    open_orders: list[dict] | None = None
     try:
-        _reconcile_orphan_orders(session, currency, existing_grid)
+        _, open_orders = _reconcile_orphan_orders(session, currency, existing_grid)
     except Exception as e:
         logger.warning(f"[GRID] {currency}: orphan reconcile failed: {e}")
 
@@ -559,11 +588,18 @@ def run_grid_cycle(
             order_size_usd = existing_grid.get("order_size_usd", gp["order_size_usd"])
             logger.info(f"[GRID] {currency}: блок ({reason}), но управляем существующей сеткой")
             return _manage_existing_grid(
-                session, currency, data, existing_grid,
+                session,
+                currency,
+                data,
+                existing_grid,
                 grid_step,
-                spot_info["qty_step"], spot_info["min_qty"],
-                spot_info["tick_size"], spot_info.get("min_notional", 1),
-                order_size_usd, current_price,
+                spot_info["qty_step"],
+                spot_info["min_qty"],
+                spot_info["tick_size"],
+                spot_info.get("min_notional", 1),
+                order_size_usd,
+                current_price,
+                open_orders=open_orders,
             )
         return {"action": "skipped", "details": f"блок: {reason}", "reserved_usd": 0.0}
 
@@ -583,7 +619,11 @@ def run_grid_cycle(
 
     test_qty = calc_order_qty(current_price, order_size_usd, qty_step, min_qty)
     if not test_qty or float(test_qty) * current_price < min_notional:
-        return {"action": "skipped", "details": f"qty < min для ${order_size_usd:.1f}", "reserved_usd": 0.0}
+        return {
+            "action": "skipped",
+            "details": f"qty < min для ${order_size_usd:.1f}",
+            "reserved_usd": 0.0,
+        }
 
     # --- Grid step calculation (с адаптивным step_mult) ---
     bb_step = (bb_upper - bb_lower) / (p.num_levels + 1)
@@ -598,16 +638,35 @@ def run_grid_cycle(
 
     if not existing_grid:
         return _open_new_grid(
-            session, currency, data, buy_levels,
-            grid_step, bb_lower, bb_upper,
-            qty_step, min_qty, tick_size,
-            min_notional, order_size_usd, max_fills, max_new_grid_usdt,
+            session,
+            currency,
+            data,
+            buy_levels,
+            grid_step,
+            bb_lower,
+            bb_upper,
+            qty_step,
+            min_qty,
+            tick_size,
+            min_notional,
+            order_size_usd,
+            max_fills,
+            max_new_grid_usdt,
         )
 
     return _manage_existing_grid(
-        session, currency, data, existing_grid,
-        grid_step, qty_step, min_qty, tick_size, min_notional,
-        order_size_usd, current_price,
+        session,
+        currency,
+        data,
+        existing_grid,
+        grid_step,
+        qty_step,
+        min_qty,
+        tick_size,
+        min_notional,
+        order_size_usd,
+        current_price,
+        open_orders=open_orders,
     )
 
 
@@ -615,9 +674,16 @@ def run_grid_cycle(
 # Open new grid
 # =====================================================================
 def _open_new_grid(
-    session, currency, data, buy_levels,
-    grid_step, bb_lower, bb_upper,
-    qty_step, min_qty, tick_size,
+    session,
+    currency,
+    data,
+    buy_levels,
+    grid_step,
+    bb_lower,
+    bb_upper,
+    qty_step,
+    min_qty,
+    tick_size,
     min_notional: float = 1.0,
     order_size_usd: float = GRID_ORDER_SIZE_USD,
     max_fills: int = GRID_MAX_OPEN_FILLS,
@@ -625,10 +691,7 @@ def _open_new_grid(
 ) -> dict:
     """Открыть новую сетку: разместить buy-ордера на уровнях ниже цены."""
     balance = check_balance()
-    available = (
-        balance.get("usdt_available", balance.get("available", 0))
-        if balance else 0
-    )
+    available = balance.get("usdt_available", balance.get("available", 0)) if balance else 0
     if max_new_grid_usdt is not None:
         available = min(float(available), float(max_new_grid_usdt))
     effective_order_usd = max(order_size_usd, float(min_notional or 0))
@@ -648,14 +711,16 @@ def _open_new_grid(
         price_str = _format_price(lvl, tick_size)
         result = place_spot_limit_order(session, currency, "Buy", qty, price_str)
         if result:
-            placed_levels.append({
-                "price": lvl,
-                "qty": qty,
-                "buy_order_id": result["order_id"],
-                "status": "buy_pending",
-                "sell_order_id": None,
-                "placed_at": datetime.now(timezone.utc).isoformat(),
-            })
+            placed_levels.append(
+                {
+                    "price": lvl,
+                    "qty": qty,
+                    "buy_order_id": result["order_id"],
+                    "status": "buy_pending",
+                    "sell_order_id": None,
+                    "placed_at": datetime.now(UTC).isoformat(),
+                }
+            )
 
     if not placed_levels:
         return {"action": "skipped", "details": "не удалось разместить ордера", "reserved_usd": 0.0}
@@ -668,7 +733,7 @@ def _open_new_grid(
         "order_size_usd": order_size_usd,
         "levels": placed_levels,
         "inventory_qty": 0.0,
-        "opened_at": datetime.now(timezone.utc).isoformat(),
+        "opened_at": datetime.now(UTC).isoformat(),
     }
     _save_grid(data)
     logger.info(
@@ -701,7 +766,9 @@ def _collect_known_order_ids(grid_info: dict | None) -> set[str]:
 
 
 def _reconcile_orphan_orders(
-    session, currency: str, grid_info: dict | None,
+    session,
+    currency: str,
+    grid_info: dict | None,
 ) -> tuple[int, list[dict]]:
     """
     Снять с биржи все открытые лимитные ордера по паре, которых нет в state.
@@ -710,17 +777,22 @@ def _reconcile_orphan_orders(
     recenter / close_grid раньше не дочистили ордер — он может висеть днями.
     Реальный кейс: ордер от 08.04 висел 10 дней, пришлось закрывать руками.
 
-    Возвращает (число отменённых, список всех открытых ордеров ДО отмены).
-    Второй элемент нужен вызывающему коду, чтобы не делать повторный API call.
+    Возвращает (число отменённых, список ордеров, ОСТАВШИХСЯ открытыми).
+    Второй элемент передаётся в _manage_existing_grid, чтобы не делать второй
+    запрос get_spot_open_orders за тот же цикл. Успешно отменённые сироты из
+    списка исключаются — иначе управление сеткой могло бы «подхватить» уже
+    снятый ордер как свой.
     """
     open_orders = get_spot_open_orders(session, currency)
     if not open_orders:
         return 0, []
     known_ids = _collect_known_order_ids(grid_info)
     cancelled = 0
+    remaining: list[dict] = []
     for order in open_orders:
         oid = str(order.get("orderId") or "")
         if not oid or oid in known_ids:
+            remaining.append(order)
             continue
         side = order.get("side", "?")
         price = order.get("price") or order.get("orderPrice") or "?"
@@ -731,18 +803,21 @@ def _reconcile_orphan_orders(
                 f"(id={oid[:10]}...) отменён — нет в state"
             )
         else:
+            remaining.append(order)
             logger.warning(
-                f"[GRID] {currency}: orphan {side} @ {price} "
-                f"(id={oid[:10]}...) отмена FAILED"
+                f"[GRID] {currency}: orphan {side} @ {price} (id={oid[:10]}...) отмена FAILED"
             )
-    return cancelled, open_orders
+    return cancelled, remaining
 
 
 # =====================================================================
 # Stale level policy
 # =====================================================================
 def _handle_stale_buy_pending_levels(
-    session, currency: str, levels_data: list, open_order_ids: set[str],
+    session,
+    currency: str,
+    levels_data: list,
+    open_order_ids: set[str],
     grid_opened_at: str | None = None,
 ) -> int:
     """
@@ -750,7 +825,7 @@ def _handle_stale_buy_pending_levels(
     Fallback на opened_at сетки, если у уровня нет placed_at.
     Возвращает число отменённых.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cancelled = 0
     for lvl in levels_data:
         if lvl.get("status") != "buy_pending":
@@ -767,7 +842,7 @@ def _handle_stale_buy_pending_levels(
         try:
             placed_at = datetime.fromisoformat(placed_at_str)
             if placed_at.tzinfo is None:
-                placed_at = placed_at.replace(tzinfo=timezone.utc)
+                placed_at = placed_at.replace(tzinfo=UTC)
         except (ValueError, TypeError):
             continue
 
@@ -791,15 +866,26 @@ def _handle_stale_buy_pending_levels(
     return cancelled
 
 
-def _handle_stale_bought_levels(session, currency: str, levels_data: list, inventory_qty: float,
-                                qty_step: float, min_qty: float,
-                                grid_opened_at: str | None = None) -> float:
+def _handle_stale_bought_levels(
+    session,
+    currency: str,
+    levels_data: list,
+    inventory_qty: float,
+    qty_step: float,
+    min_qty: float,
+    grid_opened_at: str | None = None,
+) -> float:
     """
     bought-уровни старше GRID_STALE_HOURS → market sell и сброс.
     Fallback: если у уровня нет bought_at, берём opened_at сетки.
     Возвращает обновлённый inventory_qty.
+
+    Такой круг НЕ попадает в GRID_TRADES_CSV: фактическая цена исполнения
+    market-ордера здесь недоступна, а писать вместо неё цену уровня значило бы
+    записать прибыль там, где обычно был убыток. В логе он виден как
+    "STALE market sell".
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for lvl in levels_data:
         if lvl.get("status") != "bought":
             continue
@@ -809,7 +895,7 @@ def _handle_stale_bought_levels(session, currency: str, levels_data: list, inven
         try:
             bought_at = datetime.fromisoformat(bought_at_str)
             if bought_at.tzinfo is None:
-                bought_at = bought_at.replace(tzinfo=timezone.utc)
+                bought_at = bought_at.replace(tzinfo=UTC)
         except (ValueError, TypeError):
             continue
 
@@ -836,9 +922,7 @@ def _handle_stale_bought_levels(session, currency: str, levels_data: list, inven
                 f"(held {hours_held:.0f}h > {GRID_STALE_HOURS}h), qty={sell_qty}"
             )
         else:
-            logger.warning(
-                f"[GRID] {currency}: stale market sell FAILED для {lvl['price']:.4f}"
-            )
+            logger.warning(f"[GRID] {currency}: stale market sell FAILED для {lvl['price']:.4f}")
     return inventory_qty
 
 
@@ -855,13 +939,14 @@ def _cancel_farthest_buy_to_free_balance(
     Возвращает True, если ордер отменён.
     """
     buy_pending = [
-        lvl for lvl in levels_data
+        lvl
+        for lvl in levels_data
         if lvl.get("status") == "buy_pending" and lvl.get("buy_order_id") in open_order_ids
     ]
     if not buy_pending:
         return False
 
-    farthest = min(buy_pending, key=lambda l: l["price"])
+    farthest = min(buy_pending, key=lambda level: level["price"])
     oid = farthest["buy_order_id"]
     ok = cancel_spot_order(session, currency, oid)
     if ok:
@@ -888,13 +973,12 @@ def _should_recenter_grid(grid_info: dict, current_price: float) -> bool:
         return False
     bb_width = bb_upper - bb_lower
     threshold = bb_width * GRID_RECENTER_BB_MULT
-    if current_price > bb_upper + threshold or current_price < bb_lower - threshold:
-        return True
-    return False
+    return current_price > bb_upper + threshold or current_price < bb_lower - threshold
 
 
-def _recenter_grid(session, currency: str, data: dict, grid_info: dict,
-                   current_price: float) -> dict:
+def _recenter_grid(
+    session, currency: str, data: dict, grid_info: dict, current_price: float
+) -> dict:
     """
     Пересоздать сетку: отменить все buy-ордера, market sell инвентарь,
     удалить запись — следующий цикл откроет новую сетку с актуальными BB.
@@ -922,19 +1006,160 @@ def _recenter_grid(session, currency: str, data: dict, grid_info: dict,
 
     del data[currency]
     _save_grid(data)
-    return {"action": "recentered", "details": f"цена ушла от BB, сетка пересоздаётся", "reserved_usd": 0.0}
+    return {
+        "action": "recentered",
+        "details": "цена ушла от BB, сетка пересоздаётся",
+        "reserved_usd": 0.0,
+    }
+
+
+# =====================================================================
+# Постановка sell для купленного уровня
+# =====================================================================
+def _record_closed_round(
+    currency: str,
+    lvl_info: dict,
+    sell_price: float,
+    qty: float,
+    grid_step: float,
+    order_size_usd: float,
+) -> None:
+    """Залогировать и сохранить закрытый круг сетки по ФАКТИЧЕСКИМ ценам.
+
+    Если биржа не вернула среднюю цену исполнения, откатываемся на цены
+    уровня (buy = level, sell = level + step) и помечаем это в логе —
+    иначе круг просто потерялся бы.
+    """
+    level_price = float(lvl_info.get("price", 0) or 0)
+    buy_price = float(lvl_info.get("buy_price_fact") or level_price)
+    exact = bool(sell_price > 0 and lvl_info.get("buy_price_fact"))
+    if sell_price <= 0:
+        sell_price = level_price + grid_step
+
+    qty = float(qty or 0)
+    if qty <= 0 or buy_price <= 0:
+        return
+
+    gross = (sell_price - buy_price) * qty
+    fee = GRID_FEE_PER_FILL * buy_price * qty
+    net = gross - fee
+    logger.info(
+        f"[GRID] {currency}: круг уровня {level_price:.6g} закрыт "
+        f"buy={buy_price:.6g} sell={sell_price:.6g} qty={qty:.8g} "
+        f"net=${net:+.4f} (fee ${fee:.4f})"
+        + ("" if exact else " [цены исполнения неизвестны, взяты цены уровня]")
+    )
+    _append_grid_trade(
+        {
+            "closed_at": datetime.now(UTC).isoformat(),
+            "currency": currency,
+            "level_price": level_price,
+            "buy_price": buy_price,
+            "sell_price": sell_price,
+            "qty": qty,
+            "gross_pnl_usd": round(gross, 8),
+            "fee_usd": round(fee, 8),
+            "net_pnl_usd": round(net, 8),
+        }
+    )
+
+
+def _place_sell_for_level(
+    session,
+    currency: str,
+    lvl_info: dict,
+    sell_price: float,
+    tick_size: float,
+    qty_step: float,
+    min_qty: float,
+    levels_data: list,
+    open_orders: list[dict],
+    open_order_ids: set,
+    current_price: float,
+) -> bool:
+    """Выставить sell-ордер для уровня, на котором уже куплен объём.
+
+    Единое поведение для всех трёх случаев, где это раньше было скопировано
+    (buy только что исполнился / уровень остался bought с прошлого цикла /
+    sell был отменён). Копии успели разойтись: в одной при нехватке баланса
+    отменялся дальний buy без повтора, в другой — с повтором, в третьей не
+    отменялся вовсе. Здесь всегда один порядок действий:
+
+      1. если sell по нужной цене уже висит на бирже — подхватываем его;
+      2. считаем qty по СВОБОДНОМУ (не залоченному) балансу;
+      3. при нехватке отменяем самый дальний buy и пробуем ещё раз;
+      4. успех — уровень переходит в sell_pending, иначе остаётся bought
+         и попробует снова в следующем цикле.
+
+    Возвращает True, если состояние уровня или сетки изменилось.
+    """
+    changed = False
+    price_str = _format_price(sell_price, tick_size)
+
+    existing_sell_id = _find_existing_open_sell_order_id(open_orders, price_str)
+    if existing_sell_id:
+        lvl_info["sell_order_id"] = existing_sell_id
+        lvl_info["status"] = "sell_pending"
+        logger.info(
+            f"[GRID] {currency}: подхвачен уже выставленный sell @ {sell_price:.6g} "
+            f"для уровня {lvl_info['price']:.6g}"
+        )
+        return True
+
+    sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
+    if not sell_qty:
+        freed = _cancel_farthest_buy_to_free_balance(
+            session, currency, levels_data, current_price, open_order_ids
+        )
+        changed = changed or freed
+        if freed:
+            sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
+
+    if not sell_qty:
+        logger.warning(
+            f"[GRID] {currency}: уровень {lvl_info['price']:.6g} ждёт доступный баланс для sell"
+        )
+        lvl_info["sell_order_id"] = None
+        lvl_info["status"] = "bought"
+        return changed
+
+    sell_result = place_spot_limit_order(session, currency, "Sell", sell_qty, price_str)
+    if not sell_result:
+        # Сеть/API могли отвалиться в момент ответа: уровень остаётся bought,
+        # следующий цикл попробует выставить sell заново.
+        lvl_info["sell_order_id"] = None
+        lvl_info["status"] = "bought"
+        return changed
+
+    lvl_info["qty"] = sell_qty
+    lvl_info["sell_order_id"] = sell_result["order_id"]
+    lvl_info["status"] = "sell_pending"
+    logger.info(f"[GRID] {currency}: sell @ {sell_price:.6g} для уровня {lvl_info['price']:.6g}")
+    return True
 
 
 # =====================================================================
 # Manage existing grid
 # =====================================================================
 def _manage_existing_grid(
-    session, currency, data, grid_info,
-    grid_step, qty_step, min_qty, tick_size, min_notional,
+    session,
+    currency,
+    data,
+    grid_info,
+    grid_step,
+    qty_step,
+    min_qty,
+    tick_size,
+    min_notional,
     order_size_usd: float = GRID_ORDER_SIZE_USD,
     current_price: float = 0.0,
+    open_orders: list[dict] | None = None,
 ) -> dict:
-    """Управление существующей сеткой: проверка fills, stale policy, re-center."""
+    """Управление существующей сеткой: проверка fills, stale policy, re-center.
+
+    open_orders — список открытых ордеров, уже полученный вызывающим кодом
+    (_reconcile_orphan_orders). Если не передан, запрашивается здесь.
+    """
     levels_data = grid_info.get("levels", [])
     g_step = grid_info.get("grid_step", grid_step)
     g_order_size = grid_info.get("order_size_usd", order_size_usd)
@@ -945,20 +1170,29 @@ def _manage_existing_grid(
     if current_price > 0 and _should_recenter_grid(grid_info, current_price):
         return _recenter_grid(session, currency, data, grid_info, current_price)
 
-    # Один вызов API — получить все открытые ордера
-    open_orders = get_spot_open_orders(session, currency)
+    # Один вызов API за цикл: список уже получен в run_grid_cycle
+    if open_orders is None:
+        open_orders = get_spot_open_orders(session, currency)
     open_order_ids = {o["orderId"] for o in open_orders}
 
     # Stale policy (1): buy_pending > GRID_BUY_PENDING_STALE_HOURS → cancel
     # (если цена 48h не коснулась уровня — ордер потерял актуальность)
     _handle_stale_buy_pending_levels(
-        session, currency, levels_data, open_order_ids,
+        session,
+        currency,
+        levels_data,
+        open_order_ids,
         grid_opened_at=grid_info.get("opened_at"),
     )
 
     # Stale policy (2): bought > GRID_STALE_HOURS → market sell
     inventory_qty = _handle_stale_bought_levels(
-        session, currency, levels_data, inventory_qty, qty_step, min_qty,
+        session,
+        currency,
+        levels_data,
+        inventory_qty,
+        qty_step,
+        min_qty,
         grid_opened_at=grid_info.get("opened_at"),
     )
 
@@ -970,126 +1204,91 @@ def _manage_existing_grid(
             if buy_oid in open_order_ids:
                 continue
 
-            fill_status, filled_qty = _check_order_filled(session, currency, buy_oid)
+            fill_status, filled_qty, avg_price = _check_order_filled(session, currency, buy_oid)
 
             if fill_status == "filled":
                 exec_qty = filled_qty if filled_qty and filled_qty > 0 else float(lvl_info["qty"])
                 lvl_info["status"] = "bought"
-                lvl_info["bought_at"] = datetime.now(timezone.utc).isoformat()
+                lvl_info["bought_at"] = datetime.now(UTC).isoformat()
                 lvl_info["qty"] = _format_qty(exec_qty)
+                # Фактическая цена покупки — вторая половина круга сравнивается с ней
+                lvl_info["buy_price_fact"] = avg_price if avg_price > 0 else lvl_info["price"]
                 inventory_qty += exec_qty
-                sell_price = lvl_info["price"] + g_step
-                price_str = _format_price(sell_price, tick_size)
-                existing_sell_id = _find_existing_open_sell_order_id(open_orders, price_str)
-                if existing_sell_id:
-                    lvl_info["sell_order_id"] = existing_sell_id
-                    lvl_info["status"] = "sell_pending"
-                    logger.info(
-                        f"[GRID] {currency}: buy filled @ {lvl_info['price']:.2f}, "
-                        f"обнаружен существующий sell @ {sell_price:.2f}"
-                    )
-                    updated = True
-                    continue
-                sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
-                if not sell_qty:
-                    logger.warning(
-                        f"[GRID] {currency}: buy filled @ {lvl_info['price']:.2f}, "
-                        "недостаточно свободного баланса для sell"
-                    )
-                    _cancel_farthest_buy_to_free_balance(
-                        session, currency, levels_data, current_price, open_order_ids,
-                    )
-                    updated = True
-                    continue
-                sell_result = place_spot_limit_order(
-                    session, currency, "Sell", sell_qty, price_str
+                logger.info(
+                    f"[GRID] {currency}: buy filled @ {lvl_info['buy_price_fact']:.6g} "
+                    f"(уровень {lvl_info['price']:.6g}), qty={lvl_info['qty']}"
                 )
-                if sell_result:
-                    lvl_info["qty"] = sell_qty
-                    lvl_info["sell_order_id"] = sell_result["order_id"]
-                    lvl_info["status"] = "sell_pending"
-                    logger.info(
-                        f"[GRID] {currency}: buy filled @ {lvl_info['price']:.2f}, "
-                        f"sell @ {sell_price:.2f}"
-                    )
+                _place_sell_for_level(
+                    session,
+                    currency,
+                    lvl_info,
+                    lvl_info["price"] + g_step,
+                    tick_size,
+                    qty_step,
+                    min_qty,
+                    levels_data,
+                    open_orders,
+                    open_order_ids,
+                    current_price,
+                )
                 updated = True
 
             elif fill_status == "cancelled":
-                logger.info(f"[GRID] {currency}: buy отменён @ {lvl_info['price']:.2f}, сброс уровня")
+                logger.info(
+                    f"[GRID] {currency}: buy отменён @ {lvl_info['price']:.6g}, сброс уровня"
+                )
                 lvl_info["status"] = "inactive"
                 updated = True
 
             # fill_status == "unknown" → не трогаем (консервативно)
 
         elif status == "bought":
-            sell_price = lvl_info["price"] + g_step
-            price_str = _format_price(sell_price, tick_size)
-            existing_sell_id = _find_existing_open_sell_order_id(open_orders, price_str)
-            if existing_sell_id:
-                lvl_info["sell_order_id"] = existing_sell_id
-                lvl_info["status"] = "sell_pending"
-                logger.info(
-                    f"[GRID] {currency}: найден уже выставленный sell @ {sell_price:.2f} "
-                    f"для bought-уровня {lvl_info['price']:.2f}"
-                )
-                updated = True
-                continue
-            sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
-            if not sell_qty:
-                freed = _cancel_farthest_buy_to_free_balance(
-                    session, currency, levels_data, current_price, open_order_ids,
-                )
-                if freed:
-                    sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
-                if not sell_qty:
-                    logger.warning(
-                        f"[GRID] {currency}: bought-уровень {lvl_info['price']:.2f} "
-                        "ожидает доступный баланс для sell"
-                    )
-                    continue
-            sell_result = place_spot_limit_order(
-                session, currency, "Sell", sell_qty, price_str
+            changed = _place_sell_for_level(
+                session,
+                currency,
+                lvl_info,
+                lvl_info["price"] + g_step,
+                tick_size,
+                qty_step,
+                min_qty,
+                levels_data,
+                open_orders,
+                open_order_ids,
+                current_price,
             )
-            if sell_result:
-                lvl_info["qty"] = sell_qty
-                lvl_info["sell_order_id"] = sell_result["order_id"]
-                lvl_info["status"] = "sell_pending"
-                logger.info(
-                    f"[GRID] {currency}: retry sell @ {sell_price:.2f} "
-                    f"для bought-уровня {lvl_info['price']:.2f}"
-                )
-                updated = True
+            updated = updated or changed
 
         elif status == "sell_pending":
             sell_oid = lvl_info["sell_order_id"]
             if sell_oid in open_order_ids:
                 continue
 
-            fill_status, filled_qty = _check_order_filled(session, currency, sell_oid)
+            fill_status, filled_qty, avg_price = _check_order_filled(session, currency, sell_oid)
 
             if fill_status == "filled":
                 exec_qty = filled_qty if filled_qty and filled_qty > 0 else float(lvl_info["qty"])
                 inventory_qty -= exec_qty
                 inventory_qty = max(0, inventory_qty)
-                pnl_est = (g_step / lvl_info["price"]) * g_order_size
-                fee_est = GRID_FEE_PER_FILL * g_order_size
-                logger.info(
-                    f"[GRID] {currency}: sell filled, уровень {lvl_info['price']:.2f} "
-                    f"завершён, ~${pnl_est - fee_est:.3f} профит (fee ${fee_est:.4f})"
+                _record_closed_round(
+                    currency=currency,
+                    lvl_info=lvl_info,
+                    sell_price=avg_price,
+                    qty=exec_qty,
+                    grid_step=g_step,
+                    order_size_usd=g_order_size,
                 )
                 new_buy_price = lvl_info["price"]
                 price_str = _format_price(new_buy_price, tick_size)
                 qty = calc_order_qty(new_buy_price, g_order_size, qty_step, min_qty, min_notional)
+                lvl_info.pop("buy_price_fact", None)
                 if qty:
-                    buy_result = place_spot_limit_order(
-                        session, currency, "Buy", qty, price_str
-                    )
+                    buy_result = place_spot_limit_order(session, currency, "Buy", qty, price_str)
                     if buy_result:
                         lvl_info["buy_order_id"] = buy_result["order_id"]
                         lvl_info["sell_order_id"] = None
                         lvl_info["qty"] = qty
                         lvl_info["status"] = "buy_pending"
-                        lvl_info["placed_at"] = datetime.now(timezone.utc).isoformat()
+                        lvl_info["placed_at"] = datetime.now(UTC).isoformat()
                     else:
                         lvl_info["status"] = "inactive"
                 else:
@@ -1098,31 +1297,23 @@ def _manage_existing_grid(
 
             elif fill_status == "cancelled":
                 logger.warning(
-                    f"[GRID] {currency}: sell отменён @ {lvl_info['price']:.2f}+step, "
+                    f"[GRID] {currency}: sell отменён @ {lvl_info['price']:.6g}+step, "
                     f"инвентарь не продан — пробуем переставить"
                 )
-                sell_price = lvl_info["price"] + g_step
-                price_str = _format_price(sell_price, tick_size)
-                sell_qty = _get_sell_qty_by_balance(currency, lvl_info["qty"], qty_step, min_qty)
-                if not sell_qty:
-                    logger.warning(
-                        f"[GRID] {currency}: sell-cancelled уровень {lvl_info['price']:.2f} "
-                        "ожидает доступный баланс для повторного sell"
-                    )
-                    continue
-                sell_result = place_spot_limit_order(
-                    session, currency, "Sell", sell_qty, price_str
+                lvl_info["status"] = "bought"
+                _place_sell_for_level(
+                    session,
+                    currency,
+                    lvl_info,
+                    lvl_info["price"] + g_step,
+                    tick_size,
+                    qty_step,
+                    min_qty,
+                    levels_data,
+                    open_orders,
+                    open_order_ids,
+                    current_price,
                 )
-                if sell_result:
-                    lvl_info["qty"] = sell_qty
-                    lvl_info["sell_order_id"] = sell_result["order_id"]
-                    lvl_info["status"] = "sell_pending"
-                else:
-                    # Сеть/API могли отвалиться в момент ответа.
-                    # Не переводим уровень в inactive: оставляем bought,
-                    # чтобы в следующем цикле снова попробовать выставить sell.
-                    lvl_info["sell_order_id"] = None
-                    lvl_info["status"] = "bought"
                 updated = True
 
     if updated:
@@ -1132,7 +1323,7 @@ def _manage_existing_grid(
         _save_grid(data)
 
     active_count = sum(
-        1 for l in levels_data if l["status"] in ("buy_pending", "sell_pending", "bought")
+        1 for level in levels_data if level["status"] in ("buy_pending", "sell_pending", "bought")
     )
     return {
         "action": "managed",
@@ -1144,27 +1335,31 @@ def _manage_existing_grid(
 # =====================================================================
 # Helpers
 # =====================================================================
-def _check_order_filled(session, currency: str, order_id: str) -> tuple[str, float]:
+def _check_order_filled(session, currency: str, order_id: str) -> tuple[str, float, float]:
     """
     Проверить реальный статус ордера через Bybit Order History API.
-    Returns: (status, cum_exec_qty)
+
+    Returns: (status, cum_exec_qty, avg_price)
       status: "filled" | "cancelled" | "unknown"
+      avg_price: фактическая средняя цена исполнения (0.0, если неизвестна).
+        Раньше она выбрасывалась, и реальный PnL круга сетки взять было неоткуда.
     """
     detail = get_spot_order_detail(session, currency, order_id)
     if detail is None:
-        return "unknown", 0.0
+        return "unknown", 0.0, 0.0
 
     status = detail["status"]
     cum_exec_qty = float(detail.get("cum_exec_qty", 0) or 0)
+    avg_price = float(detail.get("avg_price", 0) or 0)
     if status == "Filled":
-        return "filled", cum_exec_qty
+        return "filled", cum_exec_qty, avg_price
     if status in ("Cancelled", "Rejected", "Deactivated"):
-        return "cancelled", cum_exec_qty
+        return "cancelled", cum_exec_qty, avg_price
     if status == "PartiallyFilledCanceled":
         if cum_exec_qty > 0:
-            return "filled", cum_exec_qty
-        return "cancelled", cum_exec_qty
-    return "unknown", cum_exec_qty
+            return "filled", cum_exec_qty, avg_price
+        return "cancelled", cum_exec_qty, avg_price
+    return "unknown", cum_exec_qty, avg_price
 
 
 def _find_existing_open_sell_order_id(open_orders: list[dict], target_price_str: str) -> str | None:
@@ -1192,7 +1387,9 @@ def _find_existing_open_sell_order_id(open_orders: list[dict], target_price_str:
     return None
 
 
-def _get_sell_qty_by_balance(currency: str, requested_qty: str | float, qty_step: float, min_qty: float) -> str | None:
+def _get_sell_qty_by_balance(
+    currency: str, requested_qty: str | float, qty_step: float, min_qty: float
+) -> str | None:
     """
     Для sell используем минимум из запрошенного qty и СВОБОДНОГО (не залоченного) баланса.
     get_coin_available_balance возвращает walletBalance - locked, что исключает 170131.
@@ -1208,9 +1405,7 @@ def _get_sell_qty_by_balance(currency: str, requested_qty: str | float, qty_step
         )
         return None
 
-    d_step = Decimal(str(qty_step))
-    d_qty = Decimal(str(sell_qty))
-    floored = (d_qty / d_step).to_integral_value(rounding=ROUND_DOWN) * d_step
+    floored = floor_to_step(sell_qty, qty_step)
     if float(floored) < float(min_qty):
         return None
     return f"{floored:f}"
@@ -1222,8 +1417,5 @@ def _format_qty(qty: float) -> str:
 
 
 def _format_price(price: float, tick_size: float) -> str:
-    """Округлить цену до tick_size."""
-    d_tick = Decimal(str(tick_size))
-    d_price = Decimal(str(price))
-    result = (d_price / d_tick).to_integral_value(rounding=ROUND_DOWN) * d_tick
-    return f"{result:f}"
+    """Округлить цену вниз до tick_size (арифметика — floor_to_step)."""
+    return f"{floor_to_step(price, tick_size):f}"

@@ -16,36 +16,53 @@ OBV/CVD, уровень цены/OI, сырая дата/час). Такой п�
 (они ключуются на состав `engineer_features`), только модельный вход. За флагом
 `ENABLE_DROP_NONSTATIONARY` для A/B и отката.
 """
+
 from __future__ import annotations
 
 # Точные имена уровней (+ их lag-варианты `_1`), где подстрока опасна (задела бы
 # стационарный аналог, напр. miner_difficulty_change / obv_slope / cvd_sum).
-NONSTATIONARY_EXACT = frozenset({
-    "date_numeric", "date_numeric_1",              # сырая дата как число (утечка)
-    "news_hour_numeric", "news_hour_numeric_1",    # сырой час (эпоха/абсент до старта)
-    "obv", "obv_sma_20",                           # кумулятивный OBV (уровень)
-    "cvd",                                          # кумулятивный CVD (уровень)
-    "mkt_total_oi", "mkt_total_oi_1",              # уровень OI (есть oi_change_1h)
-    "miner_difficulty", "miner_difficulty_1",      # уровень сложности (есть _change)
-    "onchain_difficulty", "onchain_difficulty_1",
-    "onchain_difficulty_onchain_s", "onchain_difficulty_onchain_s_1",
-})
+NONSTATIONARY_EXACT = frozenset(
+    {
+        "date_numeric",
+        "date_numeric_1",  # сырая дата как число (утечка)
+        "news_hour_numeric",
+        "news_hour_numeric_1",  # сырой час (эпоха/абсент до старта)
+        "obv",
+        "obv_sma_20",  # кумулятивный OBV (уровень)
+        "cvd",  # кумулятивный CVD (уровень)
+        "mkt_total_oi",
+        "mkt_total_oi_1",  # уровень OI (есть oi_change_1h)
+        "miner_difficulty",
+        "miner_difficulty_1",  # уровень сложности (есть _change)
+        "onchain_difficulty",
+        "onchain_difficulty_1",
+        "onchain_difficulty_onchain_s",
+        "onchain_difficulty_onchain_s_1",
+    }
+)
 
 # Префиксы/подстроки семейств монотонных уровней (стационарных аналогов нет).
 # ВНИМАНИЕ: CapMrktCurUSD/CapRealUSD — абсолютные USD-уровни капитализации
 # (цена×supply → монотонны), а CapMVRVCur — ratio (циклический) → его НЕ трогаем.
-NONSTATIONARY_PREFIX = ("onchain_PriceUSD",)       # уровень цены в USD
+NONSTATIONARY_PREFIX = ("onchain_PriceUSD",)  # уровень цены в USD
 NONSTATIONARY_SUBSTR = (
-    "_supply_usd",       # эмиссия стейблов (уровень)
-    "hashrate",          # хешрейт майнинга (уровень)
-    "CapMrktCurUSD",     # рыночная капитализация USD (уровень)
-    "CapRealUSD",        # realized cap USD (уровень)
+    "_supply_usd",  # эмиссия стейблов (уровень)
+    "hashrate",  # хешрейт майнинга (уровень)
+    "CapMrktCurUSD",  # рыночная капитализация USD (уровень)
+    "CapRealUSD",  # realized cap USD (уровень)
 )
 
 # Стационарные производные — не исключать, даже если совпали с prefix/substr.
 _KEEP_SUFFIXES = (
-    "_change", "_slope", "_ratio", "_zscore", "_norm",
-    "_corr", "_divergence", "_vs_price", "_sum",
+    "_change",
+    "_slope",
+    "_ratio",
+    "_zscore",
+    "_norm",
+    "_corr",
+    "_divergence",
+    "_vs_price",
+    "_sum",
 )
 
 

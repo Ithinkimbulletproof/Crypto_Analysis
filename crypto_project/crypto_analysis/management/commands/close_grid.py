@@ -7,13 +7,13 @@
 
 from django.core.management.base import BaseCommand
 
+from crypto_analysis.trading import telegram_notifier as tg
 from crypto_analysis.trading.bybit_executor import (
     get_full_account_balance,
     get_session,
     sell_all_to_usdt,
 )
 from crypto_analysis.trading.grid_trading import close_all_grid_positions
-from crypto_analysis.trading import telegram_notifier as tg
 
 
 def _format_breakdown(coins: list[dict]) -> str:
@@ -31,7 +31,9 @@ def _format_breakdown(coins: list[dict]) -> str:
 
 
 class Command(BaseCommand):
-    help = "Закрыть грид (ордера + инвентарь), продать все монеты в USDT, показать баланс в Telegram."
+    help = (
+        "Закрыть грид (ордера + инвентарь), продать все монеты в USDT, показать баланс в Telegram."
+    )
 
     def handle(self, *args, **options):
         if not get_session():

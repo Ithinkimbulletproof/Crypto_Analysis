@@ -8,6 +8,7 @@ FEATURE_FREEZE_VERSION. Запускать ОДИН РАЗ перед первы
   manage.py freeze_features --check     # только проверить (не создавать)
   manage.py freeze_features --force      # пересоздать snapshot принудительно
 """
+
 from __future__ import annotations
 
 from django.core.management.base import BaseCommand
@@ -26,10 +27,14 @@ class Command(BaseCommand):
     help = "Создать/проверить Feature Freeze snapshot (Фаза 3.6)."
 
     def add_arguments(self, parser):
-        parser.add_argument("--check", action="store_true",
-                            help="Только проверить совпадение, не создавать snapshot.")
-        parser.add_argument("--force", action="store_true",
-                            help="Пересоздать snapshot принудительно.")
+        parser.add_argument(
+            "--check",
+            action="store_true",
+            help="Только проверить совпадение, не создавать snapshot.",
+        )
+        parser.add_argument(
+            "--force", action="store_true", help="Пересоздать snapshot принудительно."
+        )
 
     def handle(self, *args, **opts):
         version = FEATURE_FREEZE_VERSION
@@ -37,10 +42,12 @@ class Command(BaseCommand):
 
         if opts["force"]:
             snap = save_feature_snapshot(version=version)
-            self.stdout.write(self.style.SUCCESS(
-                f"Snapshot пересоздан: {snapshot_path(version)} "
-                f"({snap['n_features']} фич, hash={snap['hash'][:12]}…)"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Snapshot пересоздан: {snapshot_path(version)} "
+                    f"({snap['n_features']} фич, hash={snap['hash'][:12]}…)"
+                )
+            )
             return
 
         if opts["check"]:
@@ -48,27 +55,33 @@ class Command(BaseCommand):
                 assert_feature_freeze(version=version, autocreate=False)
             except FeatureFreezeError as exc:
                 self.stderr.write(self.style.ERROR(str(exc)))
-                raise SystemExit(3)
+                raise SystemExit(3) from exc
             snap = load_feature_snapshot(version) or {}
-            self.stdout.write(self.style.SUCCESS(
-                f"OK: схема совпадает со snapshot ({snap.get('n_features')} фич)."
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"OK: схема совпадает со snapshot ({snap.get('n_features')} фич)."
+                )
+            )
             return
 
         existing = load_feature_snapshot(version)
         if existing is None:
             snap = save_feature_snapshot(version=version)
-            self.stdout.write(self.style.SUCCESS(
-                f"Snapshot создан: {snapshot_path(version)} "
-                f"({snap['n_features']} фич, hash={snap['hash'][:12]}…)"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Snapshot создан: {snapshot_path(version)} "
+                    f"({snap['n_features']} фич, hash={snap['hash'][:12]}…)"
+                )
+            )
         else:
             try:
                 assert_feature_freeze(version=version, autocreate=False)
-                self.stdout.write(self.style.SUCCESS(
-                    f"Snapshot уже существует и совпадает ({existing['n_features']} фич). "
-                    "Используйте --force для пересоздания."
-                ))
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        f"Snapshot уже существует и совпадает ({existing['n_features']} фич). "
+                        "Используйте --force для пересоздания."
+                    )
+                )
             except FeatureFreezeError as exc:
                 self.stderr.write(self.style.ERROR(str(exc)))
-                raise SystemExit(3)
+                raise SystemExit(3) from exc

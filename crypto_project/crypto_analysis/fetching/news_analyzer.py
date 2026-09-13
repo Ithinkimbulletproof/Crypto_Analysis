@@ -11,29 +11,26 @@
 `transformers` импортируется ЛЕНИВО (опциональная тяжёлая зависимость). Для юнит-тестов
 скорер инъектируется через конструктор (`scorer=...`), модель грузить не нужно.
 """
+
 from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from typing import Callable, Iterable, Optional, Sequence
+from collections.abc import Callable, Iterable, Sequence
+
+from crypto_analysis.fetching.symbol_keywords import SYMBOL_KEYWORDS, detect_symbol_set
 
 logger = logging.getLogger("news_analyzer")
 
 FINBERT_MODEL = "ProsusAI/finbert"
 
-# Fallback-детекция символов, если NewsHeadline.symbols_mentioned пуст (старые строки).
-# Согласован с news_collector.SYMBOL_KEYWORDS.
-SYMBOL_KEYWORDS = {
-    "BTC": ["bitcoin", "btc", "saylor", "microstrategy"],
-    "ETH": ["ethereum", "eth", "vitalik"],
-    "SOL": ["solana", "sol"],
-    "BNB": ["binance", "bnb"],
-    "XRP": ["xrp", "ripple"],
-    "ADA": ["cardano"],
-    "DOGE": ["dogecoin", "doge"],
-    "AVAX": ["avalanche", "avax"],
-    "LINK": ["chainlink"],
-}
+# Размер пачки для записи агрегатов в SentimentData.
+SENTIMENT_WRITE_BATCH = 1000
+
+
+def _item_text(item: dict) -> str:
+    """Текст для скоринга: заголовок + краткое содержание."""
+    return f"{item.get('title', '')} {item.get('summary', '')}".strip()
 
 
 def finbert_label_to_signed(label: str, score: float) -> float:
@@ -78,25 +75,20 @@ def extract_symbols(
     title: str = "",
     summary: str = "",
     symbols_mentioned: str = "",
-    keyword_map: Optional[dict] = None,
+    keyword_map: dict | None = None,
 ) -> set[str]:
     """Базовые символы (BTC/ETH/...) для заголовка.
 
     Приоритет — готовое поле symbols_mentioned (заполняется news_collector).
-    Fallback — keyword-матч по title+summary.
+    Fallback — тот же keyword-матч, что и в коллекторе (symbol_keywords):
+    по границам слов, с отдельным правилом для тикеров-омонимов.
     """
     if symbols_mentioned:
         syms = {s.strip().upper() for s in symbols_mentioned.split(",") if s.strip()}
         if syms:
             return syms
 
-    kw = keyword_map if keyword_map is not None else SYMBOL_KEYWORDS
-    text = f"{title} {summary}".lower()
-    found = set()
-    for sym, words in kw.items():
-        if any(w in text for w in words):
-            found.add(sym)
-    return found
+    return detect_symbol_set(f"{title} {summary}", keyword_map)
 
 
 class CryptoNewsAnalyzer:
@@ -104,10 +96,10 @@ class CryptoNewsAnalyzer:
 
     def __init__(
         self,
-        scorer: Optional[Callable[[Sequence[str]], list]] = None,
+        scorer: Callable[[Sequence[str]], list] | None = None,
         model_name: str = FINBERT_MODEL,
-        device: Optional[int] = None,
-        keyword_map: Optional[dict] = None,
+        device: int | None = None,
+        keyword_map: dict | None = None,
         batch_size: int = 16,
     ):
         self._scorer = scorer
@@ -132,6 +124,7 @@ class CryptoNewsAnalyzer:
         if device is None:
             try:
                 import torch
+
                 device = 0 if torch.cuda.is_available() else -1
             except Exception:  # pragma: no cover
                 device = -1
@@ -157,10 +150,12 @@ class CryptoNewsAnalyzer:
         for r in raw:
             label = r.get("label", "neutral")
             score = r.get("score", 0.0)
-            out.append({
-                "sentiment": finbert_label_to_signed(label, score),
-                "confidence": float(score),
-            })
+            out.append(
+                {
+                    "sentiment": finbert_label_to_signed(label, score),
+                    "confidence": float(score),
+                }
+            )
         return out
 
     def analyze_headlines(self, headlines: Sequence[str]) -> float:
@@ -169,15 +164,18 @@ class CryptoNewsAnalyzer:
 
     def per_asset_sentiment(self, items: Iterable[dict]) -> dict[str, dict]:
         """items: [{"title","summary","symbols_mentioned"}] → {symbol: aggregate}."""
-        items = list(items)
-        texts = [f"{it.get('title', '')} {it.get('summary', '')}".strip() for it in items]
-        scored = self.score_texts(texts)
-        # score_texts фильтрует пустые — но texts здесь всегда непустые (title есть).
+        # score_texts выбрасывает пустые тексты, поэтому пустые записи убираем
+        # заранее: иначе scored оказался бы короче items и оценки молча
+        # сдвинулись бы на чужие заголовки.
+        items = [it for it in items if _item_text(it)]
+        scored = self.score_texts([_item_text(it) for it in items])
         per_symbol: dict[str, list] = defaultdict(list)
-        for it, sc in zip(items, scored):
+        for it, sc in zip(items, scored, strict=True):
             syms = extract_symbols(
-                it.get("title", ""), it.get("summary", ""),
-                it.get("symbols_mentioned", ""), self._keyword_map,
+                it.get("title", ""),
+                it.get("summary", ""),
+                it.get("symbols_mentioned", ""),
+                self._keyword_map,
             )
             for sym in syms:
                 per_symbol[sym].append(sc)
@@ -185,15 +183,19 @@ class CryptoNewsAnalyzer:
 
 
 def run_finbert_analysis(
-    analyzer: Optional[CryptoNewsAnalyzer] = None,
+    analyzer: CryptoNewsAnalyzer | None = None,
     since=None,
     until=None,
     write: bool = True,
 ) -> dict:
     """Читает NewsHeadline в окне, скорит, агрегирует per (symbol, hour),
-    пишет SentimentData(source="finbert"). Возвращает summary-словарь."""
+    пишет SentimentData(source="finbert"). Возвращает summary-словарь.
+
+    В summary ``written`` — число бакетов (symbol, hour); при ``write=False``
+    это оценка «сколько было бы записано», сама запись не выполняется.
+    """
     import pandas as pd
-    from django.utils import timezone as dj_tz
+
     from crypto_analysis.models import NewsHeadline, SentimentData
 
     analyzer = analyzer or CryptoNewsAnalyzer()
@@ -203,43 +205,63 @@ def run_finbert_analysis(
         qs = qs.filter(published_at__gte=since)
     if until is not None:
         qs = qs.filter(published_at__lt=until)
-    rows = list(qs.values("title", "summary", "symbols_mentioned", "published_at"))
+    rows = [
+        r
+        for r in qs.values("title", "summary", "symbols_mentioned", "published_at")
+        if _item_text(r)
+    ]
     if not rows:
         logger.info("FinBERT: нет заголовков в окне")
         return {"headlines": 0, "written": 0, "symbols": 0}
 
-    texts = [f"{r.get('title', '')} {r.get('summary', '')}".strip() for r in rows]
-    scored = analyzer.score_texts(texts)
+    scored = analyzer.score_texts([_item_text(r) for r in rows])
 
     # (symbol, hour) → list of scored
     buckets: dict[tuple, list] = defaultdict(list)
-    for r, sc in zip(rows, scored):
+    for r, sc in zip(rows, scored, strict=True):
         hour = pd.Timestamp(r["published_at"]).tz_convert("UTC").floor("h").to_pydatetime()
         syms = extract_symbols(
-            r.get("title", ""), r.get("summary", ""),
-            r.get("symbols_mentioned", ""), analyzer._keyword_map,
+            r.get("title", ""),
+            r.get("summary", ""),
+            r.get("symbols_mentioned", ""),
+            analyzer._keyword_map,
         )
         for sym in syms:
             buckets[(sym, hour)].append(sc)
 
-    written = 0
+    objs = []
     symbols = set()
     for (sym, hour), lst in buckets.items():
         agg = aggregate_scores(lst)
         symbols.add(sym)
-        if write:
-            SentimentData.objects.update_or_create(
-                symbol=sym, timestamp=hour, source="finbert",
-                defaults={
-                    "sentiment_score": agg["sentiment"],
-                    "volume_score": float(agg["volume"]),
-                    "raw_value": agg["confidence"],
-                },
+        objs.append(
+            SentimentData(
+                symbol=sym,
+                timestamp=hour,
+                source="finbert",
+                sentiment_score=agg["sentiment"],
+                volume_score=float(agg["volume"]),
+                raw_value=agg["confidence"],
             )
-        written += 1
+        )
+
+    written = len(objs)
+    if write and objs:
+        # Одним upsert'ом вместо update_or_create на каждый бакет: на годовой
+        # истории это 21 символ × 8760 часов round-trip'ов к БД, из-за которых
+        # прогон упирался не в модель, а в ORM.
+        SentimentData.objects.bulk_create(
+            objs,
+            batch_size=SENTIMENT_WRITE_BATCH,
+            update_conflicts=True,
+            update_fields=["sentiment_score", "volume_score", "raw_value"],
+            unique_fields=["symbol", "timestamp", "source"],
+        )
 
     logger.info(
         "FinBERT: %d заголовков → %d (symbol,hour) записей, %d символов",
-        len(rows), written, len(symbols),
+        len(rows),
+        written,
+        len(symbols),
     )
     return {"headlines": len(rows), "written": written, "symbols": len(symbols)}

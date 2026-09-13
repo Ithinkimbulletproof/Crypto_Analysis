@@ -3,13 +3,19 @@
 Одноразовый шаг: psql \\copy положил три таблицы в data/legacy_db/*.csv,
 здесь они переводятся в parquet и проверяются. После проверки исходная
 БД больше не нужна — дальше исследование работает только от файлов.
+
+Вход:  data/legacy_db/{marketdata,onchaindata,coingeckoadjustedvolume}.csv.
+Выход: те же три таблицы в parquet — их читают смоук-тесты архива.
+Код возврата 1, если число строк разошлось с ожидаемым.
 """
+
 import sys
-from pathlib import Path
 
 import pandas as pd
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "legacy_db"
+from .common import DATA_DIR as ROOT_DATA_DIR
+
+DATA_DIR = ROOT_DATA_DIR / "legacy_db"
 
 DATE_COLUMNS = {"date", "timestamp", "created_at", "updated_at"}
 
@@ -42,13 +48,17 @@ def main() -> int:
             failures.append(f"{name}: {len(df)} строк, ожидалось {expected}")
 
         parquet_mb = (DATA_DIR / f"{name}.parquet").stat().st_size / 1024 / 1024
-        print(f"{'OK ' if ok else 'FAIL'} {name}: {len(df):,} строк, "
-              f"{len(df.columns)} колонок, {parquet_mb:.1f} МБ parquet")
+        print(
+            f"{'OK ' if ok else 'FAIL'} {name}: {len(df):,} строк, "
+            f"{len(df.columns)} колонок, {parquet_mb:.1f} МБ parquet"
+        )
 
         for col in df.columns:
             if col in DATE_COLUMNS and df[col].notna().any():
-                print(f"       {col}: {df[col].min():%Y-%m-%d} .. {df[col].max():%Y-%m-%d}, "
-                      f"пропусков {df[col].isna().sum():,}")
+                print(
+                    f"       {col}: {df[col].min():%Y-%m-%d} .. {df[col].max():%Y-%m-%d}, "
+                    f"пропусков {df[col].isna().sum():,}"
+                )
 
     if failures:
         print("\nРАСХОЖДЕНИЯ:")

@@ -1,4 +1,5 @@
 """Тесты pump-dump фильтра (Фаза 5.2) — чистый evaluator."""
+
 import numpy as np
 
 from crypto_analysis.trading.pump_dump_filter import (

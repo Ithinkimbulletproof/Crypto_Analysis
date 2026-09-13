@@ -11,6 +11,7 @@ Read-only отчёт в stdout: для каждого ``logs/*.log`` — раз�
     python manage.py logs_status
     python manage.py logs_status --stale-min 60 --errors-only
 """
+
 from __future__ import annotations
 
 import sys
@@ -18,6 +19,7 @@ import sys
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
+from crypto_analysis.management.commands._console import reconfigure_stdio
 from crypto_project.log_handlers import scan_logs
 
 
@@ -25,20 +27,27 @@ class Command(BaseCommand):
     help = "Health-сводка по логам инструментов (read-only)."
 
     def add_arguments(self, parser):
-        parser.add_argument("--stale-min", type=float, default=30.0,
-                            help="Порог 'молчания' в минутах: старше — STALE (default 30).")
-        parser.add_argument("--tail-bytes", type=int, default=262_144,
-                            help="Сколько байт хвоста читать на файл (default 256K).")
-        parser.add_argument("--errors-only", action="store_true",
-                            help="Показать только файлы с ERROR/CRITICAL в хвосте.")
-        parser.add_argument("--full", action="store_true",
-                            help="Не обрезать последнюю строку.")
+        parser.add_argument(
+            "--stale-min",
+            type=float,
+            default=30.0,
+            help="Порог 'молчания' в минутах: старше — STALE (default 30).",
+        )
+        parser.add_argument(
+            "--tail-bytes",
+            type=int,
+            default=262_144,
+            help="Сколько байт хвоста читать на файл (default 256K).",
+        )
+        parser.add_argument(
+            "--errors-only",
+            action="store_true",
+            help="Показать только файлы с ERROR/CRITICAL в хвосте.",
+        )
+        parser.add_argument("--full", action="store_true", help="Не обрезать последнюю строку.")
 
     def handle(self, *args, **opts):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        reconfigure_stdio(sys.stdout, errors="replace")
 
         log_dir = getattr(settings, "LOG_DIR", None)
         rows = scan_logs(log_dir, tail_bytes=opts["tail_bytes"]) if log_dir else []
@@ -60,8 +69,10 @@ class Command(BaseCommand):
         tool_rows.sort(key=lambda r: (-r["errors"], -r["age_min"]))
         stale_min = opts["stale_min"]
 
-        print(f"{'Log':28s} {'Size':>8s} {'Age':>9s} {'ERR':>5s} {'WARN':>6s}  Last line")
-        print("-" * 110)
+        self.stdout.write(
+            f"{'Log':28s} {'Size':>8s} {'Age':>9s} {'ERR':>5s} {'WARN':>6s}  Last line"
+        )
+        self.stdout.write("-" * 110)
         stale, erroring = [], []
         for r in tool_rows:
             age = r["age_min"]
@@ -72,21 +83,27 @@ class Command(BaseCommand):
             if r["errors"]:
                 erroring.append(r["name"])
             last = r["last"] if opts["full"] else r["last"][:60]
-            print(f"{r['name']:28s} {r['size_mb']:7.1f}M {age_s:>9s} "
-                  f"{r['errors']:>5d} {r['warnings']:>6d}  [{flag}] {last}")
+            self.stdout.write(
+                f"{r['name']:28s} {r['size_mb']:7.1f}M {age_s:>9s} "
+                f"{r['errors']:>5d} {r['warnings']:>6d}  [{flag}] {last}"
+            )
 
-        print()
+        self.stdout.write("")
         if erroring:
-            print(f"  ⚠ ERRORS в хвосте: {erroring}")
+            self.stdout.write(f"  ⚠ ERRORS в хвосте: {erroring}")
         if stale:
-            print(f"  ⏸ STALE (>{stale_min:g}m без записи): {stale}")
+            self.stdout.write(f"  ⏸ STALE (>{stale_min:g}m без записи): {stale}")
         if not erroring and not stale:
-            print("  Всё активно, ошибок в хвостах нет.")
+            self.stdout.write("  Всё активно, ошибок в хвостах нет.")
 
         recent_restarts = sorted(r["name"] for r in wd_rows if r["age_min"] <= stale_min)
         if recent_restarts:
-            print(f"  🔁 Недавние рестарты (watchdog ≤{stale_min:g}m — возможен "
-                  f"crash-loop): {recent_restarts}")
+            self.stdout.write(
+                f"  🔁 Недавние рестарты (watchdog ≤{stale_min:g}m — возможен "
+                f"crash-loop): {recent_restarts}"
+            )
 
-        print(f"\n  Детали по инструменту:  tail -f logs/<имя>.log   |  "
-              f"данные/БД:  python data_status.py")
+        self.stdout.write(
+            "\n  Детали по инструменту:  tail -f logs/<имя>.log   |  "
+            "данные/БД:  python data_status.py"
+        )

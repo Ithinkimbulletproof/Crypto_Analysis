@@ -16,27 +16,19 @@ per-asset калибровка `k`, врезка в live_monitor/бэктест 
 `trailing_sl` (какой режим) — отдельный слой. look-ahead-safe: пробой стопа
 проверяется по ТЕКУЩЕМУ стопу (выставлен по прошлому бару) ДО ратчета.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-CHANDELIER_BASE_K = _env_float("CHANDELIER_BASE_K", 3.0)
-CHANDELIER_ACTIVATION_ATR = _env_float("CHANDELIER_ACTIVATION_ATR", 1.0)
+CHANDELIER_BASE_K = env_float("CHANDELIER_BASE_K", 3.0)
+CHANDELIER_ACTIVATION_ATR = env_float("CHANDELIER_ACTIVATION_ATR", 1.0)
 
 CHANDELIER_K_BY_REGIME = {
     "trending_up": 3.0,
@@ -71,7 +63,11 @@ def regime_adjusted_k(regime: str, base_k: float = CHANDELIER_BASE_K) -> float:
 
 
 def update_trailing(
-    state: ChandelierState, high: float, low: float, atr: float, regime: str = "",
+    state: ChandelierState,
+    high: float,
+    low: float,
+    atr: float,
+    regime: str = "",
 ) -> tuple[ChandelierState, bool]:
     """Обновить трейлинг на новом баре. Возвращает (новый ChandelierState, stop_hit).
 

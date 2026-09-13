@@ -23,37 +23,29 @@ ATR / liq / staleness), персист событий и врезка в live_mo
 для non-24/7 — отдельный слой (wiring). Пороги и маппинг действий — дефолты
 (ENV-override), ПОДТВЕРДИТЬ до live (Фаза 6.0). Активация — ENABLE_CIRCUIT_BREAKER.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from enum import Enum
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-CB_DAILY_LOSS_LIMIT_PCT = _env_float("CB_DAILY_LOSS_LIMIT_PCT", -5.0)
-CB_DAILY_LOSS_WARN_PCT = _env_float("CB_DAILY_LOSS_WARN_PCT", -3.0)
-CB_MAX_DRAWDOWN_PCT = _env_float("CB_MAX_DRAWDOWN_PCT", 15.0)
-CB_DRAWDOWN_WARN_PCT = _env_float("CB_DRAWDOWN_WARN_PCT", 10.0)
-CB_CONSEC_LOSS_LIMIT = int(_env_float("CB_CONSEC_LOSS_LIMIT", 5))
-CB_CONSEC_LOSS_WARN = int(_env_float("CB_CONSEC_LOSS_WARN", 3))
-CB_VOL_SPIKE_RATIO = _env_float("CB_VOL_SPIKE_RATIO", 3.0)
-CB_VOL_SPIKE_WARN = _env_float("CB_VOL_SPIKE_WARN", 2.0)
-CB_CASCADE_CRITICAL = _env_float("CB_CASCADE_CRITICAL", 0.75)
-CB_CASCADE_WARN = _env_float("CB_CASCADE_WARN", 0.50)
-CB_MAX_DATA_STALE_MIN = _env_float("CB_MAX_DATA_STALE_MIN", 20.0)
+CB_DAILY_LOSS_LIMIT_PCT = env_float("CB_DAILY_LOSS_LIMIT_PCT", -5.0)
+CB_DAILY_LOSS_WARN_PCT = env_float("CB_DAILY_LOSS_WARN_PCT", -3.0)
+CB_MAX_DRAWDOWN_PCT = env_float("CB_MAX_DRAWDOWN_PCT", 15.0)
+CB_DRAWDOWN_WARN_PCT = env_float("CB_DRAWDOWN_WARN_PCT", 10.0)
+CB_CONSEC_LOSS_LIMIT = int(env_float("CB_CONSEC_LOSS_LIMIT", 5))
+CB_CONSEC_LOSS_WARN = int(env_float("CB_CONSEC_LOSS_WARN", 3))
+CB_VOL_SPIKE_RATIO = env_float("CB_VOL_SPIKE_RATIO", 3.0)
+CB_VOL_SPIKE_WARN = env_float("CB_VOL_SPIKE_WARN", 2.0)
+CB_CASCADE_CRITICAL = env_float("CB_CASCADE_CRITICAL", 0.75)
+CB_CASCADE_WARN = env_float("CB_CASCADE_WARN", 0.50)
+CB_MAX_DATA_STALE_MIN = env_float("CB_MAX_DATA_STALE_MIN", 20.0)
 
 
 class CBAction(str, Enum):
@@ -162,61 +154,116 @@ class CircuitBreaker:
         if value is None:
             return LayerResult("daily_pnl", CBAction.ALLOW, None, None, "n/a")
         if value <= self.daily_loss_limit:
-            return LayerResult("daily_pnl", CBAction.BLOCK_NEW, value, self.daily_loss_limit,
-                               f"дневной P&L {value:.2f}% ≤ лимит {self.daily_loss_limit}%")
+            return LayerResult(
+                "daily_pnl",
+                CBAction.BLOCK_NEW,
+                value,
+                self.daily_loss_limit,
+                f"дневной P&L {value:.2f}% ≤ лимит {self.daily_loss_limit}%",
+            )
         if value <= self.daily_loss_warn:
-            return LayerResult("daily_pnl", CBAction.REDUCE_SIZE, value, self.daily_loss_warn,
-                               f"дневной P&L {value:.2f}% ≤ warn {self.daily_loss_warn}%")
+            return LayerResult(
+                "daily_pnl",
+                CBAction.REDUCE_SIZE,
+                value,
+                self.daily_loss_warn,
+                f"дневной P&L {value:.2f}% ≤ warn {self.daily_loss_warn}%",
+            )
         return LayerResult("daily_pnl", CBAction.ALLOW, value, None, "ok")
 
     def _drawdown(self, value):
         if value is None:
             return LayerResult("drawdown", CBAction.ALLOW, None, None, "n/a")
         if value >= self.max_drawdown:
-            return LayerResult("drawdown", CBAction.CLOSE_ALL, value, self.max_drawdown,
-                               f"просадка {value:.2f}% ≥ лимит {self.max_drawdown}%")
+            return LayerResult(
+                "drawdown",
+                CBAction.CLOSE_ALL,
+                value,
+                self.max_drawdown,
+                f"просадка {value:.2f}% ≥ лимит {self.max_drawdown}%",
+            )
         if value >= self.drawdown_warn:
-            return LayerResult("drawdown", CBAction.REDUCE_SIZE, value, self.drawdown_warn,
-                               f"просадка {value:.2f}% ≥ warn {self.drawdown_warn}%")
+            return LayerResult(
+                "drawdown",
+                CBAction.REDUCE_SIZE,
+                value,
+                self.drawdown_warn,
+                f"просадка {value:.2f}% ≥ warn {self.drawdown_warn}%",
+            )
         return LayerResult("drawdown", CBAction.ALLOW, value, None, "ok")
 
     def _consecutive_loss(self, value):
         if value is None:
             return LayerResult("consecutive_loss", CBAction.ALLOW, None, None, "n/a")
         if value >= self.consec_loss_limit:
-            return LayerResult("consecutive_loss", CBAction.BLOCK_NEW, value, self.consec_loss_limit,
-                               f"{value} убыточных подряд ≥ лимит {self.consec_loss_limit}")
+            return LayerResult(
+                "consecutive_loss",
+                CBAction.BLOCK_NEW,
+                value,
+                self.consec_loss_limit,
+                f"{value} убыточных подряд ≥ лимит {self.consec_loss_limit}",
+            )
         if value >= self.consec_loss_warn:
-            return LayerResult("consecutive_loss", CBAction.REDUCE_SIZE, value, self.consec_loss_warn,
-                               f"{value} убыточных подряд ≥ warn {self.consec_loss_warn}")
+            return LayerResult(
+                "consecutive_loss",
+                CBAction.REDUCE_SIZE,
+                value,
+                self.consec_loss_warn,
+                f"{value} убыточных подряд ≥ warn {self.consec_loss_warn}",
+            )
         return LayerResult("consecutive_loss", CBAction.ALLOW, value, None, "ok")
 
     def _vol_spike(self, value):
         if value is None:
             return LayerResult("vol_spike", CBAction.ALLOW, None, None, "n/a")
         if value >= self.vol_spike_ratio:
-            return LayerResult("vol_spike", CBAction.BLOCK_NEW, value, self.vol_spike_ratio,
-                               f"скачок волатильности x{value:.2f} ≥ {self.vol_spike_ratio}")
+            return LayerResult(
+                "vol_spike",
+                CBAction.BLOCK_NEW,
+                value,
+                self.vol_spike_ratio,
+                f"скачок волатильности x{value:.2f} ≥ {self.vol_spike_ratio}",
+            )
         if value >= self.vol_spike_warn:
-            return LayerResult("vol_spike", CBAction.REDUCE_SIZE, value, self.vol_spike_warn,
-                               f"рост волатильности x{value:.2f} ≥ warn {self.vol_spike_warn}")
+            return LayerResult(
+                "vol_spike",
+                CBAction.REDUCE_SIZE,
+                value,
+                self.vol_spike_warn,
+                f"рост волатильности x{value:.2f} ≥ warn {self.vol_spike_warn}",
+            )
         return LayerResult("vol_spike", CBAction.ALLOW, value, None, "ok")
 
     def _cascade(self, value):
         if value is None:
             return LayerResult("cascade", CBAction.ALLOW, None, None, "n/a")
         if value >= self.cascade_critical:
-            return LayerResult("cascade", CBAction.CLOSE_ALL, value, self.cascade_critical,
-                               f"ликвидационный каскад {value:.2f} ≥ critical {self.cascade_critical}")
+            return LayerResult(
+                "cascade",
+                CBAction.CLOSE_ALL,
+                value,
+                self.cascade_critical,
+                f"ликвидационный каскад {value:.2f} ≥ critical {self.cascade_critical}",
+            )
         if value >= self.cascade_warn:
-            return LayerResult("cascade", CBAction.BLOCK_NEW, value, self.cascade_warn,
-                               f"риск каскада {value:.2f} ≥ warn {self.cascade_warn}")
+            return LayerResult(
+                "cascade",
+                CBAction.BLOCK_NEW,
+                value,
+                self.cascade_warn,
+                f"риск каскада {value:.2f} ≥ warn {self.cascade_warn}",
+            )
         return LayerResult("cascade", CBAction.ALLOW, value, None, "ok")
 
     def _data_health(self, value):
         if value is None:
             return LayerResult("data_health", CBAction.ALLOW, None, None, "n/a")
         if value >= self.max_data_stale_min:
-            return LayerResult("data_health", CBAction.BLOCK_NEW, value, self.max_data_stale_min,
-                               f"данные устарели {value:.1f}мин ≥ {self.max_data_stale_min}мин")
+            return LayerResult(
+                "data_health",
+                CBAction.BLOCK_NEW,
+                value,
+                self.max_data_stale_min,
+                f"данные устарели {value:.1f}мин ≥ {self.max_data_stale_min}мин",
+            )
         return LayerResult("data_health", CBAction.ALLOW, value, None, "ok")

@@ -1,6 +1,6 @@
 """Тесты VPIN (Фаза 5.1) — чистый evaluator toxicity."""
+
 import numpy as np
-import pytest
 
 from crypto_analysis.trading.vpin import (
     assess_toxicity,

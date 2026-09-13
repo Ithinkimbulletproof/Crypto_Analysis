@@ -39,8 +39,8 @@ systemctl enable postgresql
 systemctl start postgresql
 
 # Создание БД и пользователя (если не существуют)
-sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname='postgres'" | grep -q 1 || \
-    sudo -u postgres psql -c "ALTER USER postgres PASSWORD '1234';"
+: "${DB_PASSWORD:?DB_PASSWORD не задан. Запуск: DB_PASSWORD='...' ./setup_server.sh}"
+sudo -u postgres psql -c "ALTER USER postgres PASSWORD '${DB_PASSWORD}';"
 sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname='crypto_db'" | grep -q 1 || \
     sudo -u postgres createdb crypto_db
 

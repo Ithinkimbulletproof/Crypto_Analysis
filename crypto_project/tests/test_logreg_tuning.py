@@ -7,23 +7,22 @@
 * get_best_params end-to-end smoke на синтетике (CPU): объектив + нормализация
   грида (bulk_tune_all передаёт грид ОДНОЙ модели) + fold-loop + log_loss
 """
+
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 
-from crypto_analysis.ml_models.tree_models import train_model_on_fold
 from crypto_analysis.ml_models.hyperparams_tuner import (
-    get_param_grid,
     get_best_params,
+    get_param_grid,
 )
+from crypto_analysis.ml_models.tree_models import train_model_on_fold
 
 
 def _xy(n=300, seed=0):
     rng = np.random.default_rng(seed)
-    X = pd.DataFrame(rng.standard_normal((n, 6)),
-                     columns=[f"f{i}" for i in range(6)])
+    X = pd.DataFrame(rng.standard_normal((n, 6)), columns=[f"f{i}" for i in range(6)])
     # циклический 3-классовый таргет → все классы в каждом фолде
     y = pd.Series(np.tile([0, 1, 2], n // 3 + 1)[:n])
     return X, y
@@ -59,9 +58,13 @@ class TestGetBestParamsSmoke:
         monkeypatch.chdir(tmp_path)
         X, y = _xy(n=360, seed=2)
         best = get_best_params(
-            X_train=X, y_train=y, model_type="logreg",
-            currency="BTC/USDT", horizon="24h",
-            n_splits=3, n_iter=2,
+            X_train=X,
+            y_train=y,
+            model_type="logreg",
+            currency="BTC/USDT",
+            horizon="24h",
+            n_splits=3,
+            n_iter=2,
             param_grids=get_param_grid("logreg"),  # грид ОДНОЙ модели
             force_retune=True,
         )

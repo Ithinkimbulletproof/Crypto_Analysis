@@ -12,35 +12,27 @@ VPIN = отложить вход (в live) или уйти в taker вместо
 Модуль — ЧИСТЫЙ evaluator. Сбор `TradeAggregate` из БД, врезка гейта в live_monitor
 (отложить вход на 5-10 мин при toxic) — слой live/6.0. Активация — ENABLE_SMART_EXECUTION.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 
 import numpy as np
 
+from crypto_analysis.trading.strategy_config import env_float
+
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
+VPIN_LOOKBACK_BUCKETS = int(env_float("VPIN_LOOKBACK_BUCKETS", 50))
+VPIN_MIN_BUCKETS = int(env_float("VPIN_MIN_BUCKETS", 20))
+VPIN_WARN_PCT = env_float("VPIN_WARN_PCT", 85.0)
+VPIN_CRIT_PCT = env_float("VPIN_CRIT_PCT", 95.0)
 
-
-VPIN_LOOKBACK_BUCKETS = int(_env_float("VPIN_LOOKBACK_BUCKETS", 50))
-VPIN_MIN_BUCKETS = int(_env_float("VPIN_MIN_BUCKETS", 20))
-VPIN_WARN_PCT = _env_float("VPIN_WARN_PCT", 85.0)
-VPIN_CRIT_PCT = _env_float("VPIN_CRIT_PCT", 95.0)
-
-VPIN_BUCKET_USD_BTC = _env_float("VPIN_BUCKET_USD_BTC", 10_000_000.0)
-VPIN_BUCKET_USD_ETH = _env_float("VPIN_BUCKET_USD_ETH", 5_000_000.0)
-VPIN_BUCKET_USD_DEFAULT = _env_float("VPIN_BUCKET_USD_DEFAULT", 500_000.0)
+VPIN_BUCKET_USD_BTC = env_float("VPIN_BUCKET_USD_BTC", 10_000_000.0)
+VPIN_BUCKET_USD_ETH = env_float("VPIN_BUCKET_USD_ETH", 5_000_000.0)
+VPIN_BUCKET_USD_DEFAULT = env_float("VPIN_BUCKET_USD_DEFAULT", 500_000.0)
 
 
 @dataclass(frozen=True)
@@ -72,7 +64,7 @@ def bucketize(buy, sell, bucket_usd: float) -> np.ndarray:
         return np.empty((0, 2), dtype="float64")
     buckets: list[tuple[float, float]] = []
     cur_b = cur_s = 0.0
-    for bi, si in zip(b, s):
+    for bi, si in zip(b, s, strict=True):
         if not (np.isfinite(bi) and np.isfinite(si)):
             continue
         cur_b += bi
@@ -114,13 +106,15 @@ def vpin_series(buckets, lookback: int = VPIN_LOOKBACK_BUCKETS) -> np.ndarray:
     for i in range(n):
         if i + 1 < VPIN_MIN_BUCKETS:
             continue
-        out[i] = imb[max(0, i - lookback + 1): i + 1].mean()
+        out[i] = imb[max(0, i - lookback + 1) : i + 1].mean()
     return out
 
 
 def vpin_level(
-    current: float, history,
-    warn_pct: float = VPIN_WARN_PCT, crit_pct: float = VPIN_CRIT_PCT,
+    current: float,
+    history,
+    warn_pct: float = VPIN_WARN_PCT,
+    crit_pct: float = VPIN_CRIT_PCT,
 ) -> str:
     """'normal' | 'elevated' | 'toxic' по перцентилю current в history."""
     if not np.isfinite(current):
@@ -139,8 +133,11 @@ def vpin_level(
 
 
 def assess_toxicity(
-    buy, sell, symbol: str | None = None,
-    bucket_usd: float | None = None, lookback: int = VPIN_LOOKBACK_BUCKETS,
+    buy,
+    sell,
+    symbol: str | None = None,
+    bucket_usd: float | None = None,
+    lookback: int = VPIN_LOOKBACK_BUCKETS,
 ) -> VpinState:
     """Полный проход: per-minute buy/sell → бакеты → скользящий VPIN → уровень
     последнего значения относительно всей истории. neutral при нехватке данных."""

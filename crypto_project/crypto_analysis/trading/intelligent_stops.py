@@ -15,6 +15,7 @@ liq-кластеры передаёт вызывающий (S/R-детектор
 Jitter ДЕТЕРМИНИРОВАН по seed (hashlib, НЕ `hash()` — стабильно across runs) →
 backtest=live паритет.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -45,18 +46,26 @@ def apply_jitter(stop_price: float, atr: float, seed, jitter_frac: float = JITTE
     return stop_price + _deterministic_unit(seed) * jitter_frac * atr
 
 
-def _round_step(price: float) -> float:
+def _price_round_magnitude(price: float) -> float:
+    """Шаг «круглого» уровня для цены такого порядка (для BTC ~1000, для 0.5 ~0.01).
+
+    Имя не _round_step: так называется совсем другая функция в bybit_executor
+    (округление вниз до шага биржи), и совпадение имён в одном пакете путало.
+    """
     if price <= 0:
         return 0.0
     return 10.0 ** (math.floor(math.log10(price)) - 1)
 
 
 def avoid_round_number(
-    stop_price: float, direction: str, atr: float,
-    near_frac: float = ROUND_NEAR_FRAC, buffer_frac: float = ROUND_BUFFER_FRAC,
+    stop_price: float,
+    direction: str,
+    atr: float,
+    near_frac: float = ROUND_NEAR_FRAC,
+    buffer_frac: float = ROUND_BUFFER_FRAC,
 ) -> float:
     """Если стоп близко к круглому уровню — сдвинуть ЗА него (дальше от цены)."""
-    step = _round_step(stop_price)
+    step = _price_round_magnitude(stop_price)
     if step <= 0 or atr <= 0:
         return stop_price
     nearest = round(stop_price / step) * step
@@ -67,8 +76,12 @@ def avoid_round_number(
 
 
 def avoid_liquidation_clusters(
-    stop_price: float, direction: str, clusters, atr: float,
-    near_frac: float = LIQ_NEAR_FRAC, buffer_frac: float = LIQ_BUFFER_FRAC,
+    stop_price: float,
+    direction: str,
+    clusters,
+    atr: float,
+    near_frac: float = LIQ_NEAR_FRAC,
+    buffer_frac: float = LIQ_BUFFER_FRAC,
 ) -> float:
     """Если стоп в зоне liq-кластера — увести ЗА кластер (дальше от цены)."""
     if not clusters or atr <= 0:
@@ -81,7 +94,10 @@ def avoid_liquidation_clusters(
 
 
 def place_below_structure(
-    direction: str, structure_levels, atr: float, fallback_stop: float,
+    direction: str,
+    structure_levels,
+    atr: float,
+    fallback_stop: float,
     buffer_frac: float = STRUCT_BUFFER_FRAC,
 ) -> float:
     """Разместить стоп чуть ЗА ближайшим уровнем структуры от fallback_stop
@@ -97,13 +113,16 @@ def place_below_structure(
 
 
 def place_intelligent_stop(
-    intended_stop: float, direction: str, atr: float, seed,
-    structure_levels=None, liq_clusters=None,
+    intended_stop: float,
+    direction: str,
+    atr: float,
+    seed,
+    structure_levels=None,
+    liq_clusters=None,
 ) -> float:
     """Композиция: структура → jitter → round-avoid → liq-avoid. Возвращает
     финальную цену стопа."""
     stop = place_below_structure(direction, structure_levels, atr, intended_stop)
     stop = apply_jitter(stop, atr, seed)
     stop = avoid_round_number(stop, direction, atr)
-    stop = avoid_liquidation_clusters(stop, direction, liq_clusters or [], atr)
-    return stop
+    return avoid_liquidation_clusters(stop, direction, liq_clusters or [], atr)

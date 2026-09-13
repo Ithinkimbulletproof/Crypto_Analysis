@@ -1,5 +1,5 @@
 """
-Phase 3.5.4 — Ornstein-Uhlenbeck mean-reversion / half-life features.
+Ornstein-Uhlenbeck mean-reversion / half-life features.
 
 Тесты для `crypto_analysis.ml_models.ou_features`:
 
@@ -12,6 +12,7 @@ Phase 3.5.4 — Ornstein-Uhlenbeck mean-reversion / half-life features.
 * LOOK-AHEAD SAFETY: значение на баре i стабильно при добавлении будущего
 * chunk-aware: warm-up NaN в начале нового chunk
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -23,6 +24,7 @@ from crypto_analysis.ml_models.ou_features import (
     OU_FEATURE_COLUMNS,
     add_ou_features,
 )
+from tests.factories import close_frame as _skeleton
 
 UTC = "UTC"
 
@@ -34,19 +36,6 @@ def _ar1_logprice(n, phi, mu=np.log(100.0), sigma=0.01, seed=0):
     for t in range(1, n):
         x[t] = mu + phi * (x[t - 1] - mu) + rng.normal(0, sigma)
     return np.exp(x)
-
-
-def _skeleton(close, series="BTC/USDT", chunk_id=None) -> pd.DataFrame:
-    n = len(close)
-    df = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "close_price": close,
-        "volume": np.ones(n) * 1000.0,
-    })
-    if chunk_id is not None:
-        df["chunk_id"] = chunk_id
-    return df
 
 
 class TestNoop:
@@ -93,10 +82,7 @@ class TestAR1Recovery:
         out_rw = add_ou_features(_skeleton(rw), window=200)
         out_mr = add_ou_features(_skeleton(mr), window=200)
         assert out_rw["ou_phi"].dropna().median() > out_mr["ou_phi"].dropna().median()
-        assert (
-            out_rw["ou_half_life"].dropna().median()
-            > out_mr["ou_half_life"].dropna().median()
-        )
+        assert out_rw["ou_half_life"].dropna().median() > out_mr["ou_half_life"].dropna().median()
 
 
 class TestZScore:
@@ -116,17 +102,22 @@ class TestLookAhead:
         partial = add_ou_features(_skeleton(close[: cut + 1]), window=150)
         for c in ("ou_phi", "ou_half_life", "ou_zscore"):
             assert np.isclose(
-                full[c].iloc[cut], partial[c].iloc[cut], atol=1e-7, equal_nan=True,
+                full[c].iloc[cut],
+                partial[c].iloc[cut],
+                atol=1e-7,
+                equal_nan=True,
             ), c
 
 
 class TestChunkAware:
     def test_chunk_boundary_resets(self):
         n = 400
-        close = np.concatenate([
-            _ar1_logprice(n, 0.6, seed=1),
-            _ar1_logprice(n, 0.6, seed=2),
-        ])
+        close = np.concatenate(
+            [
+                _ar1_logprice(n, 0.6, seed=1),
+                _ar1_logprice(n, 0.6, seed=2),
+            ]
+        )
         chunk = np.array([0] * n + [1] * n)
         out = add_ou_features(_skeleton(close, chunk_id=chunk), window=DEFAULT_WINDOW)
         min_periods = max(10, int(DEFAULT_WINDOW * 0.5))

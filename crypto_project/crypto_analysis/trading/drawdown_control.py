@@ -13,29 +13,21 @@ DD-throttle (Kelly, 4.3) и от HRP-весов:
 Kelly — слой live/6.0. Активация — ENABLE_DRAWDOWN_CONTROL. Ref: oronimbus/
 drawdown-control.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 
 import numpy as np
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-DD_CONTROL_ALPHA = _env_float("DD_CONTROL_ALPHA", 0.05)
-DD_CONTROL_TARGET_CVAR = _env_float("DD_CONTROL_TARGET_CVAR", 0.03)
-DD_CONTROL_TARGET_CDAR = _env_float("DD_CONTROL_TARGET_CDAR", 0.15)
+DD_CONTROL_ALPHA = env_float("DD_CONTROL_ALPHA", 0.05)
+DD_CONTROL_TARGET_CVAR = env_float("DD_CONTROL_TARGET_CVAR", 0.03)
+DD_CONTROL_TARGET_CDAR = env_float("DD_CONTROL_TARGET_CDAR", 0.15)
 _MIN_POINTS = 20
 
 
@@ -93,7 +85,8 @@ def risk_scale(current: float, target: float) -> float:
 
 
 def drawdown_control_scale(
-    returns, target_cvar: float | None = DD_CONTROL_TARGET_CVAR,
+    returns,
+    target_cvar: float | None = DD_CONTROL_TARGET_CVAR,
     target_cdar: float | None = DD_CONTROL_TARGET_CDAR,
     alpha: float = DD_CONTROL_ALPHA,
 ) -> float:

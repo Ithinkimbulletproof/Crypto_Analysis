@@ -1,5 +1,5 @@
 """
-Phase 3.5.2 — Causal Wavelet Multi-Resolution features.
+Causal Wavelet Multi-Resolution features.
 
 Тесты для `crypto_analysis.ml_models.wavelet_features.add_wavelet_features`:
 
@@ -12,6 +12,7 @@ Phase 3.5.2 — Causal Wavelet Multi-Resolution features.
 * LOOK-AHEAD SAFETY: значение на баре i не меняется при добавлении будущих баров
 * chunk-aware: после границы chunk_id окно стартует заново (NaN в начале chunk)
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -23,23 +24,11 @@ from crypto_analysis.ml_models.wavelet_features import (
     WAVELET_FEATURE_COLUMNS,
     add_wavelet_features,
 )
+from tests.factories import close_frame as _skeleton
 
 pytest.importorskip("pywt")
 
 UTC = "UTC"
-
-
-def _skeleton(close: np.ndarray, series: str = "BTC/USDT", chunk_id=None) -> pd.DataFrame:
-    n = len(close)
-    df = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "close_price": close,
-        "volume": np.ones(n) * 1000.0,
-    })
-    if chunk_id is not None:
-        df["chunk_id"] = chunk_id
-    return df
 
 
 class TestNoop:
@@ -72,8 +61,10 @@ class TestSchema:
         df = _skeleton(100 + np.cumsum(rng.normal(0, 0.5, 400)))
         out = add_wavelet_features(df, level=3)
         s = (
-            out["wav_lf_ratio"] + out["wav_hf_ratio"]
-            + out["wav_energy_d2_ratio"] + out["wav_energy_d3_ratio"]
+            out["wav_lf_ratio"]
+            + out["wav_hf_ratio"]
+            + out["wav_energy_d2_ratio"]
+            + out["wav_energy_d3_ratio"]
         ).dropna()
         assert len(s) > 0
         assert np.allclose(s.to_numpy(), 1.0, atol=1e-6)
@@ -89,7 +80,7 @@ class TestSchema:
         df = _skeleton(100 + np.cumsum(np.random.default_rng(3).normal(0, 0.5, 200)))
         out = add_wavelet_features(df, window=DEFAULT_WINDOW)
         assert out["wav_lf_ratio"].iloc[: DEFAULT_WINDOW - 1].isna().all()
-        assert out["wav_lf_ratio"].iloc[DEFAULT_WINDOW - 1:].notna().any()
+        assert out["wav_lf_ratio"].iloc[DEFAULT_WINDOW - 1 :].notna().any()
 
 
 class TestRegime:
@@ -133,4 +124,4 @@ class TestChunkAware:
         # Начало второго chunk должно снова уйти в warm-up NaN.
         second = out.iloc[n : n + DEFAULT_WINDOW - 1]
         assert second["wav_lf_ratio"].isna().all()
-        assert out["wav_lf_ratio"].iloc[n + DEFAULT_WINDOW - 1:].notna().any()
+        assert out["wav_lf_ratio"].iloc[n + DEFAULT_WINDOW - 1 :].notna().any()

@@ -1,5 +1,5 @@
 """
-Phase 3.5.3 — Path Signature features (depth-2, Lévy area).
+Path Signature features (depth-2, Lévy area).
 
 Тесты для `crypto_analysis.ml_models.signature_features`:
 
@@ -13,6 +13,7 @@ Phase 3.5.3 — Path Signature features (depth-2, Lévy area).
 * LOOK-AHEAD SAFETY: значение на баре i не меняется при добавлении будущего
 * chunk-aware: warm-up NaN в начале нового chunk
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -24,21 +25,9 @@ from crypto_analysis.ml_models.signature_features import (
     _levy_area,
     add_signature_features,
 )
+from tests.factories import close_frame as _skeleton
 
 UTC = "UTC"
-
-
-def _skeleton(close, series="BTC/USDT", volume=None, chunk_id=None) -> pd.DataFrame:
-    n = len(close)
-    df = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "close_price": close,
-        "volume": np.ones(n) * 1000.0 if volume is None else volume,
-    })
-    if chunk_id is not None:
-        df["chunk_id"] = chunk_id
-    return df
 
 
 class TestLevyArea:
@@ -78,7 +67,7 @@ class TestSchema:
         df = _skeleton(100 + np.cumsum(np.random.default_rng(1).normal(0, 0.5, 100)))
         out = add_signature_features(df, window=DEFAULT_WINDOW)
         assert out["sig_total_return"].iloc[: DEFAULT_WINDOW - 1].isna().all()
-        assert out["sig_total_return"].iloc[DEFAULT_WINDOW - 1:].notna().any()
+        assert out["sig_total_return"].iloc[DEFAULT_WINDOW - 1 :].notna().any()
 
 
 class TestSemantics:
@@ -120,11 +109,15 @@ class TestLookAhead:
         full = add_signature_features(_skeleton(close, volume=vol), window=24)
         cut = 120
         partial = add_signature_features(
-            _skeleton(close[: cut + 1], volume=vol[: cut + 1]), window=24,
+            _skeleton(close[: cut + 1], volume=vol[: cut + 1]),
+            window=24,
         )
         for c in ("sig_total_return", "sig_levy_price_time", "sig_levy_price_volume"):
             assert np.isclose(
-                full[c].iloc[cut], partial[c].iloc[cut], atol=1e-9, equal_nan=True,
+                full[c].iloc[cut],
+                partial[c].iloc[cut],
+                atol=1e-9,
+                equal_nan=True,
             ), c
 
 

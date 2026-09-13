@@ -14,6 +14,7 @@ backtest_validity='pre_parity_fix'.
     python manage.py mark_pre_parity_fix --cutoff 2026-04-18T00:00:00Z --dry-run
     python manage.py mark_pre_parity_fix --reset  # вернуть всё в 'ok' (для тестов)
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -28,15 +29,20 @@ class Command(BaseCommand):
     help = "Пометить ModelVersion как pre_parity_fix (Фаза 1.4)."
 
     def add_arguments(self, parser):
-        parser.add_argument("--cutoff", type=str, default="",
-                            help="ISO-8601, напр. 2026-04-18T00:00:00Z. "
-                                 "Всё trained_at < cutoff получит pre_parity_fix.")
-        parser.add_argument("--all", action="store_true",
-                            help="Пометить все записи со status='ok'.")
-        parser.add_argument("--reset", action="store_true",
-                            help="Вернуть pre_parity_fix → ok (для отладки).")
-        parser.add_argument("--dry-run", action="store_true",
-                            help="Только показать, не менять БД.")
+        parser.add_argument(
+            "--cutoff",
+            type=str,
+            default="",
+            help="ISO-8601, напр. 2026-04-18T00:00:00Z. "
+            "Всё trained_at < cutoff получит pre_parity_fix.",
+        )
+        parser.add_argument(
+            "--all", action="store_true", help="Пометить все записи со status='ok'."
+        )
+        parser.add_argument(
+            "--reset", action="store_true", help="Вернуть pre_parity_fix → ok (для отладки)."
+        )
+        parser.add_argument("--dry-run", action="store_true", help="Только показать, не менять БД.")
 
     def handle(self, *args, **opts):
         cutoff_raw: str = opts["cutoff"].strip()
@@ -62,7 +68,7 @@ class Command(BaseCommand):
             try:
                 cutoff = dt.datetime.fromisoformat(cutoff_raw.replace("Z", "+00:00"))
             except ValueError as e:
-                raise CommandError(f"Некорректный --cutoff: {e}")
+                raise CommandError(f"Некорректный --cutoff: {e}") from e
             if timezone.is_naive(cutoff):
                 cutoff = timezone.make_aware(cutoff, timezone.utc)
             qs = ModelVersion.objects.filter(
@@ -80,14 +86,18 @@ class Command(BaseCommand):
         sample = qs.order_by("-trained_at")[:5]
         self.stdout.write("Первые 5 (самые свежие):")
         for mv in sample:
-            self.stdout.write(f"  #{mv.pk} {mv.currency}/{mv.horizon}/{mv.model_type} "
-                              f"version={mv.version_hash} trained_at={mv.trained_at.isoformat()}")
+            self.stdout.write(
+                f"  #{mv.pk} {mv.currency}/{mv.horizon}/{mv.model_type} "
+                f"version={mv.version_hash} trained_at={mv.trained_at.isoformat()}"
+            )
 
         if dry_run:
             self.stdout.write(self.style.WARNING("DRY-RUN: изменений не делаем."))
             return
 
         updated = qs.update(backtest_validity="pre_parity_fix")
-        self.stdout.write(self.style.SUCCESS(
-            f"Обновлено {updated} ModelVersion: backtest_validity → pre_parity_fix"
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Обновлено {updated} ModelVersion: backtest_validity → pre_parity_fix"
+            )
+        )

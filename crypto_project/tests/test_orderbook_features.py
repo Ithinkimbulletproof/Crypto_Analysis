@@ -1,5 +1,5 @@
 """
-Phase 2.1b — Order Book Microstructure Feature Engineering.
+Order Book Microstructure Feature Engineering.
 
 Тесты для `FeatureEngineer.create_orderbook_features`. Проверяем:
 
@@ -16,37 +16,30 @@ Phase 2.1b — Order Book Microstructure Feature Engineering.
   partial components
 * engineer_features pipeline integration
 """
+
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Helpers
 # ───────────────────────────────────────────────────────────────
 
-def _skeleton(n_hours: int = 24 * 40, series: str = "BTC/USDT") -> pd.DataFrame:
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
-
 
 # ───────────────────────────────────────────────────────────────
 # Noop / guards
 # ───────────────────────────────────────────────────────────────
+
 
 class TestOrderbookNoop:
     def test_empty_df(self):
@@ -64,6 +57,7 @@ class TestOrderbookNoop:
 # ───────────────────────────────────────────────────────────────
 # Spread dynamics
 # ───────────────────────────────────────────────────────────────
+
 
 class TestSpreadDynamics:
     def test_spread_ma_and_z_score(self):
@@ -89,6 +83,7 @@ class TestSpreadDynamics:
 # ───────────────────────────────────────────────────────────────
 # Imbalance derivatives
 # ───────────────────────────────────────────────────────────────
+
 
 class TestImbalance:
     def test_imbalance_top5_derivatives(self):
@@ -144,6 +139,7 @@ class TestImbalance:
 # Microprice bias
 # ───────────────────────────────────────────────────────────────
 
+
 class TestMicroprice:
     def test_microprice_z_score(self):
         fe = FeatureEngineer()
@@ -160,6 +156,7 @@ class TestMicroprice:
 # ───────────────────────────────────────────────────────────────
 # Depth dynamics
 # ───────────────────────────────────────────────────────────────
+
 
 class TestDepthDynamics:
     def test_total_depth_sum(self):
@@ -217,6 +214,7 @@ class TestDepthDynamics:
 # Wall detection
 # ───────────────────────────────────────────────────────────────
 
+
 class TestWalls:
     def test_wall_bid_detected(self):
         fe = FeatureEngineer()
@@ -248,6 +246,7 @@ class TestWalls:
 # ───────────────────────────────────────────────────────────────
 # Composite pressure score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestPressureScore:
     def test_strong_bid_pressure_is_bullish(self):
@@ -302,27 +301,30 @@ class TestPressureScore:
 # Pipeline integration
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFullPipelineIntegration:
     def test_engineer_features_calls_orderbook_block(self):
         fe = FeatureEngineer()
         n = 24 * 10
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-            "ob_spread_bps": np.full(n, 2.0),
-            "ob_imbalance_top1": np.random.default_rng(0).uniform(-1, 1, n),
-            "ob_imbalance_top5": np.random.default_rng(1).uniform(-1, 1, n),
-            "ob_microprice_bias": np.random.default_rng(2).uniform(-0.01, 0.01, n),
-            "ob_total_bid_depth": np.full(n, 1000.0),
-            "ob_total_ask_depth": np.full(n, 1000.0),
-            "ob_max_single_bid": np.full(n, 150.0),
-            "ob_max_single_ask": np.full(n, 150.0),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+                "ob_spread_bps": np.full(n, 2.0),
+                "ob_imbalance_top1": np.random.default_rng(0).uniform(-1, 1, n),
+                "ob_imbalance_top5": np.random.default_rng(1).uniform(-1, 1, n),
+                "ob_microprice_bias": np.random.default_rng(2).uniform(-0.01, 0.01, n),
+                "ob_total_bid_depth": np.full(n, 1000.0),
+                "ob_total_ask_depth": np.full(n, 1000.0),
+                "ob_max_single_bid": np.full(n, 150.0),
+                "ob_max_single_ask": np.full(n, 150.0),
+            }
+        )
         out = fe.engineer_features(df)
         for col in (
             "ob_spread_bps_ma_24h",
@@ -341,14 +343,53 @@ class TestFullPipelineIntegration:
     def test_pipeline_without_ob_works(self):
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+            }
+        )
         out = fe.engineer_features(df)
         assert not any(c.startswith("ob_") for c in out.columns)
+
+
+# ───────────────────────────────────────────────────────────────
+# Look-ahead
+# ───────────────────────────────────────────────────────────────
+
+
+class TestLookAhead:
+    def _ob_frame(self, n: int) -> pd.DataFrame:
+        rng = np.random.default_rng(12)
+        df = _skeleton(n_hours=n)
+        df["ob_spread_bps"] = rng.uniform(0.5, 5.0, n)
+        df["ob_imbalance_top1"] = rng.uniform(-0.5, 0.5, n)
+        df["ob_imbalance_top5"] = rng.uniform(-0.4, 0.4, n)
+        df["ob_imbalance_top10"] = rng.uniform(-0.3, 0.3, n)
+        df["ob_microprice_bias"] = rng.uniform(-0.01, 0.01, n)
+        df["ob_total_bid_depth"] = rng.uniform(500.0, 1500.0, n)
+        df["ob_total_ask_depth"] = rng.uniform(500.0, 1500.0, n)
+        return df
+
+    def test_value_stable_when_future_appended(self):
+        fe = FeatureEngineer()
+        n, cut = 24 * 20, 24 * 12
+        full = fe.create_orderbook_features(self._ob_frame(n))
+        partial = fe.create_orderbook_features(self._ob_frame(n).iloc[: cut + 1].copy())
+
+        rolling_cols = [
+            c for c in full.columns if c.startswith("ob_") and ("_ma_" in c or "_z_score_" in c)
+        ]
+        assert rolling_cols, "не нашли ни одной rolling-колонки — тест потерял смысл"
+        for c in rolling_cols:
+            assert np.isclose(
+                float(full[c].iloc[cut]),
+                float(partial[c].iloc[cut]),
+                atol=1e-9,
+                equal_nan=True,
+            ), c

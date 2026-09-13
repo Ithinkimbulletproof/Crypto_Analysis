@@ -10,25 +10,21 @@ Free, без API-ключа. Глобальная сумма + per-coin (USDT/US
     python manage.py collect_defillama_history                       # один refresh
     python manage.py collect_defillama_history --loop --interval-hours 24
 """
-import signal
-import sys
-import time
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.defillama_history_collector import (
     backfill_global_history,
     backfill_per_stable_history,
     refresh_latest,
 )
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "DefiLlama historical stablecoin supply collector"
 
     def add_arguments(self, parser):
-        parser.add_argument("--loop", action="store_true")
-        parser.add_argument("--interval-hours", type=int, default=24)
+        self.add_loop_argument(parser)
+        self.add_interval_argument(parser, flag="--interval-hours", default=24)
         parser.add_argument("--backfill", action="store_true")
         parser.add_argument("--no-backfill", action="store_true")
 
@@ -38,41 +34,34 @@ class Command(BaseCommand):
         do_backfill = options["backfill"]
         skip_backfill = options["no_backfill"]
 
-        running = True
+        flag = self.install_shutdown("\nОстановка DefiLlama collector…", exit_process=True)
 
-        def _shutdown(signum, frame):
-            nonlocal running
-            self.stdout.write(self.style.WARNING("\nОстановка DefiLlama collector…"))
-            running = False
-            sys.exit(0)
+        self.announce_loop(
+            "DefiLlama history",
+            loop=loop,
+            interval_hours=interval_hours,
+            backfill=do_backfill or (loop and not skip_backfill),
+        )
 
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        def _backfill():
+            g = backfill_global_history()
+            p = backfill_per_stable_history()
+            self.stdout.write(f"Backfill: global={g} per-coin={p} rows")
 
-        self.stdout.write(self.style.SUCCESS(
-            f"DefiLlama history: loop={loop} interval={interval_hours}h "
-            f"backfill={do_backfill or (loop and not skip_backfill)}"
-        ))
+        def _refresh():
+            n = refresh_latest()
+            self.stdout.write(f"Refresh: wrote {n} rows")
 
         if do_backfill or (loop and not skip_backfill):
-            try:
-                g = backfill_global_history()
-                p = backfill_per_stable_history()
-                self.stdout.write(f"Backfill: global={g} per-coin={p} rows")
-            except Exception as e:
-                self.stderr.write(self.style.ERROR(f"Backfill error: {e}"))
+            self.run_warmup(_backfill)
             if do_backfill and not loop:
                 return
 
-        while running:
-            try:
-                n = refresh_latest()
-                self.stdout.write(f"Refresh: wrote {n} rows")
-            except Exception as e:
-                self.stderr.write(self.style.ERROR(f"Refresh cycle error: {e}"))
-
-            if not loop:
-                break
-
-            self.stdout.write(f"Next cycle in {interval_hours}h")
-            time.sleep(interval_hours * 3600)
+        self.run_periodic(
+            _refresh,
+            flag=flag,
+            loop=loop,
+            interval_sec=interval_hours * 3600,
+            next_message=f"Next cycle in {interval_hours}h",
+            error_prefix="Refresh cycle error",
+        )

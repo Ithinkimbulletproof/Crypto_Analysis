@@ -16,31 +16,23 @@
 Источник returns/momentum, применение хеджа — слой live/6.0. Флаг
 ENABLE_CORR_REGIME_HEDGE.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.trading.strategy_config import env_float
+
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-CORR_REGIME_ACCUM = _env_float("CORR_REGIME_ACCUM", 0.5)
-CORR_REGIME_RALLY = _env_float("CORR_REGIME_RALLY", 0.7)
-CORR_REGIME_CRASH = _env_float("CORR_REGIME_CRASH", 0.85)
-BTC_HEDGE_MAX = _env_float("BTC_HEDGE_MAX", 0.5)
+CORR_REGIME_ACCUM = env_float("CORR_REGIME_ACCUM", 0.5)
+CORR_REGIME_RALLY = env_float("CORR_REGIME_RALLY", 0.7)
+CORR_REGIME_CRASH = env_float("CORR_REGIME_CRASH", 0.85)
+BTC_HEDGE_MAX = env_float("BTC_HEDGE_MAX", 0.5)
 
 
 def average_pairwise_correlation(returns) -> float:
@@ -72,13 +64,13 @@ def correlation_regime(avg_corr: float) -> str:
 
 def is_risk_off(avg_corr: float, basket_momentum: float) -> bool:
     """Risk-off: crash-уровень корреляции И отрицательный моментум корзины."""
-    return bool(
-        np.isfinite(avg_corr) and avg_corr >= CORR_REGIME_CRASH and basket_momentum < 0
-    )
+    return bool(np.isfinite(avg_corr) and avg_corr >= CORR_REGIME_CRASH and basket_momentum < 0)
 
 
 def btc_hedge_fraction(
-    avg_corr: float, basket_momentum: float, max_hedge: float = BTC_HEDGE_MAX,
+    avg_corr: float,
+    basket_momentum: float,
+    max_hedge: float = BTC_HEDGE_MAX,
 ) -> float:
     """Доля длинной книги под BTC-хедж. Хеджируем только в падении (momentum<0):
     crash → max_hedge; rally → max_hedge/2; иначе 0."""

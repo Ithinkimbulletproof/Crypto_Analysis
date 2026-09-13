@@ -1,5 +1,4 @@
 """Тесты intelligent stop placement (Фаза 4.2b) — чистый evaluator."""
-import pytest
 
 from crypto_analysis.trading.intelligent_stops import (
     apply_jitter,
@@ -60,21 +59,34 @@ class TestLiqClusters:
 
 class TestStructure:
     def test_places_below_support_long(self):
-        out = place_below_structure("LONG", structure_levels=[95.0, 90.0], atr=2.0, fallback_stop=96.0)
+        out = place_below_structure(
+            "LONG", structure_levels=[95.0, 90.0], atr=2.0, fallback_stop=96.0
+        )
         assert out < 95.0
 
     def test_places_above_resistance_short(self):
-        out = place_below_structure("SHORT", structure_levels=[105.0, 110.0], atr=2.0, fallback_stop=104.0)
+        out = place_below_structure(
+            "SHORT", structure_levels=[105.0, 110.0], atr=2.0, fallback_stop=104.0
+        )
         assert out > 105.0
 
     def test_no_levels_fallback(self):
-        assert place_below_structure("LONG", structure_levels=None, atr=2.0, fallback_stop=96.0) == 96.0
+        assert (
+            place_below_structure("LONG", structure_levels=None, atr=2.0, fallback_stop=96.0)
+            == 96.0
+        )
 
 
 class TestComposite:
     def test_deterministic_and_below_price_long(self):
-        kw = dict(intended_stop=98.0, direction="LONG", atr=2.0, seed="t42",
-                  structure_levels=[97.0], liq_clusters=[96.0])
+        kw = {
+            "intended_stop": 98.0,
+            "direction": "LONG",
+            "atr": 2.0,
+            "seed": "t42",
+            "structure_levels": [97.0],
+            "liq_clusters": [96.0],
+        }
         a = place_intelligent_stop(**kw)
         b = place_intelligent_stop(**kw)
         assert a == b

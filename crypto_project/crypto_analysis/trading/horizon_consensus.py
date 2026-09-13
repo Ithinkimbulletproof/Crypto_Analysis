@@ -14,6 +14,7 @@
 Чистый модуль без обращения к БД/сети — подключается в predictions/live_monitor
 на этапе live-интеграции (Фаза 6.0).
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -48,9 +49,9 @@ class HorizonSignal:
 
 @dataclass(frozen=True)
 class ConsensusResult:
-    decision: str            # "TRADE" | "SKIP"
-    side: str                # LONG / SHORT / HOLD
-    consensus_score: int     # 0..3
+    decision: str  # "TRADE" | "SKIP"
+    side: str  # LONG / SHORT / HOLD
+    consensus_score: int  # 0..3
     confidence_multiplier: float
     reason: str
     agree_horizons: tuple = field(default_factory=tuple)
@@ -75,16 +76,24 @@ class HorizonConsensus:
         candidate = self._anchor_side(signals)
         if candidate == HOLD:
             return ConsensusResult(
-                decision="SKIP", side=HOLD, consensus_score=0,
+                decision="SKIP",
+                side=HOLD,
+                consensus_score=0,
                 confidence_multiplier=1.0,
                 reason="нет направленного якоря (все горизонты HOLD)",
             )
 
         # Hard rule: никогда против 7d bias.
         sig_7d = signals.get("7d")
-        if sig_7d is not None and sig_7d.norm_side in _DIRECTIONAL and sig_7d.norm_side != candidate:
+        if (
+            sig_7d is not None
+            and sig_7d.norm_side in _DIRECTIONAL
+            and sig_7d.norm_side != candidate
+        ):
             return ConsensusResult(
-                decision="SKIP", side=candidate, consensus_score=0,
+                decision="SKIP",
+                side=candidate,
+                consensus_score=0,
                 confidence_multiplier=1.0,
                 reason="сигнал против 7d daily bias",
             )
@@ -98,7 +107,9 @@ class HorizonConsensus:
             sig_4h = signals["4h"]
             if sig_4h.strength != "very_strong":
                 return ConsensusResult(
-                    decision="SKIP", side=candidate, consensus_score=score,
+                    decision="SKIP",
+                    side=candidate,
+                    consensus_score=score,
                     confidence_multiplier=1.0,
                     reason="4h в одиночку требует very_strong",
                     agree_horizons=agree,
@@ -107,7 +118,10 @@ class HorizonConsensus:
         multiplier = self.boost if score >= 3 else 1.0
         reason = "full consensus 3/3" if score >= 3 else f"consensus {score}/3"
         return ConsensusResult(
-            decision="TRADE", side=candidate, consensus_score=score,
-            confidence_multiplier=multiplier, reason=reason,
+            decision="TRADE",
+            side=candidate,
+            consensus_score=score,
+            confidence_multiplier=multiplier,
+            reason=reason,
             agree_horizons=agree,
         )

@@ -11,16 +11,20 @@ price_usd независим от Binance. Точного совпадения �
 Заодно определяется выравнивание суток: снимок CoinGecko на дату D должен
 соответствовать открытию дневного бара D (обе точки — 00:00 UTC), а не его
 закрытию. Проверяются обе гипотезы, чтобы не угадывать.
+
+Вход:  data/legacy_db/onchaindata.parquet (convert_legacy_csv) и архив.
+Выход: печатная таблица; файлов не пишет.
+Код возврата 1, если сверять не на чем или расхождение вышло за допуск.
 """
+
 import sys
-from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binance_archive import fetch_klines
+from .binance_archive import fetch_klines
+from .common import DATA_DIR
 
-LEGACY = Path(__file__).resolve().parent.parent / "data" / "legacy_db" / "onchaindata.parquet"
+LEGACY = DATA_DIR / "legacy_db" / "onchaindata.parquet"
 
 PAIRS = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT", "ADA": "ADAUSDT"}
 MONTHS = ["2025-06", "2025-12", "2026-03"]
@@ -36,8 +40,10 @@ def coingecko_prices() -> pd.DataFrame:
 
 def main() -> int:
     cg = coingecko_prices()
-    print(f"CoinGecko: {cg.shape[1]} монет, {len(cg)} дней, "
-          f"{cg.index.min():%Y-%m-%d}..{cg.index.max():%Y-%m-%d}\n")
+    print(
+        f"CoinGecko: {cg.shape[1]} монет, {len(cg)} дней, "
+        f"{cg.index.min():%Y-%m-%d}..{cg.index.max():%Y-%m-%d}\n"
+    )
 
     rows = []
     for base, symbol in PAIRS.items():
@@ -76,8 +82,10 @@ def main() -> int:
         print(f"ПРОВАЛ: медианное расхождение {worst:.3f}% > {TOLERANCE_PCT}%")
         return 1
 
-    print(f"OK: медианное расхождение {worst:.3f}% в пределах {TOLERANCE_PCT}% "
-          f"(агрегация по биржам + USDT против USD)")
+    print(
+        f"OK: медианное расхождение {worst:.3f}% в пределах {TOLERANCE_PCT}% "
+        f"(агрегация по биржам + USDT против USD)"
+    )
     return 0
 
 

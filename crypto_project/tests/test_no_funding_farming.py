@@ -1,9 +1,9 @@
 """
-Phase 2.3 — guard test against returning funding-farming logic.
+guard test against returning funding-farming logic.
 
 При Bybit VIP 0 любая попытка собирать funding payment заведомо
 отрицательна (round-trip 0.075%+ vs typical funding 0.01-0.03%).
-См. блок «Decision: collect/farming-режим УДАЛЁН навсегда» в плане.
+Режим сбора funding удалён из проекта окончательно и осознанно.
 
 Этот тест защищает кодовую базу:
   1. Ни одна функция / класс / переменная в `trading/*.py`,
@@ -15,6 +15,7 @@ Phase 2.3 — guard test against returning funding-farming logic.
 Если когда-нибудь VIP 3+ или native maker rebate — менять только
 руками и осознанно (запись в git blame и отдельный PR).
 """
+
 from __future__ import annotations
 
 import re
@@ -31,6 +32,10 @@ SCAN_TARGETS = [
     BASE_DIR / "crypto_analysis" / "management" / "commands" / "make_predictions.py",
     BASE_DIR / "crypto_analysis" / "ml_models",
 ]
+
+# Нижняя граница числа просканированных файлов: на момент написания их ~60,
+# берём с запасом вниз, чтобы тест ловил ПЕРЕЕЗД каталога, а не рефакторинг.
+MIN_SCANNED_FILES = 25
 
 # Banned identifier patterns (match как идентификатор / def / class / var).
 BANNED_PATTERNS: list[re.Pattern[str]] = [
@@ -75,6 +80,7 @@ def _line_has_allow_context(line: str) -> bool:
 # Source-grep guard
 # ───────────────────────────────────────────────────────────────
 
+
 class TestNoFundingFarmingInSource:
     def test_no_banned_identifiers(self):
         """
@@ -87,41 +93,54 @@ class TestNoFundingFarmingInSource:
         for f in _iter_py_files():
             try:
                 lines = f.read_text(encoding="utf-8").splitlines()
-            except UnicodeDecodeError:
-                continue
-            for lineno, line in enumerate(lines, start=1):
-                for pat in BANNED_PATTERNS:
-                    if pat.search(line) and not _line_has_allow_context(line):
-                        offenders.append((f, lineno, line.rstrip()))
+            except UnicodeDecodeError:  # pragma: no cover — исходники в UTF-8
+                pytest.fail(
+                    f"Не удалось прочитать {f} как UTF-8. Сторож не имеет права "
+                    "молча пропускать файл: непрочитанный файл = непроверенный."
+                )
+            offenders.extend(
+                (f, lineno, line.rstrip())
+                for lineno, line in enumerate(lines, start=1)
+                if any(pat.search(line) for pat in BANNED_PATTERNS)
+                and not _line_has_allow_context(line)
+            )
 
         assert not offenders, (
             "Banned funding-farming identifiers found in production code. "
             "VIP 0 → any capture/farm/collect funding logic is "
             "deterministically negative. Remove or wrap in lockout. "
-            "Offenders:\n"
-            + "\n".join(
-                f"  {p}:{lineno}: {line}"
-                for p, lineno, line in offenders
-            )
+            "Offenders:\n" + "\n".join(f"  {p}:{lineno}: {line}" for p, lineno, line in offenders)
         )
 
     def test_scan_actually_finds_files(self):
-        """Sanity: нашли хотя бы один Python-файл в scan targets."""
+        """Sanity: сторож действительно сторожит весь торговый код.
+
+        «Хотя бы один файл» — негодная граница: переезд каталога `trading/`
+        уронил бы покрытие с нескольких десятков файлов до пары, а тест
+        остался бы зелёным. Поэтому проверяем нижнюю границу И присутствие
+        поимённо самых денежных файлов.
+        """
         files = _iter_py_files()
-        assert len(files) > 5, (
-            f"Expected several .py files under {SCAN_TARGETS}, got {len(files)}"
+        assert len(files) >= MIN_SCANNED_FILES, (
+            f"Ожидали минимум {MIN_SCANNED_FILES} .py под {SCAN_TARGETS}, "
+            f"нашли {len(files)} — каталог переехал, сторож перестал сторожить."
         )
+        names = {f.name for f in files}
+        for required in ("grid_trading.py", "live_monitor.py", "bybit_executor.py"):
+            assert required in names, f"{required} выпал из области сканирования"
 
 
 # ───────────────────────────────────────────────────────────────
 # Config flags
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFundingFarmingConfigFlags:
     def test_farming_disabled(self):
         from crypto_analysis.trading.strategy_config import (
             FUNDING_FARMING_ENABLED,
         )
+
         assert FUNDING_FARMING_ENABLED is False, (
             "FUNDING_FARMING_ENABLED must remain False until VIP 3+ "
             "or native maker rebate. See Phase 2.3 in the plan."
@@ -131,6 +150,7 @@ class TestFundingFarmingConfigFlags:
         from crypto_analysis.trading.strategy_config import (
             FUNDING_FARMING_MIN_VIP_TIER,
         )
+
         assert FUNDING_FARMING_MIN_VIP_TIER >= 3, (
             "Minimum VIP tier for funding farming must be >= 3 "
             "(round-trip fee ~0.06% required). See Phase 2.3."
@@ -138,9 +158,10 @@ class TestFundingFarmingConfigFlags:
 
     def test_avoidance_window_sane(self):
         from crypto_analysis.trading.strategy_config import (
-            FUNDING_AVOIDANCE_WINDOW_MIN,
             FUNDING_AVOIDANCE_RESUME_DELAY_MIN,
+            FUNDING_AVOIDANCE_WINDOW_MIN,
         )
+
         assert 0 < FUNDING_AVOIDANCE_WINDOW_MIN <= 60
         assert 0 <= FUNDING_AVOIDANCE_RESUME_DELAY_MIN <= 30
 
@@ -150,6 +171,7 @@ class TestFundingFarmingConfigFlags:
         from crypto_analysis.trading.strategy_config import (
             FUNDING_CARRY_BOOST_ENABLED,
         )
+
         assert FUNDING_CARRY_BOOST_ENABLED is False, (
             "FUNDING_CARRY_BOOST_ENABLED must remain False at VIP 0. "
             "Round-trip 0.075% > funding 0.01-0.03% → boost = hidden farming."
@@ -159,6 +181,7 @@ class TestFundingFarmingConfigFlags:
 # ───────────────────────────────────────────────────────────────
 # Self-check: guard would fail if farming logic returned
 # ───────────────────────────────────────────────────────────────
+
 
 class TestGuardCatchesViolations:
     def test_pattern_matches_def_capture_funding(self):
@@ -186,4 +209,5 @@ class TestGuardCatchesViolations:
         from crypto_analysis.trading.strategy_config import (
             FUNDING_FARMING_ENABLED,
         )
+
         assert FUNDING_FARMING_ENABLED is False

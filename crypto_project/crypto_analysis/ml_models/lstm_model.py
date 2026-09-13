@@ -9,6 +9,7 @@ heads, seq 48, dropout 0.3). Полный hyperparameter tuning (OneCycleLR, mix
 early stopping, VRAM-лимиты) — в bulk-tune (Фаза 3.6); здесь — рабочая архитектура +
 sklearn-подобный wrapper (fit/predict/predict_proba), готовый к тюнингу.
 """
+
 from __future__ import annotations
 
 import logging
@@ -44,7 +45,10 @@ class CryptoLSTM(nn.Module):
         # MultiheadAttention требует embed_dim % heads == 0
         heads = attention_heads if embed_dim % attention_heads == 0 else 1
         self.attention = nn.MultiheadAttention(
-            embed_dim=embed_dim, num_heads=heads, batch_first=True, dropout=dropout,
+            embed_dim=embed_dim,
+            num_heads=heads,
+            batch_first=True,
+            dropout=dropout,
         )
         self.norm = nn.LayerNorm(embed_dim)
         self.head = nn.Sequential(
@@ -55,11 +59,11 @@ class CryptoLSTM(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        lstm_out, _ = self.lstm(x)              # (B, S, embed_dim)
+        lstm_out, _ = self.lstm(x)  # (B, S, embed_dim)
         attn_out, _ = self.attention(lstm_out, lstm_out, lstm_out)
-        h = self.norm(attn_out + lstm_out)      # residual + norm
-        pooled = h.mean(dim=1)                  # mean-pool по времени
-        return self.head(pooled)                # (B, n_classes) logits
+        h = self.norm(attn_out + lstm_out)  # residual + norm
+        pooled = h.mean(dim=1)  # mean-pool по времени
+        return self.head(pooled)  # (B, n_classes) logits
 
 
 class LSTMClassifier:
@@ -106,9 +110,9 @@ class LSTMClassifier:
         n = arr.shape[0]
         if n < seq_len:
             return np.empty((0, seq_len, arr.shape[1]), dtype=np.float32)
-        return np.stack([arr[i:i + seq_len] for i in range(n - seq_len + 1)], axis=0)
+        return np.stack([arr[i : i + seq_len] for i in range(n - seq_len + 1)], axis=0)
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "LSTMClassifier":
+    def fit(self, X: np.ndarray, y: np.ndarray) -> LSTMClassifier:
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
 
@@ -136,7 +140,9 @@ class LSTMClassifier:
         y_t = torch.tensor(y_idx, device=self.device)
         dataset = torch.utils.data.TensorDataset(X_t, y_t)
         loader = torch.utils.data.DataLoader(
-            dataset, batch_size=min(self.batch_size, len(dataset)), shuffle=True,
+            dataset,
+            batch_size=min(self.batch_size, len(dataset)),
+            shuffle=True,
         )
 
         optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
@@ -154,8 +160,7 @@ class LSTMClassifier:
             epoch_loss = 0.0
             for xb, yb in loader:
                 optimizer.zero_grad()
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                    enabled=use_amp):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
                     logits = self.model(xb)
                     loss = criterion(logits, yb)
                 loss.backward()

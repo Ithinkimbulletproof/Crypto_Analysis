@@ -15,28 +15,20 @@ partial_close_25 / partial_close_50 / full_close.
 Модуль — ЧИСТЫЙ (numeric, без БД/torch). Обучение PPO, сбор сделок, reward-
 shaping, врезка в live — отдельно. Активация RL-политики — ENABLE_RL_EXIT.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from enum import Enum
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-EXIT_SAFETY_K = _env_float("EXIT_SAFETY_K", 3.0)
-EXIT_TIGHT_K = _env_float("EXIT_TIGHT_K", 1.5)
+EXIT_SAFETY_K = env_float("EXIT_SAFETY_K", 3.0)
+EXIT_TIGHT_K = env_float("EXIT_TIGHT_K", 1.5)
 
 
 class ExitAction(str, Enum):
@@ -73,7 +65,11 @@ def _pnl_fraction(direction: str, entry: float, price: float) -> float:
 
 
 def simulate_exit_policy(
-    prices, entry_price: float, direction: str, atr: float, policy,
+    prices,
+    entry_price: float,
+    direction: str,
+    atr: float,
+    policy,
     max_bars: int | None = None,
 ) -> ExitResult:
     """Прогнать exit-политику по барам после входа. Каждый бар: safety-стоп →
@@ -89,7 +85,11 @@ def simulate_exit_policy(
     realized = 0.0
     actions: list = []
     stopped = False
-    stop = (entry_price - EXIT_SAFETY_K * atr) if direction == "LONG" else (entry_price + EXIT_SAFETY_K * atr)
+    stop = (
+        (entry_price - EXIT_SAFETY_K * atr)
+        if direction == "LONG"
+        else (entry_price + EXIT_SAFETY_K * atr)
+    )
     bars_held = 0
 
     for i in range(n):
@@ -106,7 +106,8 @@ def simulate_exit_policy(
         pnl = _pnl_fraction(direction, entry_price, price)
         pnl_atr = (
             ((price - entry_price) if direction == "LONG" else (entry_price - price)) / atr
-            if atr > 0 else 0.0
+            if atr > 0
+            else 0.0
         )
         state = ExitState(i, price, entry_price, direction, atr, pnl, pnl_atr, i, remaining)
         action = policy(state)
@@ -125,13 +126,19 @@ def simulate_exit_policy(
             realized += closed * pnl
             remaining -= closed
         elif action == ExitAction.TIGHTEN_TRAIL:
-            cand = (price - EXIT_TIGHT_K * atr) if direction == "LONG" else (price + EXIT_TIGHT_K * atr)
+            cand = (
+                (price - EXIT_TIGHT_K * atr)
+                if direction == "LONG"
+                else (price + EXIT_TIGHT_K * atr)
+            )
             stop = max(stop, cand) if direction == "LONG" else min(stop, cand)
 
     if remaining > 1e-12 and n > 0:
         realized += remaining * _pnl_fraction(direction, entry_price, prices[n - 1])
 
-    return ExitResult(realized_pnl=float(realized), bars_held=bars_held, actions=actions, stopped_out=stopped)
+    return ExitResult(
+        realized_pnl=float(realized), bars_held=bars_held, actions=actions, stopped_out=stopped
+    )
 
 
 def heuristic_exit_policy(state: ExitState) -> ExitAction:

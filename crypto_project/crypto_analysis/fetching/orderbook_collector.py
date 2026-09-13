@@ -8,28 +8,26 @@ features и сохраняет один OrderbookSnapshot в DB.
 Важно: это real-time данные, которые НЕЛЬЗЯ скачать задним числом.
 Чем раньше запущен — тем больше истории для ML.
 """
-import json
+
 import logging
 import threading
-import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-import websocket
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.fetching._ws_base import BYBIT_WS_PUBLIC, BaseWSCollector
 
 logger = logging.getLogger("orderbook_collector")
 
-BYBIT_WS_PUBLIC = "wss://stream.bybit.com/v5/public/linear"
-RECONNECT_DELAY_INITIAL = 5
-RECONNECT_DELAY_MAX = 120
 AGGREGATE_SEC = 60
 DEPTH = 50
+SNAPSHOT_LOG_EVERY = 100  # каждые N сохранённых снапшотов пишем сводку в лог
 
 # ── Wall detection thresholds ────────────────────────────────────────────
 # Wall = крупный одиночный price-level в orderbook, >= порога в USD.
 # При исчезновении (delete) за короткое время регистрируем событие WallEvent.
 # Первая итерация (200k/2M) оказалась слишком жёсткой — WallEvent оставался пустым
 # за 10 дней. Понижаем в 2–3 раза, чтобы сохранять средние стены тоже.
-WALL_MIN_USD_DEFAULT = 75_000.0            # альты (SOL, AVAX и т.п.)
+WALL_MIN_USD_DEFAULT = 75_000.0  # альты (SOL, AVAX и т.п.)
 WALL_MIN_USD_OVERRIDES = {
     "BTCUSDT": 800_000.0,
     "ETHUSDT": 400_000.0,
@@ -39,9 +37,9 @@ WALL_MIN_USD_OVERRIDES = {
     "DOGEUSDT": 100_000.0,
     "ADAUSDT": 80_000.0,
 }
-WALL_MIN_LIFETIME_SEC = 2.0                # <2s — шум, игнорируем
-WALL_MAX_DISTANCE_BPS = 100.0              # игнорируем стены дальше 1%
-WALL_DECAY_THRESHOLD = 0.25                # "исчезла" если size < 25% от peak
+WALL_MIN_LIFETIME_SEC = 2.0  # <2s — шум, игнорируем
+WALL_MAX_DISTANCE_BPS = 100.0  # игнорируем стены дальше 1%
+WALL_DECAY_THRESHOLD = 0.25  # "исчезла" если size < 25% от peak
 WALL_EVENT_FLUSH_SEC = 30.0
 
 
@@ -51,7 +49,6 @@ class _BookState:
     def __init__(self):
         self.bids: dict[float, float] = {}
         self.asks: dict[float, float] = {}
-        self.seq = 0
 
     def apply_snapshot(self, bids: list, asks: list):
         self.bids = {float(p): float(s) for p, s in bids}
@@ -101,12 +98,20 @@ def _compute_features(book: _BookState, mid: float) -> dict | None:
         total = b + a
         return (b - a) / total if total > 0 else 0.0
 
-    imb1 = (best_bid_s - best_ask_s) / (best_bid_s + best_ask_s) if (best_bid_s + best_ask_s) > 0 else 0.0
+    imb1 = (
+        (best_bid_s - best_ask_s) / (best_bid_s + best_ask_s)
+        if (best_bid_s + best_ask_s) > 0
+        else 0.0
+    )
     imb5 = _imbalance(5)
     imb10 = _imbalance(min(10, len(bids), len(asks)))
 
     # Microprice: size-weighted mid
-    microprice = (best_bid_p * best_ask_s + best_ask_p * best_bid_s) / (best_bid_s + best_ask_s) if (best_bid_s + best_ask_s) > 0 else mid
+    microprice = (
+        (best_bid_p * best_ask_s + best_ask_p * best_bid_s) / (best_bid_s + best_ask_s)
+        if (best_bid_s + best_ask_s) > 0
+        else mid
+    )
     microprice_bias = microprice - mid
 
     # Depth (USD approximation: price * size)
@@ -121,7 +126,13 @@ def _compute_features(book: _BookState, mid: float) -> dict | None:
         "mid_price": round(mid, 8),
         "best_bid": best_bid_p,
         "best_ask": best_ask_p,
-        # A1 (16.06.2026): best-level size (USD) для Cont-Kukanov OFI.
+        # ВНИМАНИЕ (известная неточность размерности): в поля *_size пишется
+        # НОТИОНАЛ В USD (цена × объём), а не размер в монетах, хотя рядом
+        # imbalance_top1 считается по сырым объёмам. Потребитель —
+        # ml_models/ofi_features (Cont-Kukanov OFI) — по формуле ждёт количество,
+        # поэтому OFI сейчас масштабирован на цену и несопоставим между парами.
+        # Чинится только вместе с новым полем в модели и миграцией: переписать
+        # смысл существующего поля — значит испортить уже накопленную историю.
         "best_bid_size": round(best_bid_p * best_bid_s, 2),
         "best_ask_size": round(best_ask_p * best_ask_s, 2),
         "spread_bps": round(spread_bps, 4),
@@ -234,9 +245,7 @@ class _WallTracker:
                 if key[0] != symbol:
                     continue
                 curr_size = current_levels.get(key)
-                if curr_size is None:
-                    gone_keys.append(key)
-                elif curr_size < wall["peak_size_usd"] * WALL_DECAY_THRESHOLD:
+                if curr_size is None or curr_size < wall["peak_size_usd"] * WALL_DECAY_THRESHOLD:
                     gone_keys.append(key)
 
             for key in gone_keys:
@@ -245,20 +254,22 @@ class _WallTracker:
                 if duration < WALL_MIN_LIFETIME_SEC:
                     continue
                 was_filled = wall["min_distance_bps"] <= 1.0  # дошла ли цена
-                self._pending_events.append({
-                    "symbol": wall["symbol"],
-                    "side": wall["side"],
-                    "price": wall["price"],
-                    "spawned_at": wall["spawned_at"],
-                    "disappeared_at": now,
-                    "duration_sec": round(duration, 2),
-                    "initial_size_usd": round(wall["initial_size_usd"], 2),
-                    "peak_size_usd": round(wall["peak_size_usd"], 2),
-                    "mid_at_spawn": wall["mid_at_spawn"],
-                    "distance_from_mid_bps_at_spawn": wall["distance_from_mid_bps_at_spawn"],
-                    "was_filled": was_filled,
-                    "min_distance_bps": round(wall["min_distance_bps"], 4),
-                })
+                self._pending_events.append(
+                    {
+                        "symbol": wall["symbol"],
+                        "side": wall["side"],
+                        "price": wall["price"],
+                        "spawned_at": wall["spawned_at"],
+                        "disappeared_at": now,
+                        "duration_sec": round(duration, 2),
+                        "initial_size_usd": round(wall["initial_size_usd"], 2),
+                        "peak_size_usd": round(wall["peak_size_usd"], 2),
+                        "mid_at_spawn": wall["mid_at_spawn"],
+                        "distance_from_mid_bps_at_spawn": wall["distance_from_mid_bps_at_spawn"],
+                        "was_filled": was_filled,
+                        "min_distance_bps": round(wall["min_distance_bps"], 4),
+                    }
+                )
 
     def drain_events(self) -> list[dict]:
         with self._lock:
@@ -267,33 +278,28 @@ class _WallTracker:
             return out
 
 
-class OrderbookCollector:
+class OrderbookCollector(BaseWSCollector):
     """Долгоживущий WS-клиент: подписка на orderbook.50 + периодическая агрегация → DB."""
 
+    ws_url = BYBIT_WS_PUBLIC
+    log = logger
+    name = "OrderbookCollector"
+
     def __init__(self, symbols: list[str], aggregate_sec: int = AGGREGATE_SEC):
+        super().__init__(flush_interval_sec=aggregate_sec)
         self.symbols = symbols
         self.aggregate_sec = aggregate_sec
         self._books: dict[str, _BookState] = {s: _BookState() for s in symbols}
         self._wall_tracker = _WallTracker()
-        self._lock = threading.Lock()
-        self._running = False
-        self._ws: websocket.WebSocketApp | None = None
-        self._agg_thread: threading.Thread | None = None
-        self._reconnect_delay = RECONNECT_DELAY_INITIAL
         self._stats = {"snapshots_saved": 0, "ws_messages": 0, "wall_events_saved": 0}
 
-    def _on_open(self, ws):
-        topics = [f"orderbook.{DEPTH}.{s}" for s in self.symbols]
-        ws.send(json.dumps({"op": "subscribe", "args": topics}))
-        logger.info("Orderbook WS connected. Subscribed to %d topics.", len(topics))
-        self._reconnect_delay = RECONNECT_DELAY_INITIAL
+    def subscribe_payload(self) -> dict:
+        return {"op": "subscribe", "args": [f"orderbook.{DEPTH}.{s}" for s in self.symbols]}
 
-    def _on_message(self, ws, raw_msg):
-        try:
-            msg = json.loads(raw_msg)
-        except json.JSONDecodeError:
-            return
+    def on_connected(self) -> None:
+        logger.info("Orderbook WS connected. Subscribed to %d topics.", len(self.symbols))
 
+    def handle_message(self, msg: dict) -> None:
         if "topic" not in msg or "data" not in msg:
             return
 
@@ -317,105 +323,83 @@ class OrderbookCollector:
             else:
                 book.apply_delta(bids, asks)
 
-    def _on_error(self, ws, error):
-        logger.warning("Orderbook WS error: %s", error)
+    def flush(self, final: bool = False):
+        """
+        Вычислить features по текущему стакану, обновить wall tracker, сохранить в БД.
 
-    def _on_close(self, ws, close_status_code, close_msg):
-        logger.info("Orderbook WS closed (code=%s). Reconnecting in %ds…",
-                     close_status_code, self._reconnect_delay)
-        if self._running:
-            time.sleep(self._reconnect_delay)
-            self._reconnect_delay = min(self._reconnect_delay * 2, RECONNECT_DELAY_MAX)
-            self._connect()
-
-    def _aggregate_loop(self):
-        """Каждые aggregate_sec: вычислить features, обновить wall tracker, сохранить в DB."""
+        Вызывается по таймеру каждые ``aggregate_sec`` и один раз из ``stop()``:
+        финальный вызов дописывает накопленные, но ещё не сохранённые WallEvent
+        (раньше при остановке они просто терялись).
+        """
         from crypto_analysis.models import OrderbookSnapshot, WallEvent
-        from django.db import close_old_connections
 
-        while self._running:
-            time.sleep(self.aggregate_sec)
-            now = datetime.now(timezone.utc)
-            objs = []
+        now = datetime.now(UTC)
+        objs = []
 
-            with self._lock:
-                for symbol, book in self._books.items():
-                    bids_1 = book.sorted_bids(1)
-                    asks_1 = book.sorted_asks(1)
-                    if not bids_1 or not asks_1:
-                        continue
-                    mid = (bids_1[0][0] + asks_1[0][0]) / 2
-                    feat = _compute_features(book, mid)
-                    if feat is None:
-                        continue
-                    objs.append(OrderbookSnapshot(
+        with self._lock:
+            for symbol, book in self._books.items():
+                bids_1 = book.sorted_bids(1)
+                asks_1 = book.sorted_asks(1)
+                if not bids_1 or not asks_1:
+                    continue
+                mid = (bids_1[0][0] + asks_1[0][0]) / 2
+                feat = _compute_features(book, mid)
+                if feat is None:
+                    continue
+                objs.append(
+                    OrderbookSnapshot(
                         symbol=symbol,
                         timestamp=now,
                         **feat,
-                    ))
-
-                    # Wall lifecycle tracking на полном DEPTH
-                    bids_full = book.sorted_bids(DEPTH)
-                    asks_full = book.sorted_asks(DEPTH)
-                    self._wall_tracker.update(symbol, mid, bids_full, asks_full, now)
-
-            if objs:
-                try:
-                    close_old_connections()
-                    OrderbookSnapshot.objects.bulk_create(objs, ignore_conflicts=True)
-                    self._stats["snapshots_saved"] += len(objs)
-                    if self._stats["snapshots_saved"] % 100 == 0:
-                        logger.info(
-                            "Orderbook snapshots saved: %d total, ws_messages: %d, walls: %d",
-                            self._stats["snapshots_saved"], self._stats["ws_messages"],
-                            self._stats["wall_events_saved"],
-                        )
-                except Exception:
-                    logger.exception("Failed to save orderbook snapshots")
-
-            # Сохраняем wall events (появились/исчезли)
-            wall_events = self._wall_tracker.drain_events()
-            if wall_events:
-                try:
-                    close_old_connections()
-                    WallEvent.objects.bulk_create(
-                        [WallEvent(**e) for e in wall_events],
-                        ignore_conflicts=True,
                     )
-                    self._stats["wall_events_saved"] += len(wall_events)
+                )
+
+                # Wall lifecycle tracking на полном DEPTH
+                bids_full = book.sorted_bids(DEPTH)
+                asks_full = book.sorted_asks(DEPTH)
+                self._wall_tracker.update(symbol, mid, bids_full, asks_full, now)
+
+        if objs:
+            saved = bulk_save_with_fallback(
+                OrderbookSnapshot, objs, log=logger, label="OrderbookSnapshot"
+            )
+            if saved:
+                self._stats["snapshots_saved"] += saved
+                if self._stats["snapshots_saved"] % SNAPSHOT_LOG_EVERY == 0:
                     logger.info(
-                        "WallEvents: +%d (spoof=%d filled=%d) total=%d",
-                        len(wall_events),
-                        sum(1 for e in wall_events if not e["was_filled"]),
-                        sum(1 for e in wall_events if e["was_filled"]),
+                        "Orderbook snapshots saved: %d total, ws_messages: %d, walls: %d",
+                        self._stats["snapshots_saved"],
+                        self._stats["ws_messages"],
                         self._stats["wall_events_saved"],
                     )
-                except Exception:
-                    logger.exception("Failed to save WallEvent batch")
 
-    def _connect(self):
-        self._ws = websocket.WebSocketApp(
-            BYBIT_WS_PUBLIC,
-            on_open=self._on_open,
-            on_message=self._on_message,
-            on_error=self._on_error,
-            on_close=self._on_close,
-        )
-        self._ws.run_forever(ping_interval=20, ping_timeout=10)
+        # Сохраняем wall events (появились/исчезли)
+        wall_events = self._wall_tracker.drain_events()
+        if wall_events:
+            saved = bulk_save_with_fallback(
+                WallEvent,
+                [WallEvent(**e) for e in wall_events],
+                log=logger,
+                label="WallEvent",
+            )
+            if saved:
+                self._stats["wall_events_saved"] += saved
+                logger.info(
+                    "WallEvents: +%d (spoof=%d filled=%d) total=%d",
+                    saved,
+                    sum(1 for e in wall_events if not e["was_filled"]),
+                    sum(1 for e in wall_events if e["was_filled"]),
+                    self._stats["wall_events_saved"],
+                )
 
     def start(self):
-        self._running = True
         logger.info("Starting orderbook collector for %d symbols.", len(self.symbols))
-        self._agg_thread = threading.Thread(target=self._aggregate_loop, daemon=True)
-        self._agg_thread.start()
-        self._connect()
+        super().start()
 
-    def stop(self):
-        self._running = False
-        if self._ws:
-            self._ws.close()
+    def log_stats(self):
         logger.info(
             "Orderbook collector stopped. Total snapshots: %d, WS messages: %d, wall_events: %d",
-            self._stats["snapshots_saved"], self._stats["ws_messages"],
+            self._stats["snapshots_saved"],
+            self._stats["ws_messages"],
             self._stats["wall_events_saved"],
         )

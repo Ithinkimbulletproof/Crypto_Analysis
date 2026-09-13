@@ -12,6 +12,7 @@ triple-barrier таргетах (TP раньше SL → 1, иначе 0). Выд
 оборачивает LightGBM + опциональную калибровку. Полный тюнинг secondary —
 в bulk-tune (Фаза 3.6), врезка в live — Фаза 6.0.
 """
+
 from __future__ import annotations
 
 import logging
@@ -59,7 +60,7 @@ def triple_barrier_labels(
 
     labels = np.zeros(len(idxs), dtype=np.int32)
 
-    for pos, (i, side) in enumerate(zip(idxs, sides)):
+    for pos, (i, side) in enumerate(zip(idxs, sides, strict=True)):
         if i < 0 or i >= n:
             continue
         entry = close[i]
@@ -84,7 +85,7 @@ def triple_barrier_labels(
         label = 0
         for k in range(i + 1, end_idx + 1):
             if side_u == LONG:
-                if low[k] <= sl_price:       # SL первым (консервативно)
+                if low[k] <= sl_price:  # SL первым (консервативно)
                     label = 0
                     break
                 if high[k] >= tp_price:
@@ -129,6 +130,7 @@ class MetaLabeler:
 
     def _default_model(self):
         from lightgbm import LGBMClassifier
+
         return LGBMClassifier(
             n_estimators=200,
             max_depth=4,
@@ -139,15 +141,33 @@ class MetaLabeler:
             random_state=42,
         )
 
-    def build_meta_targets(self, close, high, low, atr, signal_indices, sides,
-                           tp_mult, sl_mult, max_hold, fee_round_trip=0.0) -> np.ndarray:
+    def build_meta_targets(
+        self,
+        close,
+        high,
+        low,
+        atr,
+        signal_indices,
+        sides,
+        tp_mult,
+        sl_mult,
+        max_hold,
+        fee_round_trip=0.0,
+    ) -> np.ndarray:
         return triple_barrier_labels(
-            close, high, low, atr, signal_indices, sides,
-            tp_mult=tp_mult, sl_mult=sl_mult, max_hold=max_hold,
+            close,
+            high,
+            low,
+            atr,
+            signal_indices,
+            sides,
+            tp_mult=tp_mult,
+            sl_mult=sl_mult,
+            max_hold=max_hold,
             fee_round_trip=fee_round_trip,
         )
 
-    def fit(self, X_meta, y_meta, X_calib=None, y_calib=None) -> "MetaLabeler":
+    def fit(self, X_meta, y_meta, X_calib=None, y_calib=None) -> MetaLabeler:
         X_meta = np.asarray(X_meta, dtype=float)
         y_meta = np.asarray(y_meta)
 
@@ -155,7 +175,9 @@ class MetaLabeler:
             logger.warning(
                 "MetaLabeler: мало primary-сигналов (%d < %d) — meta не обучается, "
                 "fallback P(take)=%.2f (без фильтрации).",
-                len(y_meta), self.min_samples, self.fallback_prob,
+                len(y_meta),
+                self.min_samples,
+                self.fallback_prob,
             )
             self.fitted_ = False
             return self
@@ -175,8 +197,11 @@ class MetaLabeler:
             if len(np.unique(y_calib)) >= 2 and len(y_calib) >= 30:
                 try:
                     from sklearn.calibration import CalibratedClassifierCV
+
                     calibrated = CalibratedClassifierCV(
-                        estimator=base, method=self.calib_method, cv="prefit",
+                        estimator=base,
+                        method=self.calib_method,
+                        cv="prefit",
                     )
                     calibrated.fit(X_calib, y_calib)
                     estimator = calibrated

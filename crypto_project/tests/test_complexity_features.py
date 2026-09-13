@@ -1,5 +1,5 @@
 """
-Phase 3.5.6 — complexity / long-memory features (Hurst R/S, Higuchi FD,
+complexity / long-memory features (Hurst R/S, Higuchi FD,
 permutation entropy).
 
 Тесты для `crypto_analysis.ml_models.complexity_features`:
@@ -13,6 +13,7 @@ permutation entropy).
 * LOOK-AHEAD: значение бара i стабильно при добавлении будущих баров
 * chunk-aware: warm-up NaN в начале нового chunk
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -23,6 +24,7 @@ from crypto_analysis.ml_models.complexity_features import (
     DEFAULT_WINDOW,
     add_complexity_features,
 )
+from tests.factories import feature_frame
 
 UTC = "UTC"
 
@@ -40,15 +42,12 @@ def _price(returns, base=100.0):
 
 
 def _df(close, series="BTC/USDT", chunk_id=None):
-    n = len(close)
-    df = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "close_price": np.clip(close, 1e-6, None),
-    })
-    if chunk_id is not None:
-        df["chunk_id"] = chunk_id
-    return df
+    return feature_frame(
+        len(close),
+        series=series,
+        chunk_id=chunk_id,
+        close_price=np.clip(close, 1e-6, None),
+    )
 
 
 class TestNoop:
@@ -62,8 +61,7 @@ class TestNoop:
 
 class TestSchema:
     def test_columns_created(self):
-        out = add_complexity_features(_df(_price(_ar1_returns(300, 0.0))),
-                                      window=96)
+        out = add_complexity_features(_df(_price(_ar1_returns(300, 0.0))), window=96)
         for c in COMPLEXITY_FEATURE_COLUMNS:
             assert c in out.columns
 
@@ -77,8 +75,7 @@ class TestHurst:
         assert hp.median() > ha.median()
 
     def test_regime_sign(self):
-        persist = add_complexity_features(
-            _df(_price(_ar1_returns(600, 0.7, seed=3))), window=96)
+        persist = add_complexity_features(_df(_price(_ar1_returns(600, 0.7, seed=3))), window=96)
         v = persist.dropna(subset=["hurst_rs", "hurst_regime"])
         # regime согласован с порогами Hurst.
         hi = v[v["hurst_rs"] >= 0.55]
@@ -95,26 +92,20 @@ class TestPermEntropy:
         # энтропию — это корректно, предсказуемость про порядок, не про знак.)
         ramp = np.linspace(0.0005, 0.01, 400)
         mono = add_complexity_features(_df(_price(ramp)), window=96)
-        noisy = add_complexity_features(
-            _df(_price(_ar1_returns(400, 0.0, seed=6))), window=96)
+        noisy = add_complexity_features(_df(_price(_ar1_returns(400, 0.0, seed=6))), window=96)
         assert mono["perm_entropy"].dropna().median() < 0.2
-        assert (
-            noisy["perm_entropy"].dropna().median()
-            > mono["perm_entropy"].dropna().median()
-        )
+        assert noisy["perm_entropy"].dropna().median() > mono["perm_entropy"].dropna().median()
 
 
 class TestHiguchi:
     def test_noisy_higher_fd_than_smooth(self):
         smooth = add_complexity_features(
-            _df(_price(_ar1_returns(400, 0.0, sigma=0.0005, seed=7) + 0.003)),
-            window=96)
-        noisy = add_complexity_features(
-            _df(_price(_ar1_returns(400, 0.0, sigma=0.03, seed=8))), window=96)
-        assert (
-            noisy["higuchi_fd"].dropna().median()
-            > smooth["higuchi_fd"].dropna().median()
+            _df(_price(_ar1_returns(400, 0.0, sigma=0.0005, seed=7) + 0.003)), window=96
         )
+        noisy = add_complexity_features(
+            _df(_price(_ar1_returns(400, 0.0, sigma=0.03, seed=8))), window=96
+        )
+        assert noisy["higuchi_fd"].dropna().median() > smooth["higuchi_fd"].dropna().median()
 
 
 class TestLookAhead:
@@ -122,12 +113,13 @@ class TestLookAhead:
         close = _price(_ar1_returns(400, 0.3, seed=9))
         full = add_complexity_features(_df(close), window=DEFAULT_WINDOW)
         cut = 300
-        partial = add_complexity_features(_df(close[: cut + 1]),
-                                          window=DEFAULT_WINDOW)
+        partial = add_complexity_features(_df(close[: cut + 1]), window=DEFAULT_WINDOW)
         for c in ("hurst_rs", "higuchi_fd", "perm_entropy"):
             assert np.isclose(
-                full[c].iloc[cut], partial[c].iloc[cut],
-                atol=1e-9, equal_nan=True,
+                full[c].iloc[cut],
+                partial[c].iloc[cut],
+                atol=1e-9,
+                equal_nan=True,
             ), c
 
 
@@ -139,5 +131,5 @@ class TestChunkAware:
         df = pd.concat([a, b], ignore_index=True)
         out = add_complexity_features(df, window=DEFAULT_WINDOW)
         # начало второго chunk: пока не накопилось окно → NaN.
-        head = out["hurst_rs"].iloc[n: n + DEFAULT_WINDOW - 1]
+        head = out["hurst_rs"].iloc[n : n + DEFAULT_WINDOW - 1]
         assert head.isna().all()

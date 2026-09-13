@@ -1,5 +1,5 @@
 """
-Phase 3.1 — Real Multi-Timeframe features.
+Real Multi-Timeframe features.
 
 Тесты для `crypto_analysis.ml_models.mtf_features`:
 
@@ -14,46 +14,54 @@ Phase 3.1 — Real Multi-Timeframe features.
 * mtf_confidence_modifier: штрафы/буст и нейтральные случаи
 * интеграция через FeatureEngineer.create_real_mtf_features
 """
+
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 from crypto_analysis.ml_models.mtf_features import (
     MTF_FEATURE_COLUMNS,
+    _resample_ohlcv,
     add_mtf_features,
     mtf_confidence_modifier,
-    _resample_ohlcv,
 )
-from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
 
-UTC = timezone.utc
+UTC = UTC
 
 
-def _make_1h(n_hours: int, start: str = "2024-01-01", series: str = "BTC/USDT",
-             closes=None) -> pd.DataFrame:
+def _make_1h(
+    n_hours: int, start: str = "2024-01-01", series: str = "BTC/USDT", closes=None
+) -> pd.DataFrame:
     dates = pd.date_range(start, periods=n_hours, freq="h", tz=UTC)
     if closes is None:
         closes = np.linspace(100.0, 200.0, n_hours)
     closes = np.asarray(closes, dtype=float)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "open_price": np.concatenate([[closes[0]], closes[:-1]]),
-        "high_price": closes * 1.002,
-        "low_price": closes * 0.998,
-        "close_price": closes,
-        "volume": np.ones(n_hours) * 1000.0,
-    })
+    return pd.DataFrame(
+        {
+            "series": [series] * n_hours,
+            "date": dates,
+            "open_price": np.concatenate([[closes[0]], closes[:-1]]),
+            "high_price": closes * 1.002,
+            "low_price": closes * 0.998,
+            "close_price": closes,
+            "volume": np.ones(n_hours) * 1000.0,
+        }
+    )
 
 
 class TestNoop:
     def test_missing_ohlc_is_noop(self):
-        df = pd.DataFrame({"date": pd.date_range("2024-01-01", periods=10, freq="h", tz=UTC),
-                           "close_price": np.arange(10.0)})
+        df = pd.DataFrame(
+            {
+                "date": pd.date_range("2024-01-01", periods=10, freq="h", tz=UTC),
+                "close_price": np.arange(10.0),
+            }
+        )
         out = add_mtf_features(df)
         assert not any(c in out.columns for c in MTF_FEATURE_COLUMNS)
 
@@ -182,8 +190,10 @@ class TestConfidenceModifier:
         assert mtf_confidence_modifier("") == 1.0
 
     def test_long_aligned_no_change(self):
-        assert mtf_confidence_modifier(
-            "LONG", mtf_4h_trend_direction=1, mtf_1d_trend_direction=1) == 1.0
+        assert (
+            mtf_confidence_modifier("LONG", mtf_4h_trend_direction=1, mtf_1d_trend_direction=1)
+            == 1.0
+        )
 
     def test_long_against_4h_penalty(self):
         assert mtf_confidence_modifier("LONG", mtf_4h_trend_direction=-1) == pytest.approx(0.80)
@@ -193,24 +203,27 @@ class TestConfidenceModifier:
 
     def test_long_against_both_compounded(self):
         assert mtf_confidence_modifier(
-            "LONG", mtf_4h_trend_direction=-1, mtf_1d_trend_direction=-1) == pytest.approx(0.56)
+            "LONG", mtf_4h_trend_direction=-1, mtf_1d_trend_direction=-1
+        ) == pytest.approx(0.56)
 
     def test_long_full_consensus_boost(self):
         assert mtf_confidence_modifier(
-            "LONG", mtf_4h_trend_direction=1, mtf_1d_trend_direction=1,
-            consensus_long=3) == pytest.approx(1.15)
+            "LONG", mtf_4h_trend_direction=1, mtf_1d_trend_direction=1, consensus_long=3
+        ) == pytest.approx(1.15)
 
     def test_short_against_4h_penalty(self):
         assert mtf_confidence_modifier("SHORT", mtf_4h_trend_direction=1) == pytest.approx(0.80)
 
     def test_short_full_consensus_boost(self):
         assert mtf_confidence_modifier(
-            "SHORT", mtf_4h_trend_direction=-1, mtf_1d_trend_direction=-1,
-            consensus_short=3) == pytest.approx(1.15)
+            "SHORT", mtf_4h_trend_direction=-1, mtf_1d_trend_direction=-1, consensus_short=3
+        ) == pytest.approx(1.15)
 
     def test_neutral_directions_no_change(self):
-        assert mtf_confidence_modifier(
-            "LONG", mtf_4h_trend_direction=0, mtf_1d_trend_direction=0) == 1.0
+        assert (
+            mtf_confidence_modifier("LONG", mtf_4h_trend_direction=0, mtf_1d_trend_direction=0)
+            == 1.0
+        )
 
 
 class TestFeatureEngineerIntegration:

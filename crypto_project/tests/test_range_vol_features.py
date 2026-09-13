@@ -1,5 +1,5 @@
 """
-Phase 3.5.5 — range-based volatility features (Garman-Klass / Rogers-Satchell /
+range-based volatility features (Garman-Klass / Rogers-Satchell /
 Parkinson).
 
 Тесты для `crypto_analysis.ml_models.range_vol_features`:
@@ -12,6 +12,7 @@ Parkinson).
 * LOOK-AHEAD: значение бара i стабильно при добавлении будущих баров
 * chunk-aware: warm-up NaN в начале нового chunk
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -27,8 +28,9 @@ UTC = "UTC"
 _LN2 = float(np.log(2.0))
 
 
-def _ohlc(n, *, base=100.0, hl_ratio=1.0, drift=0.0, noise=0.0, seed=0,
-          series="BTC/USDT", chunk_id=None):
+def _ohlc(
+    n, *, base=100.0, hl_ratio=1.0, drift=0.0, noise=0.0, seed=0, series="BTC/USDT", chunk_id=None
+):
     """Синтетические OHLC бары. hl_ratio = H/L (постоянный), close = base·(1+drift)^t."""
     rng = np.random.default_rng(seed)
     close = base * (1.0 + drift) ** np.arange(n) + noise * rng.standard_normal(n)
@@ -39,15 +41,17 @@ def _ohlc(n, *, base=100.0, hl_ratio=1.0, drift=0.0, noise=0.0, seed=0,
     low = geom / np.sqrt(hl_ratio)
     high = np.maximum.reduce([high, open_, close])
     low = np.minimum.reduce([low, open_, close])
-    df = pd.DataFrame({
-        "series": [series] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "open_price": open_,
-        "high_price": high,
-        "low_price": low,
-        "close_price": close,
-        "volume": np.ones(n) * 1000.0,
-    })
+    df = pd.DataFrame(
+        {
+            "series": [series] * n,
+            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+            "open_price": open_,
+            "high_price": high,
+            "low_price": low,
+            "close_price": close,
+            "volume": np.ones(n) * 1000.0,
+        }
+    )
     if chunk_id is not None:
         df["chunk_id"] = chunk_id
     return df
@@ -58,10 +62,13 @@ class TestNoop:
         assert add_range_vol_features(pd.DataFrame()).empty
 
     def test_missing_high(self):
-        df = pd.DataFrame({
-            "open_price": [1.0, 2.0], "low_price": [1.0, 2.0],
-            "close_price": [1.0, 2.0],
-        })
+        df = pd.DataFrame(
+            {
+                "open_price": [1.0, 2.0],
+                "low_price": [1.0, 2.0],
+                "close_price": [1.0, 2.0],
+            }
+        )
         out = add_range_vol_features(df)
         assert "rv_parkinson" not in out.columns
 
@@ -84,10 +91,7 @@ class TestValues:
     def test_wider_range_higher_parkinson(self):
         narrow = add_range_vol_features(_ohlc(200, hl_ratio=1.002))
         wide = add_range_vol_features(_ohlc(200, hl_ratio=1.02))
-        assert (
-            wide["rv_parkinson"].dropna().median()
-            > narrow["rv_parkinson"].dropna().median()
-        )
+        assert wide["rv_parkinson"].dropna().median() > narrow["rv_parkinson"].dropna().median()
 
     def test_parkinson_exact_constant_ratio(self):
         # при постоянном H/L=r: σ²_P = ln(r)²/(4ln2) → rv = |ln r|/(2√ln2)
@@ -103,12 +107,13 @@ class TestLookAhead:
         df = _ohlc(400, hl_ratio=1.01, drift=0.0005, noise=0.3, seed=7)
         full = add_range_vol_features(df, window=DEFAULT_WINDOW)
         cut = 250
-        partial = add_range_vol_features(df.iloc[: cut + 1].copy(),
-                                         window=DEFAULT_WINDOW)
+        partial = add_range_vol_features(df.iloc[: cut + 1].copy(), window=DEFAULT_WINDOW)
         for c in ("rv_parkinson", "rv_garman_klass", "rv_vol_of_vol"):
             assert np.isclose(
-                full[c].iloc[cut], partial[c].iloc[cut],
-                atol=1e-9, equal_nan=True,
+                full[c].iloc[cut],
+                partial[c].iloc[cut],
+                atol=1e-9,
+                equal_nan=True,
             ), c
 
 

@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
-import math
 
 import pandas as pd
 
+from crypto_analysis.trading.attempt_log import read_attempts
+from crypto_analysis.trading.regime_detector import normalize_regime_key
+from crypto_analysis.trading.strategy_config import ATTEMPTS_CSV_PATH, MIN_CONFIDENCE_LONG_24H
+
 logger = logging.getLogger(__name__)
+
+# Режимный блок строже общего: блокируем режим, только если он хуже общих
+# порогов ещё на эту величину.
+REGIME_BLOCK_WR_MARGIN = 0.02
+REGIME_BLOCK_PNL_MARGIN = 0.03
 
 
 @dataclass
@@ -33,7 +42,7 @@ class SignalQualityGate:
     def __init__(
         self,
         rules: dict[tuple[str, str], GateRule],
-        base_conf_floor: float = 0.35,
+        base_conf_floor: float = MIN_CONFIDENCE_LONG_24H,
     ) -> None:
         self.rules = rules
         self.base_conf_floor = base_conf_floor
@@ -41,47 +50,34 @@ class SignalQualityGate:
     @classmethod
     def build_from_csv(
         cls,
-        csv_path: str | Path = "predictions/prediction_attempts.csv",
+        csv_path: str | Path = ATTEMPTS_CSV_PATH,
         lookback_per_pair: int = 120,
         min_samples: int = 30,
         min_win_rate: float = 0.42,
         min_avg_pnl: float = -0.10,
         conf_quantile: float = 0.35,
-        base_conf_floor: float = 0.35,
+        base_conf_floor: float = MIN_CONFIDENCE_LONG_24H,
         max_conf_floor: float = 0.55,
         recency_halflife_days: float = 21.0,
         regime_min_samples: int = 20,
-    ) -> "SignalQualityGate":
+    ) -> SignalQualityGate:
         path = Path(csv_path)
         if not path.exists():
-            logger.info(f"[GATE] attempts не найден: {path} (gate disabled)")
+            logger.warning(f"[GATE] attempts не найден: {path} — гейт отключён")
             return cls(rules={}, base_conf_floor=base_conf_floor)
 
-        try:
-            df = pd.read_csv(path)
-        except Exception as e:
-            logger.warning(f"[GATE] не удалось прочитать {path}: {e}")
-            return cls(rules={}, base_conf_floor=base_conf_floor)
-
+        # Разбор журнала (типы, даты, недостающие колонки) — общий, из
+        # attempt_log. Свой набор to_numeric/to_datetime здесь означал, что
+        # гейт, калибратор и адаптивный контроллер читают ОДИН файл тремя
+        # слегка разными способами; нечитаемый файл там же превращается в
+        # пустой кадр, поэтому собственный try/except больше не нужен.
+        df = read_attempts(path)
         if df.empty:
             return cls(rules={}, base_conf_floor=base_conf_floor)
 
-        df["signal"] = df.get("signal", "").astype(str)
-        df["currency"] = df.get("currency", "").astype(str)
-        df["virtual_pnl"] = pd.to_numeric(df.get("virtual_pnl"), errors="coerce")
-        df["confidence"] = pd.to_numeric(df.get("confidence"), errors="coerce")
-        df["created_at"] = pd.to_datetime(
-            df.get("created_at"),
-            utc=True,
-            errors="coerce",
-            format="mixed",
-        )
-
-        valid = df[
-            df["signal"].isin(["LONG", "SHORT"])
-            & df["currency"].notna()
-            & df["virtual_pnl"].notna()
-        ].copy()
+        # Проверка currency.notna() убрана как тавтология: и раньше
+        # (.astype(str) делал из пропуска "nan"), и теперь строка не бывает NA.
+        valid = df[df["signal"].isin(["LONG", "SHORT"]) & df["virtual_pnl"].notna()].copy()
         if valid.empty:
             return cls(rules={}, base_conf_floor=base_conf_floor)
 
@@ -94,7 +90,6 @@ class SignalQualityGate:
             valid["sample_weight"] = age_days.map(lambda d: math.exp(-decay * max(0.0, float(d))))
         else:
             valid["sample_weight"] = 1.0
-        valid["market_regime"] = valid.get("market_regime", "unknown").astype(str)
         rules: dict[tuple[str, str], GateRule] = {}
 
         for (currency, signal), g in valid.groupby(["currency", "signal"], dropna=False):
@@ -122,6 +117,16 @@ class SignalQualityGate:
             regime_conf_floor: dict[str, float] = {}
             regime_blocked: dict[str, bool] = {}
             for regime_name, rg in g.groupby("market_regime", dropna=False):
+                # Ключ нормализуем ПРИ ЗАПИСИ — так же, как при поиске в should_take()
+                regime_key = normalize_regime_key(regime_name)
+                if not regime_key:
+                    # Пустой режим — «режим неизвестен», а не режим. Правило по
+                    # такому ключу нашлось бы при should_take(regime=None) и
+                    # подменило бы парный порог. Раньше эти строки попадали в
+                    # ключ "nan" (pd.read_csv давал NaN, .astype(str) — строку
+                    # "nan"), который normalize_regime_key никогда не выдаёт,
+                    # то есть в поиске тоже не участвовали. Поведение то же.
+                    continue
                 if len(rg) < regime_min_samples:
                     continue
                 rw = rg["sample_weight"].clip(lower=1e-6)
@@ -134,9 +139,10 @@ class SignalQualityGate:
                     rq = r_winners.quantile(conf_quantile)
                     if pd.notna(rq):
                         r_floor = min(max_conf_floor, max(conf_floor, float(rq)))
-                regime_conf_floor[str(regime_name)] = float(r_floor)
-                regime_blocked[str(regime_name)] = bool(
-                    (rwr < min_win_rate - 0.02) and (ravg < min_avg_pnl - 0.03)
+                regime_conf_floor[regime_key] = float(r_floor)
+                regime_blocked[regime_key] = bool(
+                    (rwr < min_win_rate - REGIME_BLOCK_WR_MARGIN)
+                    and (ravg < min_avg_pnl - REGIME_BLOCK_PNL_MARGIN)
                 )
             rules[(currency, signal)] = GateRule(
                 n=n,
@@ -171,7 +177,7 @@ class SignalQualityGate:
                 return False, f"conf<{self.base_conf_floor:.2f} (base)"
             return True, "no_rule"
 
-        regime_key = (regime or "").strip().lower()
+        regime_key = normalize_regime_key(regime)
         if rule.blocked:
             return (
                 False,

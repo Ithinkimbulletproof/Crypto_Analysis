@@ -1,5 +1,5 @@
 """
-Phase 3.0.C — A/B harness for bar sampling.
+A/B harness for bar sampling.
 
 Тесты pure-logic (без реального WalkForward XGBoost):
 
@@ -15,10 +15,11 @@ Phase 3.0.C — A/B harness for bar sampling.
 * Management command smoke (через call_command + mock unified loader)
   — продукт идёт без падений и кладёт отчёт.
 """
+
 from __future__ import annotations
 
 import json
-from datetime import timezone
+from datetime import UTC
 from io import StringIO
 from pathlib import Path
 
@@ -37,70 +38,96 @@ from crypto_analysis.ml_models.bar_sampling_ab import (
     to_markdown,
 )
 
-UTC = timezone.utc
+UTC = UTC
 
 
 def _synth_ohlcv(n: int = 600, seed: int = 0) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     prices = 30_000 + rng.normal(0, 100, n).cumsum()
-    df = pd.DataFrame({
-        "cryptocurrency": ["BTC/USDT"] * n,
-        "series": ["BTC/USDT"] * n,
-        "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-        "open_price": prices,
-        "high_price": prices * 1.005,
-        "low_price": prices * 0.995,
-        "close_price": prices,
-        "volume": rng.uniform(100, 1000, n),
-    })
-    return df
+    return pd.DataFrame(
+        {
+            "cryptocurrency": ["BTC/USDT"] * n,
+            "series": ["BTC/USDT"] * n,
+            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+            "open_price": prices,
+            "high_price": prices * 1.005,
+            "low_price": prices * 0.995,
+            "close_price": prices,
+            "volume": rng.uniform(100, 1000, n),
+        }
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────
 # PairComparison
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestPickWinner:
     def test_higher_primary_wins(self):
-        comp = PairComparison(currency="BTC/USDT", branches=[
-            BranchResult(branch="a", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.5),
-            BranchResult(branch="b", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.7),
-        ])
+        comp = PairComparison(
+            currency="BTC/USDT",
+            branches=[
+                BranchResult(
+                    branch="a", currency="BTC/USDT", n_bars=100, n_features=20, f1_weighted=0.5
+                ),
+                BranchResult(
+                    branch="b", currency="BTC/USDT", n_bars=100, n_features=20, f1_weighted=0.7
+                ),
+            ],
+        )
         comp.pick_winner(primary="f1_weighted")
         assert comp.winner == "b"
 
     def test_tie_breaker_by_cscv(self):
         """Одинаковый F1 → меньший cscv overfit prob выигрывает."""
-        comp = PairComparison(currency="BTC/USDT", branches=[
-            BranchResult(branch="a", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.6,
-                         cscv_overfit_probability=0.8),
-            BranchResult(branch="b", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.6,
-                         cscv_overfit_probability=0.2),
-        ])
+        comp = PairComparison(
+            currency="BTC/USDT",
+            branches=[
+                BranchResult(
+                    branch="a",
+                    currency="BTC/USDT",
+                    n_bars=100,
+                    n_features=20,
+                    f1_weighted=0.6,
+                    cscv_overfit_probability=0.8,
+                ),
+                BranchResult(
+                    branch="b",
+                    currency="BTC/USDT",
+                    n_bars=100,
+                    n_features=20,
+                    f1_weighted=0.6,
+                    cscv_overfit_probability=0.2,
+                ),
+            ],
+        )
         comp.pick_winner(primary="f1_weighted")
         assert comp.winner == "b"
 
     def test_error_branches_ignored(self):
-        comp = PairComparison(currency="BTC/USDT", branches=[
-            BranchResult(branch="a", currency="BTC/USDT", n_bars=100,
-                         n_features=20, error="boom"),
-            BranchResult(branch="b", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.4),
-        ])
+        comp = PairComparison(
+            currency="BTC/USDT",
+            branches=[
+                BranchResult(
+                    branch="a", currency="BTC/USDT", n_bars=100, n_features=20, error="boom"
+                ),
+                BranchResult(
+                    branch="b", currency="BTC/USDT", n_bars=100, n_features=20, f1_weighted=0.4
+                ),
+            ],
+        )
         comp.pick_winner()
         assert comp.winner == "b"
 
     def test_all_failed(self):
-        comp = PairComparison(currency="BTC/USDT", branches=[
-            BranchResult(branch="a", currency="BTC/USDT", n_bars=0,
-                         n_features=0, error="x"),
-            BranchResult(branch="b", currency="BTC/USDT", n_bars=0,
-                         n_features=0, error="y"),
-        ])
+        comp = PairComparison(
+            currency="BTC/USDT",
+            branches=[
+                BranchResult(branch="a", currency="BTC/USDT", n_bars=0, n_features=0, error="x"),
+                BranchResult(branch="b", currency="BTC/USDT", n_bars=0, n_features=0, error="y"),
+            ],
+        )
         comp.pick_winner()
         assert comp.winner is None
         assert "all branches failed" in (comp.winner_reason or "")
@@ -110,10 +137,12 @@ class TestPickWinner:
 # evaluate_branch
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestEvaluateBranch:
     def test_empty_bars_returns_error(self):
         res = evaluate_branch(
-            branch="time", currency="BTC/USDT",
+            branch="time",
+            currency="BTC/USDT",
             bars_df=pd.DataFrame(),
             feature_pipeline=lambda df, *, with_fracdiff: (df, pd.Series()),
             wf_trainer=lambda X, y, currency, horizon: {},
@@ -126,7 +155,8 @@ class TestEvaluateBranch:
             raise RuntimeError("FE failure")
 
         res = evaluate_branch(
-            branch="time", currency="BTC/USDT",
+            branch="time",
+            currency="BTC/USDT",
             bars_df=_synth_ohlcv(n=50),
             feature_pipeline=fp,
             wf_trainer=lambda X, y, currency, horizon: {},
@@ -142,7 +172,8 @@ class TestEvaluateBranch:
             raise RuntimeError("trainer bang")
 
         res = evaluate_branch(
-            branch="time", currency="BTC/USDT",
+            branch="time",
+            currency="BTC/USDT",
             bars_df=_synth_ohlcv(n=50),
             feature_pipeline=fp,
             wf_trainer=trainer,
@@ -154,7 +185,8 @@ class TestEvaluateBranch:
             return pd.DataFrame(), pd.Series([], dtype=int)
 
         res = evaluate_branch(
-            branch="time", currency="BTC/USDT",
+            branch="time",
+            currency="BTC/USDT",
             bars_df=_synth_ohlcv(n=20),
             feature_pipeline=fp,
             wf_trainer=lambda X, y, currency, horizon: {},
@@ -167,7 +199,8 @@ class TestEvaluateBranch:
 
         def trainer(X, y, currency, horizon):
             return {
-                "f1_weighted": 0.65, "accuracy": 0.7,
+                "f1_weighted": 0.65,
+                "accuracy": 0.7,
                 "information_coefficient": 0.04,
                 "sharpe_oos": 1.23,
                 "cscv_overfit_probability": 0.3,
@@ -175,7 +208,8 @@ class TestEvaluateBranch:
             }
 
         res = evaluate_branch(
-            branch="dollar", currency="ETH/USDT",
+            branch="dollar",
+            currency="ETH/USDT",
             bars_df=_synth_ohlcv(n=30),
             feature_pipeline=fp,
             wf_trainer=trainer,
@@ -196,6 +230,7 @@ class TestEvaluateBranch:
 # run_ab_comparison
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestRunAbComparison:
     def _mk_loader(self, per_branch_rows: dict[str, int]):
         def loader(currency, branch):
@@ -203,12 +238,14 @@ class TestRunAbComparison:
             if n == 0:
                 return pd.DataFrame()
             return _synth_ohlcv(n=n)
+
         return loader
 
     def _mk_fp(self):
         def fp(df, *, with_fracdiff):
             n = len(df)
             return pd.DataFrame({"f": np.arange(n)}), pd.Series([0] * (n // 2) + [1] * (n - n // 2))
+
         return fp
 
     def _mk_trainer(self, per_branch_f1: dict[str, float]):
@@ -223,6 +260,7 @@ class TestRunAbComparison:
                 "cscv_overfit_probability": 0.4,
                 "gate_passed": True,
             }
+
         return trainer
 
     def test_per_branch_isolation_one_fails(self):
@@ -263,16 +301,33 @@ class TestRunAbComparison:
 # Report formatters
 # ──────────────────────────────────────────────────────────────────────
 
+
 class TestReportFormatters:
     def _sample_results(self) -> list[PairComparison]:
-        comp = PairComparison(currency="BTC/USDT", branches=[
-            BranchResult(branch="time", currency="BTC/USDT", n_bars=100,
-                         n_features=20, f1_weighted=0.5, accuracy=0.6,
-                         cscv_overfit_probability=0.3, gate_passed=True),
-            BranchResult(branch="time_fracdiff", currency="BTC/USDT", n_bars=100,
-                         n_features=21, f1_weighted=0.55,
-                         cscv_overfit_probability=0.25, gate_passed=True),
-        ])
+        comp = PairComparison(
+            currency="BTC/USDT",
+            branches=[
+                BranchResult(
+                    branch="time",
+                    currency="BTC/USDT",
+                    n_bars=100,
+                    n_features=20,
+                    f1_weighted=0.5,
+                    accuracy=0.6,
+                    cscv_overfit_probability=0.3,
+                    gate_passed=True,
+                ),
+                BranchResult(
+                    branch="time_fracdiff",
+                    currency="BTC/USDT",
+                    n_bars=100,
+                    n_features=21,
+                    f1_weighted=0.55,
+                    cscv_overfit_probability=0.25,
+                    gate_passed=True,
+                ),
+            ],
+        )
         comp.pick_winner()
         return [comp]
 
@@ -304,7 +359,9 @@ class TestReportFormatters:
     def test_save_report_roundtrip(self, tmp_path: Path):
         results = self._sample_results()
         json_path, md_path = save_report(
-            results, tmp_path, filename_stem="test_run",
+            results,
+            tmp_path,
+            filename_stem="test_run",
             extras={"horizon": "24h"},
         )
         assert json_path.exists()
@@ -318,6 +375,7 @@ class TestReportFormatters:
 # ──────────────────────────────────────────────────────────────────────
 # default_feature_pipeline (light smoke, без реального обучения)
 # ──────────────────────────────────────────────────────────────────────
+
 
 class TestDefaultFeaturePipeline:
     def test_without_fracdiff_returns_xy(self):
@@ -355,6 +413,7 @@ class TestDefaultFeaturePipeline:
 # Management command smoke
 # ──────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.django_db
 class TestCompareBarSamplingCommand:
     def test_command_smoke_with_mocked_loaders(self, tmp_path: Path, monkeypatch):
@@ -363,6 +422,7 @@ class TestCompareBarSamplingCommand:
         проверяем что команда запускается и кладёт отчёт.
         """
         from django.core.management import call_command
+
         from crypto_analysis.ml_models import bar_sampling_ab as ab
 
         # Подменяем bars_loader на простой synthetic
@@ -370,6 +430,7 @@ class TestCompareBarSamplingCommand:
         def fake_bars_loader(*args, **kwargs):
             def loader(currency, branch):
                 return _synth_ohlcv(n=200, seed=hash(branch) % 1000)
+
             return loader
 
         def fake_wf_trainer(*args, **kwargs):
@@ -380,9 +441,11 @@ class TestCompareBarSamplingCommand:
                     "cscv_overfit_probability": 0.2,
                     "gate_passed": True,
                 }
+
             return trainer
 
         from crypto_analysis.management.commands import compare_bar_sampling as cmd_mod
+
         monkeypatch.setattr(cmd_mod, "_make_bars_loader", fake_bars_loader)
         monkeypatch.setattr(cmd_mod, "_make_wf_trainer", fake_wf_trainer)
 
@@ -394,19 +457,27 @@ class TestCompareBarSamplingCommand:
                 pd.DataFrame({"f1": np.arange(n), "f2": np.arange(n) * 2}),
                 pd.Series([i % 3 for i in range(n)]),
             )
+
         monkeypatch.setattr(ab, "default_feature_pipeline", fake_pipeline)
 
         out_dir = tmp_path / "ab_out"
         stdout = StringIO()
         call_command(
             "compare_bar_sampling",
-            "--currency", "BTC/USDT",
-            "--horizon", "24h",
-            "--folds", "3",
-            "--purge", "12",
-            "--min-train", "50",
-            "--branches", "time,time_fracdiff,dollar",
-            "--output-dir", str(out_dir),
+            "--currency",
+            "BTC/USDT",
+            "--horizon",
+            "24h",
+            "--folds",
+            "3",
+            "--purge",
+            "12",
+            "--min-train",
+            "50",
+            "--branches",
+            "time,time_fracdiff,dollar",
+            "--output-dir",
+            str(out_dir),
             stdout=stdout,
         )
         # отчёт лежит
@@ -419,20 +490,24 @@ class TestCompareBarSamplingCommand:
 
     def test_invalid_branch_errors_out(self, monkeypatch):
         from django.core.management import call_command
+
         stderr = StringIO()
         call_command(
             "compare_bar_sampling",
-            "--currency", "BTC/USDT",
-            "--branches", "time,bogus",
+            "--currency",
+            "BTC/USDT",
+            "--branches",
+            "time,bogus",
             stderr=stderr,
         )
         out = stderr.getvalue()
         assert "Unknown branches" in out
 
     def test_empty_currencies_errors_out(self, monkeypatch):
-        from django.core.management import call_command
         # подменяем SIGNAL_PAIRS на пустой
         from django.conf import settings
+        from django.core.management import call_command
+
         monkeypatch.setattr(settings, "SIGNAL_PAIRS", [])
         stderr = StringIO()
         call_command("compare_bar_sampling", stderr=stderr)

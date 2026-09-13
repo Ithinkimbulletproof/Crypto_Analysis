@@ -45,22 +45,35 @@ Time bars (1m / 1h / 1d) — единственный текущий спосо�
   поверх уже агрегированных данных (это наша основная производственная
   ветка — raw ticks мы не храним).
 """
+
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass
-from typing import Optional
 
 import numpy as np
 import pandas as pd
 
+from crypto_analysis.preprocess.dataset_stitching import (
+    annotate_time_structure,
+    ensure_utc_series,
+)
+from crypto_analysis.symbols import to_series
+
 logger = logging.getLogger(__name__)
 
 
-# Дефолтные пороги $-объёма per pair. Подобраны так, чтобы давать ~1 bar
-# в час для BTC/ETH/SOL в нормальном volume regime — это держит overall
-# горизонт ~24h примерно эквивалентным time-bar модели.
+# Дефолтные пороги $-объёма per pair для OFFLINE-сборки баров из минутных
+# агрегатов. Подобраны так, чтобы давать ~1 bar в час для BTC/ETH/SOL в
+# нормальном volume regime — это держит overall горизонт ~24h примерно
+# эквивалентным time-bar модели.
+#
+# ВНИМАНИЕ: это НЕ те пороги, по которым real-time копятся DollarBar в БД
+# (fetching/trades_collector.LIVE_DOLLAR_BAR_THRESHOLDS_USD — там они на
+# порядок меньше, потому что бар строится из отдельных сделок). Ряды
+# load_dollar_bars_df и build_alt_bars_from_aggregates(bar_type="dollar")
+# по этой причине несопоставимы по масштабу — это осознанное решение, а не
+# рассинхрон: менять пороги нельзя без пересбора накопленной истории.
 DEFAULT_DOLLAR_THRESHOLDS_USD: dict[str, float] = {
     "BTC/USDT": 10_000_000.0,
     "ETH/USDT": 5_000_000.0,
@@ -88,6 +101,13 @@ DEFAULT_CUSUM_THRESHOLDS: dict[str, float] = {
     "DEFAULT": 0.008,
 }
 
+# Дефолтные пороги по типу бара — один lookup вместо трёх одинаковых веток.
+DEFAULT_THRESHOLDS_BY_BAR_TYPE: dict[str, dict[str, float]] = {
+    "dollar": DEFAULT_DOLLAR_THRESHOLDS_USD,
+    "volume": DEFAULT_VOLUME_THRESHOLDS,
+    "cusum": DEFAULT_CUSUM_THRESHOLDS,
+}
+
 # Какие колонки билдеры возвращают всегда.
 OUTPUT_COLUMNS = [
     "date",
@@ -108,6 +128,7 @@ OUTPUT_COLUMNS = [
 # ──────────────────────────────────────────────────────────────────────
 # Validation
 # ──────────────────────────────────────────────────────────────────────
+
 
 def _validate_trades_df(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -137,15 +158,11 @@ def _validate_trades_df(df: pd.DataFrame) -> pd.DataFrame:
     if "volume_usd" not in out.columns:
         if "size" not in out.columns:
             raise KeyError(
-                "trades_df должен содержать 'volume_usd' или 'size' для "
-                "вычисления $-объёма"
+                "trades_df должен содержать 'volume_usd' или 'size' для вычисления $-объёма"
             )
         out["volume_usd"] = out["size"].astype(float) * out["price"].astype(float)
 
-    if not pd.api.types.is_datetime64_any_dtype(out["timestamp"]):
-        out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True)
-    elif getattr(out["timestamp"].dt, "tz", None) is None:
-        out["timestamp"] = out["timestamp"].dt.tz_localize("UTC")
+    out["timestamp"] = ensure_utc_series(out["timestamp"])
 
     out = out.dropna(subset=["price", "timestamp"])
     out = out[out["price"] > 0]
@@ -164,6 +181,56 @@ def _validate_trades_df(df: pd.DataFrame) -> pd.DataFrame:
 # ──────────────────────────────────────────────────────────────────────
 # Generic threshold-accumulator
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _bars_from_boundaries(
+    trades: pd.DataFrame,
+    starts: list[int],
+    ends: list[int],
+    bar_kind: str,
+) -> pd.DataFrame:
+    """
+    Собрать OHLCV-бары по индексам границ ``starts[i]..ends[i]`` включительно.
+
+    Общая часть для всех схем сэмплирования: правило накопления у dollar /
+    volume / CUSUM разное, а сборка бара — одна. Раньше этот блок был
+    скопирован в CUSUM-билдер, и новое поле бара появилось бы только в одной
+    из двух копий.
+    """
+    if not starts:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+
+    timestamps = trades["timestamp"].to_numpy()
+    prices = trades["price"].to_numpy(dtype=np.float64)
+    sizes = trades["size"].to_numpy(dtype=np.float64)
+    usd = trades["volume_usd"].to_numpy(dtype=np.float64)
+    buys = trades["buy_volume_usd"].to_numpy(dtype=np.float64)
+    sells = trades["sell_volume_usd"].to_numpy(dtype=np.float64)
+
+    rows = []
+    for s, e in zip(starts, ends, strict=True):
+        slc_p = prices[s : e + 1]
+        rows.append(
+            {
+                "date": timestamps[e],
+                "open_price": float(slc_p[0]),
+                "high_price": float(slc_p.max()),
+                "low_price": float(slc_p.min()),
+                "close_price": float(slc_p[-1]),
+                "volume": float(sizes[s : e + 1].sum()),
+                "volume_usd": float(usd[s : e + 1].sum()),
+                "buy_volume_usd": float(buys[s : e + 1].sum()),
+                "sell_volume_usd": float(sells[s : e + 1].sum()),
+                "num_trades": int(e - s + 1),
+                "duration_sec": _td_seconds(timestamps[e], timestamps[s]),
+                "bar_kind": bar_kind,
+            }
+        )
+
+    bars = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+    bars["date"] = pd.to_datetime(bars["date"], utc=True)
+    return bars
+
 
 def _accumulate_bars(
     trades: pd.DataFrame,
@@ -187,16 +254,13 @@ def _accumulate_bars(
     if threshold <= 0:
         raise ValueError(f"threshold must be > 0, got {threshold}")
 
-    # Превращаем в numpy для скорости — для 100K+ trades python-цикл
-    # неприемлемо медленный, но vectorize точный bar boundary detection
-    # сложно (cumsum + searchsorted работает только когда нет reset).
-    # Используем простой греди: cumsum'им весь массив, бьём индексы
-    # по threshold через np.searchsorted с "reset".
+    # Границы баров ищем жадным python-циклом по numpy-массиву: аккумулятор
+    # обнуляется на каждой границе, поэтому векторизация через cumsum +
+    # np.searchsorted здесь неприменима (она работает только без reset).
+    # Если цикл станет узким местом — выносить в numba, а не переписывать
+    # «векторно» с потерей точности границ.
     accum = trades[accumulator_col].to_numpy(dtype=np.float64)
     n = accum.shape[0]
-
-    # Жадно: каждый раз ищем первый индекс i, где cumsum >= threshold,
-    # потом обнуляем cumsum и стартуем заново.
     starts: list[int] = []
     ends: list[int] = []
     start = 0
@@ -209,37 +273,7 @@ def _accumulate_bars(
             start = i + 1
             running = 0.0
 
-    if not starts:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
-
-    timestamps = trades["timestamp"].to_numpy()
-    prices = trades["price"].to_numpy(dtype=np.float64)
-    sizes = trades["size"].to_numpy(dtype=np.float64)
-    usd = trades["volume_usd"].to_numpy(dtype=np.float64)
-    buys = trades["buy_volume_usd"].to_numpy(dtype=np.float64)
-    sells = trades["sell_volume_usd"].to_numpy(dtype=np.float64)
-
-    rows = []
-    for s, e in zip(starts, ends):
-        slc_p = prices[s : e + 1]
-        rows.append({
-            "date": timestamps[e],
-            "open_price": float(slc_p[0]),
-            "high_price": float(slc_p.max()),
-            "low_price": float(slc_p.min()),
-            "close_price": float(slc_p[-1]),
-            "volume": float(sizes[s : e + 1].sum()),
-            "volume_usd": float(usd[s : e + 1].sum()),
-            "buy_volume_usd": float(buys[s : e + 1].sum()),
-            "sell_volume_usd": float(sells[s : e + 1].sum()),
-            "num_trades": int(e - s + 1),
-            "duration_sec": _td_seconds(timestamps[e], timestamps[s]),
-            "bar_kind": bar_kind,
-        })
-
-    bars = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
-    bars["date"] = pd.to_datetime(bars["date"], utc=True)
-    return bars
+    return _bars_from_boundaries(trades, starts, ends, bar_kind)
 
 
 def _td_seconds(t_end, t_start) -> float:
@@ -258,6 +292,7 @@ def _td_seconds(t_end, t_start) -> float:
 # DollarBarBuilder
 # ──────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class DollarBarBuilder:
     """
@@ -274,13 +309,15 @@ class DollarBarBuilder:
             Для логирования и автоматического подбора threshold через
             :data:`DEFAULT_DOLLAR_THRESHOLDS_USD`.
     """
+
     threshold_usd: float
-    symbol: Optional[str] = None
+    symbol: str | None = None
 
     @classmethod
-    def for_symbol(cls, symbol: str) -> "DollarBarBuilder":
+    def for_symbol(cls, symbol: str) -> DollarBarBuilder:
         thr = DEFAULT_DOLLAR_THRESHOLDS_USD.get(
-            symbol, DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"],
+            symbol,
+            DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"],
         )
         return cls(threshold_usd=thr, symbol=symbol)
 
@@ -301,6 +338,7 @@ class DollarBarBuilder:
 # VolumeBarBuilder
 # ──────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class VolumeBarBuilder:
     """
@@ -309,13 +347,15 @@ class VolumeBarBuilder:
     Чаще полезен, когда $-volume сильно зависит от спайков цены
     (deflation-aware sampling).
     """
+
     threshold: float
-    symbol: Optional[str] = None
+    symbol: str | None = None
 
     @classmethod
-    def for_symbol(cls, symbol: str) -> "VolumeBarBuilder":
+    def for_symbol(cls, symbol: str) -> VolumeBarBuilder:
         thr = DEFAULT_VOLUME_THRESHOLDS.get(
-            symbol, DEFAULT_VOLUME_THRESHOLDS["DEFAULT"],
+            symbol,
+            DEFAULT_VOLUME_THRESHOLDS["DEFAULT"],
         )
         return cls(threshold=thr, symbol=symbol)
 
@@ -336,6 +376,7 @@ class VolumeBarBuilder:
 # CUSUMBarBuilder (event-driven sampling)
 # ──────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class CUSUMBarBuilder:
     """
@@ -347,13 +388,15 @@ class CUSUMBarBuilder:
 
     bar содержит OHLCV агрегированный по trades между двумя event'ами.
     """
+
     threshold: float
-    symbol: Optional[str] = None
+    symbol: str | None = None
 
     @classmethod
-    def for_symbol(cls, symbol: str) -> "CUSUMBarBuilder":
+    def for_symbol(cls, symbol: str) -> CUSUMBarBuilder:
         thr = DEFAULT_CUSUM_THRESHOLDS.get(
-            symbol, DEFAULT_CUSUM_THRESHOLDS["DEFAULT"],
+            symbol,
+            DEFAULT_CUSUM_THRESHOLDS["DEFAULT"],
         )
         return cls(threshold=thr, symbol=symbol)
 
@@ -387,35 +430,9 @@ class CUSUMBarBuilder:
                 s_pos = 0.0
                 s_neg = 0.0
 
-        if not starts:
-            return pd.DataFrame(columns=OUTPUT_COLUMNS)
-
-        timestamps = trades["timestamp"].to_numpy()
-        sizes = trades["size"].to_numpy(dtype=np.float64)
-        usd = trades["volume_usd"].to_numpy(dtype=np.float64)
-        buys = trades["buy_volume_usd"].to_numpy(dtype=np.float64)
-        sells = trades["sell_volume_usd"].to_numpy(dtype=np.float64)
-
-        rows = []
-        for s, e in zip(starts, ends):
-            slc_p = prices[s : e + 1]
-            rows.append({
-                "date": timestamps[e],
-                "open_price": float(slc_p[0]),
-                "high_price": float(slc_p.max()),
-                "low_price": float(slc_p.min()),
-                "close_price": float(slc_p[-1]),
-                "volume": float(sizes[s : e + 1].sum()),
-                "volume_usd": float(usd[s : e + 1].sum()),
-                "buy_volume_usd": float(buys[s : e + 1].sum()),
-                "sell_volume_usd": float(sells[s : e + 1].sum()),
-                "num_trades": int(e - s + 1),
-                "duration_sec": _td_seconds(timestamps[e], timestamps[s]),
-                "bar_kind": "cusum",
-            })
-
-        bars = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
-        bars["date"] = pd.to_datetime(bars["date"], utc=True)
+        bars = _bars_from_boundaries(trades, starts, ends, "cusum")
+        if bars.empty:
+            return bars
         if self.symbol is not None:
             bars["series"] = self.symbol
         return bars
@@ -424,6 +441,7 @@ class CUSUMBarBuilder:
 # ──────────────────────────────────────────────────────────────────────
 # Chunk annotation (общий источник для time/dollar/volume/cusum)
 # ──────────────────────────────────────────────────────────────────────
+
 
 def annotate_alt_bars(
     bars_df: pd.DataFrame,
@@ -439,7 +457,6 @@ def annotate_alt_bars(
     """
     if bars_df.empty:
         return bars_df.copy()
-    from crypto_analysis.preprocess.dataset_stitching import annotate_time_structure
     return annotate_time_structure(
         bars_df,
         time_col="date",
@@ -451,10 +468,11 @@ def annotate_alt_bars(
 # Readers from DB
 # ──────────────────────────────────────────────────────────────────────
 
+
 def load_dollar_bars_df(
-    symbols: Optional[list[str]] = None,
-    start_ts: Optional[pd.Timestamp] = None,
-    end_ts: Optional[pd.Timestamp] = None,
+    symbols: list[str] | None = None,
+    start_ts: pd.Timestamp | None = None,
+    end_ts: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """
     Прочитать persisted DollarBar строки из БД и привести к
@@ -467,11 +485,18 @@ def load_dollar_bars_df(
 
     qs = DollarBar.objects.all().values(
         "symbol",
-        "start_ts", "end_ts",
-        "open_price", "high_price", "low_price", "close_price",
-        "volume_coins", "volume_usd",
-        "buy_volume_usd", "sell_volume_usd",
-        "num_trades", "duration_sec",
+        "start_ts",
+        "end_ts",
+        "open_price",
+        "high_price",
+        "low_price",
+        "close_price",
+        "volume_coins",
+        "volume_usd",
+        "buy_volume_usd",
+        "sell_volume_usd",
+        "num_trades",
+        "duration_sec",
     )
     if symbols:
         qs = qs.filter(symbol__in=symbols)
@@ -482,23 +507,23 @@ def load_dollar_bars_df(
 
     df = pd.DataFrame.from_records(qs)
     if df.empty:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS + ["series"])
+        return pd.DataFrame(columns=[*OUTPUT_COLUMNS, "series"])
 
     df["date"] = pd.to_datetime(df["end_ts"], utc=True)
-    df = df.rename(columns={
-        "volume_coins": "volume",
-    })
+    df = df.rename(
+        columns={
+            "volume_coins": "volume",
+        }
+    )
     df["series"] = df["symbol"].apply(_normalize_symbol)
     df["bar_kind"] = "dollar"
-    return df[OUTPUT_COLUMNS + ["series"]].sort_values(
-        ["series", "date"]
-    ).reset_index(drop=True)
+    return df[[*OUTPUT_COLUMNS, "series"]].sort_values(["series", "date"]).reset_index(drop=True)
 
 
 def load_trade_aggregates_df(
-    symbols: Optional[list[str]] = None,
-    start_ts: Optional[pd.Timestamp] = None,
-    end_ts: Optional[pd.Timestamp] = None,
+    symbols: list[str] | None = None,
+    start_ts: pd.Timestamp | None = None,
+    end_ts: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """
     Прочитать per-minute TradeAggregate и привести к "synthetic trades"
@@ -519,9 +544,15 @@ def load_trade_aggregates_df(
     from crypto_analysis.models import TradeAggregate
 
     qs = TradeAggregate.objects.all().values(
-        "symbol", "timestamp",
-        "total_volume_usd", "taker_buy_volume_usd", "taker_sell_volume_usd",
-        "price_open", "price_close", "price_high", "price_low",
+        "symbol",
+        "timestamp",
+        "total_volume_usd",
+        "taker_buy_volume_usd",
+        "taker_sell_volume_usd",
+        "price_open",
+        "price_close",
+        "price_high",
+        "price_low",
     )
     if symbols:
         qs = qs.filter(symbol__in=symbols)
@@ -532,10 +563,17 @@ def load_trade_aggregates_df(
 
     df = pd.DataFrame.from_records(qs)
     if df.empty:
-        return pd.DataFrame(columns=[
-            "timestamp", "series", "price", "volume_usd", "size",
-            "buy_volume_usd", "sell_volume_usd",
-        ])
+        return pd.DataFrame(
+            columns=[
+                "timestamp",
+                "series",
+                "price",
+                "volume_usd",
+                "size",
+                "buy_volume_usd",
+                "sell_volume_usd",
+            ]
+        )
 
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df["series"] = df["symbol"].apply(_normalize_symbol)
@@ -551,11 +589,8 @@ def load_trade_aggregates_df(
 
     mid_hl = (high + low) / 2.0
     mid_oc = (open_ + close) / 2.0
-    df["price"] = (
-        close.where(close.notna(),
-                    mid_oc.where(mid_oc.notna(),
-                                 mid_hl.where(mid_hl.notna(),
-                                              open_)))
+    df["price"] = close.where(
+        close.notna(), mid_oc.where(mid_oc.notna(), mid_hl.where(mid_hl.notna(), open_))
     )
 
     df = df.dropna(subset=["price"])
@@ -565,20 +600,32 @@ def load_trade_aggregates_df(
     df["buy_volume_usd"] = df["taker_buy_volume_usd"].astype(float).fillna(0.0)
     df["sell_volume_usd"] = df["taker_sell_volume_usd"].astype(float).fillna(0.0)
 
-    return df[[
-        "timestamp", "series", "price", "volume_usd", "size",
-        "buy_volume_usd", "sell_volume_usd",
-    ]].sort_values(["series", "timestamp"]).reset_index(drop=True)
+    return (
+        df[
+            [
+                "timestamp",
+                "series",
+                "price",
+                "volume_usd",
+                "size",
+                "buy_volume_usd",
+                "sell_volume_usd",
+            ]
+        ]
+        .sort_values(["series", "timestamp"])
+        .reset_index(drop=True)
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────
 # Public batch helper
 # ──────────────────────────────────────────────────────────────────────
 
+
 def build_alt_bars_from_aggregates(
     aggregates_df: pd.DataFrame,
     bar_type: str = "dollar",
-    thresholds: Optional[dict[str, float]] = None,
+    thresholds: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """
     Применить выбранный билдер ко всем series в `aggregates_df`
@@ -591,49 +638,29 @@ def build_alt_bars_from_aggregates(
             используются DEFAULT_*_THRESHOLDS.
     """
     if aggregates_df is None or aggregates_df.empty:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS + ["series"])
+        return pd.DataFrame(columns=[*OUTPUT_COLUMNS, "series"])
 
     if "series" not in aggregates_df.columns:
         raise KeyError(
-            "aggregates_df должен содержать колонку 'series' "
-            "(используй load_trade_aggregates_df)"
+            "aggregates_df должен содержать колонку 'series' (используй load_trade_aggregates_df)"
         )
 
     bar_type = bar_type.lower()
     if bar_type not in {"dollar", "volume", "cusum"}:
-        raise ValueError(
-            f"unknown bar_type={bar_type!r} (expected dollar/volume/cusum)"
-        )
+        raise ValueError(f"unknown bar_type={bar_type!r} (expected dollar/volume/cusum)")
+
+    defaults = DEFAULT_THRESHOLDS_BY_BAR_TYPE[bar_type]
+    lookup = thresholds if thresholds else defaults
 
     out_parts: list[pd.DataFrame] = []
     for series_val, sub in aggregates_df.groupby("series", sort=False):
+        thr = lookup.get(series_val, defaults["DEFAULT"])
+        builder: DollarBarBuilder | VolumeBarBuilder | CUSUMBarBuilder
         if bar_type == "dollar":
-            thr = (
-                thresholds.get(series_val, DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"])
-                if thresholds
-                else DEFAULT_DOLLAR_THRESHOLDS_USD.get(
-                    series_val, DEFAULT_DOLLAR_THRESHOLDS_USD["DEFAULT"]
-                )
-            )
-            builder: DollarBarBuilder | VolumeBarBuilder | CUSUMBarBuilder
             builder = DollarBarBuilder(threshold_usd=thr, symbol=series_val)
         elif bar_type == "volume":
-            thr = (
-                thresholds.get(series_val, DEFAULT_VOLUME_THRESHOLDS["DEFAULT"])
-                if thresholds
-                else DEFAULT_VOLUME_THRESHOLDS.get(
-                    series_val, DEFAULT_VOLUME_THRESHOLDS["DEFAULT"]
-                )
-            )
             builder = VolumeBarBuilder(threshold=thr, symbol=series_val)
         else:  # cusum
-            thr = (
-                thresholds.get(series_val, DEFAULT_CUSUM_THRESHOLDS["DEFAULT"])
-                if thresholds
-                else DEFAULT_CUSUM_THRESHOLDS.get(
-                    series_val, DEFAULT_CUSUM_THRESHOLDS["DEFAULT"]
-                )
-            )
             builder = CUSUMBarBuilder(threshold=thr, symbol=series_val)
 
         bars = builder.build(sub)
@@ -641,7 +668,7 @@ def build_alt_bars_from_aggregates(
             out_parts.append(bars)
 
     if not out_parts:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS + ["series"])
+        return pd.DataFrame(columns=[*OUTPUT_COLUMNS, "series"])
 
     merged = pd.concat(out_parts, ignore_index=True)
     return annotate_alt_bars(merged, series_col="series")
@@ -651,35 +678,29 @@ def build_alt_bars_from_aggregates(
 # Helpers
 # ──────────────────────────────────────────────────────────────────────
 
-def _normalize_symbol(raw: str) -> str:
+
+def _normalize_symbol(raw: object) -> str:
     """
     Перевести БД-формат ``BTCUSDT`` или ``BTC/USDT`` в канонический
     ``BTC/USDT`` (как используется в SIGNAL_PAIRS/CRYPTOPAIRS).
+
+    Тонкая обёртка над общим :func:`crypto_analysis.symbols.to_series`
+    (нестрогий режим: неразборчивый символ возвращается сам собой).
+    Имя оставлено — его импортируют тесты и два ридера ниже по файлу.
     """
-    if raw is None:
-        return ""
-    s = str(raw).upper().strip()
-    if "/" in s:
-        return s
-    # Стандартные quote currencies, отсортированные по длине (длиннее
-    # сначала), чтобы USDT не съел USDC ошибочно.
-    for quote in ("USDT", "USDC", "BUSD", "USD"):
-        if s.endswith(quote) and len(s) > len(quote):
-            base = s[: -len(quote)]
-            return f"{base}/{quote}"
-    return s
+    return to_series(raw) or ""
 
 
 __all__ = [
+    "DEFAULT_CUSUM_THRESHOLDS",
     "DEFAULT_DOLLAR_THRESHOLDS_USD",
     "DEFAULT_VOLUME_THRESHOLDS",
-    "DEFAULT_CUSUM_THRESHOLDS",
     "OUTPUT_COLUMNS",
+    "CUSUMBarBuilder",
     "DollarBarBuilder",
     "VolumeBarBuilder",
-    "CUSUMBarBuilder",
     "annotate_alt_bars",
+    "build_alt_bars_from_aggregates",
     "load_dollar_bars_df",
     "load_trade_aggregates_df",
-    "build_alt_bars_from_aggregates",
 ]

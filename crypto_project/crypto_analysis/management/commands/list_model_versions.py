@@ -10,6 +10,7 @@ Management command: list_model_versions.
     python manage.py list_model_versions --currency BTC/USDT
     python manage.py list_model_versions --currency BTC/USDT --history  # все версии этой пары
 """
+
 from __future__ import annotations
 
 from django.core.management.base import BaseCommand
@@ -21,15 +22,23 @@ class Command(BaseCommand):
     help = "Показать ModelVersion (реестр champion/challenger/archived/rejected)"
 
     def add_arguments(self, parser):
-        parser.add_argument("--all", action="store_true",
-                            help="Все статусы (по умолчанию только champion)")
-        parser.add_argument("--status", type=str, default="",
-                            help="Конкретный статус (champion, candidate, archived, …)")
+        parser.add_argument(
+            "--all", action="store_true", help="Все статусы (по умолчанию только champion)"
+        )
+        parser.add_argument(
+            "--status",
+            type=str,
+            default="",
+            help="Конкретный статус (champion, candidate, archived, …)",
+        )
         parser.add_argument("--currency", type=str, default="")
         parser.add_argument("--horizon", type=str, default="")
         parser.add_argument("--model-type", type=str, default="")
-        parser.add_argument("--history", action="store_true",
-                            help="Показать всю историю (игнорирует --all/--status)")
+        parser.add_argument(
+            "--history",
+            action="store_true",
+            help="Показать всю историю (игнорирует --all/--status)",
+        )
         parser.add_argument("--limit", type=int, default=200)
 
     def handle(self, *args, **opts):
@@ -57,14 +66,16 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("Нет ModelVersion по этим фильтрам"))
             return
 
-        hdr = (f"{'Currency':12s} {'Horizon':7s} {'Model':12s} {'Status':12s} "
-               f"{'Hash':9s} {'F1':>6s} {'CSCV':>6s} {'Trained':16s} "
-               f"{'Promoted':16s}")
+        hdr = (
+            f"{'Currency':12s} {'Horizon':7s} {'Model':12s} {'Status':12s} "
+            f"{'Hash':9s} {'F1':>6s} {'CSCV':>6s} {'Trained':16s} "
+            f"{'Promoted':16s}"
+        )
         self.stdout.write(hdr)
         self.stdout.write("-" * len(hdr))
 
         for v in rows:
-            f1  = f"{v.f1_weighted:.3f}" if v.f1_weighted is not None else "   -"
+            f1 = f"{v.f1_weighted:.3f}" if v.f1_weighted is not None else "   -"
             cscv = f"{v.cscv_overfit_prob:.2f}" if v.cscv_overfit_prob is not None else "   -"
             trained = v.trained_at.strftime("%Y-%m-%d %H:%M") if v.trained_at else "-"
             promo = v.promoted_at.strftime("%Y-%m-%d %H:%M") if v.promoted_at else "-"

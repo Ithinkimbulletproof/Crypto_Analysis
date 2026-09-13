@@ -4,8 +4,8 @@
 предшественницы `…__vСТАРАЯ` того же (currency, horizon, model) → старт от
 прошлого оптимума. Тест хелпера на изолированном temp-SQLite (прод-БД не трогаем).
 """
+
 import optuna
-import pytest
 
 from crypto_analysis.ml_models.hyperparams_tuner import _warmstart_seed_params
 

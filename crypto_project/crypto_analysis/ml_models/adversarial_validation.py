@@ -15,6 +15,7 @@ adversarial validation ловит МНОГОМЕРНЫЙ сдвиг и рабо�
 Это диагностика, а НЕ фича-блок: не входит в engineer_features / feature_registry
 и не влияет на feature-freeze. Чистая функция над готовой X-матрицей.
 """
+
 from __future__ import annotations
 
 import logging
@@ -23,8 +24,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
 
 logger = logging.getLogger(__name__)
 
@@ -84,13 +85,13 @@ def adversarial_validation(
     убрав их, видно ОСТАТОЧНЫЙ многомерный сдвиг.
     """
     if X is None or len(X) == 0:
-        return AdversarialResult("insufficient", float("nan"), 0, 0, test_frac,
-                                 note="пустая X-матрица")
+        return AdversarialResult(
+            "insufficient", float("nan"), 0, 0, test_frac, note="пустая X-матрица"
+        )
 
     X_num = X.select_dtypes(include=[np.number]).copy()
     if exclude_cols:
-        drop = [c for c in X_num.columns
-                if any(str(c).startswith(p) for p in exclude_cols)]
+        drop = [c for c in X_num.columns if any(str(c).startswith(p) for p in exclude_cols)]
         if drop:
             X_num = X_num.drop(columns=drop)
     X_num = X_num.replace([np.inf, -np.inf], np.nan).fillna(0.0)
@@ -101,13 +102,20 @@ def adversarial_validation(
     n = len(X_num)
     n_features = X_num.shape[1]
     if n < 40 or n_features == 0:
-        return AdversarialResult("insufficient", float("nan"), n, n_features,
-                                 test_frac, note="слишком мало строк/фич")
+        return AdversarialResult(
+            "insufficient", float("nan"), n, n_features, test_frac, note="слишком мало строк/фич"
+        )
 
     split = int(n * (1.0 - test_frac))
     if split < 2 or split > n - 2:
-        return AdversarialResult("insufficient", float("nan"), n, n_features,
-                                 test_frac, note="вырожденный train/test split")
+        return AdversarialResult(
+            "insufficient",
+            float("nan"),
+            n,
+            n_features,
+            test_frac,
+            note="вырожденный train/test split",
+        )
 
     y_era = np.zeros(n, dtype=int)
     y_era[split:] = 1
@@ -137,9 +145,10 @@ def adversarial_validation(
     try:
         oof = cross_val_predict(clf, Xv, y_era, cv=cv, method="predict_proba", n_jobs=None)
         auc = float(roc_auc_score(y_era, oof[:, 1]))
-    except Exception as exc:  # noqa: BLE001
-        return AdversarialResult("insufficient", float("nan"), n, n_features,
-                                 test_frac, note=f"CV упал: {exc}")
+    except Exception as exc:
+        return AdversarialResult(
+            "insufficient", float("nan"), n, n_features, test_frac, note=f"CV упал: {exc}"
+        )
 
     clf.fit(Xv, y_era)
     importances = clf.feature_importances_
@@ -156,6 +165,9 @@ def adversarial_validation(
     )
     logger.info(
         "AdversarialValidation: AUC=%.4f (%s), rows=%d, features=%d",
-        auc, result.verdict, n, n_features,
+        auc,
+        result.verdict,
+        n,
+        n_features,
     )
     return result

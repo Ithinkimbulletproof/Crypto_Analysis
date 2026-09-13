@@ -1,5 +1,5 @@
 """
-Phase 2.1a — Liquidation Feature Engineering.
+Liquidation Feature Engineering.
 
 Тесты для `FeatureEngineer.create_liquidation_features`. Проверяем:
 
@@ -16,37 +16,30 @@ Phase 2.1a — Liquidation Feature Engineering.
 * Pipeline integration + regression guard
 * NaN-safe: отсутствующие часы = 0 ликвидаций (после merge_asof NaN ok)
 """
+
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Helpers
 # ───────────────────────────────────────────────────────────────
 
-def _skeleton(n_hours: int = 24 * 40, series: str = "BTC/USDT") -> pd.DataFrame:
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
-
 
 # ───────────────────────────────────────────────────────────────
 # No liq columns → no-op
 # ───────────────────────────────────────────────────────────────
+
 
 class TestLiquidationNoop:
     def test_empty_df(self):
@@ -75,6 +68,7 @@ class TestLiquidationNoop:
 # ───────────────────────────────────────────────────────────────
 # Volume dynamics
 # ───────────────────────────────────────────────────────────────
+
 
 class TestVolumeDynamics:
     def test_24h_rolling_sum(self):
@@ -127,6 +121,7 @@ class TestVolumeDynamics:
 # Imbalance derivatives
 # ───────────────────────────────────────────────────────────────
 
+
 class TestImbalance:
     def test_24h_imbalance_from_long_short_sums(self):
         fe = FeatureEngineer()
@@ -137,7 +132,8 @@ class TestImbalance:
         df["liq_short_volume_usd_1h"] = 500.0
         out = fe.create_liquidation_features(df)
         assert out["liq_imbalance_24h"].iloc[-1] == pytest.approx(
-            1.0 / 3.0, rel=1e-6,
+            1.0 / 3.0,
+            rel=1e-6,
         )
 
     def test_dominance_flags(self):
@@ -159,6 +155,7 @@ class TestImbalance:
 # ───────────────────────────────────────────────────────────────
 # Velocity / acceleration
 # ───────────────────────────────────────────────────────────────
+
 
 class TestVelocity:
     def test_velocity_diff(self):
@@ -187,6 +184,7 @@ class TestVelocity:
 # ───────────────────────────────────────────────────────────────
 # Whale markers
 # ───────────────────────────────────────────────────────────────
+
 
 class TestWhales:
     def test_avg_size(self):
@@ -226,6 +224,7 @@ class TestWhales:
 # Relative significance (vs market volume)
 # ───────────────────────────────────────────────────────────────
 
+
 class TestRelativeSignificance:
     def test_liq_to_market_ratio(self):
         fe = FeatureEngineer()
@@ -243,6 +242,7 @@ class TestRelativeSignificance:
 # ───────────────────────────────────────────────────────────────
 # Composite cascade risk
 # ───────────────────────────────────────────────────────────────
+
 
 class TestCascadeRisk:
     def test_spike_with_directional_imbalance_and_whale_triggers_critical(self):
@@ -290,6 +290,7 @@ class TestCascadeRisk:
 # Directional squeeze
 # ───────────────────────────────────────────────────────────────
 
+
 class TestSqueezeDirectional:
     def test_long_squeeze_needs_imb_positive_and_vel_positive(self):
         fe = FeatureEngineer()
@@ -310,26 +311,29 @@ class TestSqueezeDirectional:
 # Pipeline integration
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFullPipelineIntegration:
     def test_engineer_features_calls_liq_block(self):
         fe = FeatureEngineer()
         n = 24 * 10
         rng = np.random.default_rng(0)
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.full(n, 1000.0),
-            "liq_volume_usd_1h": rng.uniform(0, 1e5, n),
-            "liq_count_1h": rng.integers(0, 50, n).astype(float),
-            "liq_long_volume_usd_1h": rng.uniform(0, 5e4, n),
-            "liq_short_volume_usd_1h": rng.uniform(0, 5e4, n),
-            "liq_imbalance_1h": rng.uniform(-1, 1, n),
-            "liq_max_single_usd_1h": rng.uniform(0, 1e6, n),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.full(n, 1000.0),
+                "liq_volume_usd_1h": rng.uniform(0, 1e5, n),
+                "liq_count_1h": rng.integers(0, 50, n).astype(float),
+                "liq_long_volume_usd_1h": rng.uniform(0, 5e4, n),
+                "liq_short_volume_usd_1h": rng.uniform(0, 5e4, n),
+                "liq_imbalance_1h": rng.uniform(-1, 1, n),
+                "liq_max_single_usd_1h": rng.uniform(0, 1e6, n),
+            }
+        )
         out = fe.engineer_features(df)
         for col in (
             "liq_volume_usd_24h",
@@ -357,14 +361,59 @@ class TestFullPipelineIntegration:
     def test_pipeline_without_liq_works(self):
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.full(n, 1000.0),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.full(n, 1000.0),
+            }
+        )
         out = fe.engineer_features(df)
         assert not any(c.startswith("liq_") for c in out.columns)
+
+
+# ───────────────────────────────────────────────────────────────
+# Look-ahead: значение бара не зависит от будущих баров
+# ───────────────────────────────────────────────────────────────
+
+
+class TestLookAhead:
+    """Самый длинный rolling здесь — 7d (168 баров), и ровно он опаснее всего.
+
+    Инвариант: значение в баре k, посчитанное на истории до k, обязано
+    совпасть со значением в баре k, посчитанным на полной истории.
+    """
+
+    def _liq_frame(self, n: int) -> pd.DataFrame:
+        rng = np.random.default_rng(11)
+        df = _skeleton(n_hours=n)
+        df["liq_volume_usd_1h"] = rng.uniform(0.0, 1e5, n)
+        df["liq_count_1h"] = rng.integers(0, 20, n).astype(float)
+        df["liq_long_volume_usd_1h"] = rng.uniform(0.0, 6e4, n)
+        df["liq_short_volume_usd_1h"] = rng.uniform(0.0, 6e4, n)
+        df["liq_max_single_usd_1h"] = rng.uniform(0.0, 2e6, n)
+        return df
+
+    def test_value_stable_when_future_appended(self):
+        fe = FeatureEngineer()
+        n, cut = 24 * 30, 24 * 20
+        full = fe.create_liquidation_features(self._liq_frame(n))
+        partial = fe.create_liquidation_features(self._liq_frame(n).iloc[: cut + 1].copy())
+
+        checked = [
+            c
+            for c in ("liq_volume_usd_24h", "liq_volume_ma_7d", "liq_cascade_risk_score")
+            if c in full.columns
+        ]
+        assert checked, "не нашли ни одной rolling-колонки — тест потерял смысл"
+        for c in checked:
+            assert np.isclose(
+                float(full[c].iloc[cut]),
+                float(partial[c].iloc[cut]),
+                atol=1e-9,
+                equal_nan=True,
+            ), c

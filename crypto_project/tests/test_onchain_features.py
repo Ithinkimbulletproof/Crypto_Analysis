@@ -1,5 +1,5 @@
 """
-Phase 2.1e — On-chain Feature Engineering.
+On-chain Feature Engineering.
 
 Тесты для `FeatureEngineer.create_onchain_features` и helper
 `_rolling_onchain`. Проверяем:
@@ -16,33 +16,24 @@ Phase 2.1e — On-chain Feature Engineering.
 * regime_bullish/bearish: бинарные > 0.30 / < -0.30
 * chunk_id-aware rolling: окно не пересекает границу отключения ПК
 """
+
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, timedelta
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Helpers
 # ───────────────────────────────────────────────────────────────
-
-def _skeleton(n_hours: int = 24 * 100, series: str = "BTC/USDT") -> pd.DataFrame:
-    """Hourly-bar skeleton без on-chain колонок."""
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
 
 
 def _with_flat_value(df: pd.DataFrame, col: str, value: float) -> pd.DataFrame:
@@ -55,6 +46,7 @@ def _with_flat_value(df: pd.DataFrame, col: str, value: float) -> pd.DataFrame:
 # No on-chain columns → no-op
 # ───────────────────────────────────────────────────────────────
 
+
 class TestOnchainNoop:
     def test_empty_df_returns_empty(self):
         fe = FeatureEngineer()
@@ -63,7 +55,7 @@ class TestOnchainNoop:
 
     def test_no_onchain_cols_returns_unchanged(self):
         fe = FeatureEngineer()
-        base = _skeleton()
+        base = _skeleton(2400)
         out = fe.create_onchain_features(base)
         # Никаких новых колонок не должно появиться.
         new_cols = set(out.columns) - set(base.columns)
@@ -71,7 +63,7 @@ class TestOnchainNoop:
 
     def test_only_unrelated_onchain_col_doesnt_raise(self):
         fe = FeatureEngineer()
-        base = _skeleton()
+        base = _skeleton(2400)
         # колонка с префиксом "onchain_" но без ожидаемого ключа
         base["onchain_random_metric"] = 42.0
         # Не должно упасть, но и новых фич не появится.
@@ -83,6 +75,7 @@ class TestOnchainNoop:
 # ───────────────────────────────────────────────────────────────
 # Exchange netflow
 # ───────────────────────────────────────────────────────────────
+
 
 class TestExchangeNetflow:
     def test_netflow_1d_is_in_minus_out(self):
@@ -102,9 +95,7 @@ class TestExchangeNetflow:
         df["onchain_FlowOutExNtv"] = 0.0
         out = fe.create_onchain_features(df)
         # К концу недели rolling_7d = 168
-        assert out["onchain_exchange_netflow_7d"].iloc[-1] == pytest.approx(
-            168.0, rel=1e-6
-        )
+        assert out["onchain_exchange_netflow_7d"].iloc[-1] == pytest.approx(168.0, rel=1e-6)
 
     def test_negative_netflow_for_accumulation(self):
         fe = FeatureEngineer()
@@ -127,6 +118,7 @@ class TestExchangeNetflow:
 # ───────────────────────────────────────────────────────────────
 # MVRV z-score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestMvrvZscore:
     def test_flat_mvrv_gives_nan_zscore(self):
@@ -154,6 +146,7 @@ class TestMvrvZscore:
 # NUPL zones
 # ───────────────────────────────────────────────────────────────
 
+
 class TestNuplZones:
     def test_capitulation_flag(self):
         fe = FeatureEngineer()
@@ -169,6 +162,7 @@ class TestNuplZones:
 # ───────────────────────────────────────────────────────────────
 # Active addresses z-score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestActiveAddressesZscore:
     def test_spike_detected_at_tail(self):
@@ -187,6 +181,7 @@ class TestActiveAddressesZscore:
 # Stablecoin supply change
 # ───────────────────────────────────────────────────────────────
 
+
 class TestStablecoinSupply:
     def test_7d_pct_change(self):
         fe = FeatureEngineer()
@@ -194,13 +189,14 @@ class TestStablecoinSupply:
         df = _skeleton(n_hours=n)
         # Линейно растущая supply, +1% в неделю → pct_change(7*24) ~ 0.01
         base_level = 1e11
-        df["onchain_stablecoin_mcap_total_usd"] = (
-            base_level * (1.0 + np.arange(n) / (7 * 24) * 0.01)
+        df["onchain_stablecoin_mcap_total_usd"] = base_level * (
+            1.0 + np.arange(n) / (7 * 24) * 0.01
         )
         out = fe.create_onchain_features(df)
         # К концу должен быть ~1% прирост на неделю.
         assert out["onchain_total_supply_change_7d"].iloc[-1] == pytest.approx(
-            0.01, rel=0.1,
+            0.01,
+            rel=0.1,
         )
 
     def test_usdt_usdc_separate_columns(self):
@@ -223,10 +219,12 @@ class TestStablecoinSupply:
         n = 24 * 50
         df = _skeleton(n_hours=n)
         # Ускоряющаяся supply: за последние 7d +2%, за 30d +0.5%
-        s = np.concatenate([
-            np.linspace(1e11, 1.005e11, n - 7 * 24),  # медленно
-            np.linspace(1.005e11, 1.025e11, 7 * 24),  # резкий рост в конце
-        ])
+        s = np.concatenate(
+            [
+                np.linspace(1e11, 1.005e11, n - 7 * 24),  # медленно
+                np.linspace(1.005e11, 1.025e11, 7 * 24),  # резкий рост в конце
+            ]
+        )
         df["onchain_stablecoin_mcap_total_usd"] = s
         out = fe.create_onchain_features(df)
         assert "onchain_stablecoin_supply_acceleration" in out.columns
@@ -237,6 +235,7 @@ class TestStablecoinSupply:
 # ───────────────────────────────────────────────────────────────
 # Dev activity
 # ───────────────────────────────────────────────────────────────
+
 
 class TestDevActivity:
     def test_dev_commits_change_4w(self):
@@ -251,13 +250,15 @@ class TestDevActivity:
         out = fe.create_onchain_features(df)
         # s[-1]=20, s[-1-4*7*24]=10 → pct_change = 1.0 (+100%).
         assert out["onchain_dev_commits_change_4w"].iloc[-1] == pytest.approx(
-            1.0, abs=0.01,
+            1.0,
+            abs=0.01,
         )
 
 
 # ───────────────────────────────────────────────────────────────
 # Composite accumulation score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestCompositeScore:
     def test_all_bullish_signals_give_positive_score(self):
@@ -268,9 +269,12 @@ class TestCompositeScore:
         df["onchain_FlowInExNtv"] = 0.0
         df["onchain_FlowOutExNtv"] = 100.0
         # MVRV z-score отрицательный: стабильный ниже среднего в конце
-        mvrv = np.concatenate([
-            np.linspace(3.0, 3.0, n - 24), np.full(24, 2.0),
-        ])
+        mvrv = np.concatenate(
+            [
+                np.linspace(3.0, 3.0, n - 24),
+                np.full(24, 2.0),
+            ]
+        )
         df["onchain_CapMVRVCur"] = mvrv
         # Supply растёт
         df["onchain_stablecoin_mcap_total_usd"] = np.linspace(1e11, 1.05e11, n)
@@ -288,9 +292,12 @@ class TestCompositeScore:
         df["onchain_FlowInExNtv"] = 100.0
         df["onchain_FlowOutExNtv"] = 0.0
         # MVRV спайк вверх
-        mvrv = np.concatenate([
-            np.linspace(3.0, 3.0, n - 24), np.full(24, 10.0),
-        ])
+        mvrv = np.concatenate(
+            [
+                np.linspace(3.0, 3.0, n - 24),
+                np.full(24, 10.0),
+            ]
+        )
         df["onchain_CapMVRVCur"] = mvrv
         # Supply падает
         df["onchain_stablecoin_mcap_total_usd"] = np.linspace(1e11, 0.95e11, n)
@@ -328,6 +335,7 @@ class TestCompositeScore:
 # Chunk-aware rolling (leakage guard from Phase 2.1 stitching)
 # ───────────────────────────────────────────────────────────────
 
+
 class TestChunkAwareRolling:
     def test_rolling_resets_across_chunk_boundary(self):
         """
@@ -341,15 +349,19 @@ class TestChunkAwareRolling:
 
         dates2 = pd.date_range(
             df1["date"].iloc[-1] + timedelta(days=3),  # 3-дневный gap
-            periods=n2, freq="h", tz=UTC,
+            periods=n2,
+            freq="h",
+            tz=UTC,
         )
-        df2 = pd.DataFrame({
-            "series": ["BTC/USDT"] * n2,
-            "date": dates2,
-            "close_price": np.linspace(200, 250, n2),
-            "volume": np.ones(n2) * 1000,
-            "chunk_id": [1] * n2,
-        })
+        df2 = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n2,
+                "date": dates2,
+                "close_price": np.linspace(200, 250, n2),
+                "volume": np.ones(n2) * 1000,
+                "chunk_id": [1] * n2,
+            }
+        )
 
         df = pd.concat([df1, df2], ignore_index=True)
         df["onchain_FlowInExNtv"] = 100.0
@@ -371,22 +383,25 @@ class TestChunkAwareRolling:
 # Integration in engineer_features pipeline
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFullPipelineIntegration:
     def test_engineer_features_calls_onchain_block(self):
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-            "onchain_FlowInExNtv": 10.0,
-            "onchain_FlowOutExNtv": 20.0,
-            "onchain_NUPL": 0.8,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+                "onchain_FlowInExNtv": 10.0,
+                "onchain_FlowOutExNtv": 20.0,
+                "onchain_NUPL": 0.8,
+            }
+        )
         out = fe.engineer_features(df)
         # on-chain фичи должны попасть в итоговую wide-таблицу.
         assert "onchain_exchange_netflow_1d" in out.columns
@@ -398,15 +413,17 @@ class TestFullPipelineIntegration:
         engineer_features без ошибок."""
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+            }
+        )
         out = fe.engineer_features(df)
         # on-chain фичей НЕ должно появиться, но pipeline отработал.
         assert not any(c.startswith("onchain_") for c in out.columns)

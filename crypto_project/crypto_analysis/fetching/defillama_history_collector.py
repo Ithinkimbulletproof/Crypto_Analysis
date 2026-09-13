@@ -26,20 +26,15 @@ Endpoints:
 Каждая daily точка — один OnchainData row с timestamp = UTC midnight.
 Миграций не нужно (универсальная схема).
 """
+
 from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
-from typing import Iterable
+from datetime import UTC, datetime
 
-import requests
-from requests.adapters import HTTPAdapter
-
-try:
-    from urllib3.util.retry import Retry
-except ImportError:
-    Retry = None  # type: ignore
+from crypto_analysis.fetching._db import save_onchain_objs
+from crypto_analysis.fetching._http import build_session, get_json
 
 logger = logging.getLogger("defillama_history_collector")
 
@@ -47,40 +42,22 @@ DL_BASE = "https://stablecoins.llama.fi"
 REQUEST_TIMEOUT = 45
 REQUEST_PAUSE = 2.0
 SOURCE = "defillama_history"
+PER_COIN_BACKFILL_THRESHOLD_ROWS = 365  # столько daily-точек считаем полной историей
 
-
-def _build_session() -> requests.Session:
-    s = requests.Session()
-    if Retry is not None:
-        retry = Retry(
-            total=4, backoff_factor=2.0,
-            status_forcelist=[500, 502, 503, 504],
-            allowed_methods=frozenset(["GET"]),
-            raise_on_status=False,
-        )
-        s.mount("https://", HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4))
-    s.headers.update({
-        "User-Agent":  "Mozilla/5.0 (compatible; CryptoAnalysis/1.0)",
-        "Accept":      "application/json",
-        "Connection":  "close",
-    })
-    return s
-
-
-_SESSION = _build_session()
+_SESSION = build_session()
 
 # Топ стейблов, по которым ведём per-coin историю.
 # symbol → defillama id (известные стабильные ID)
 TOP_STABLES: dict[str, int] = {
-    "USDT":  1,
-    "USDC":  2,
-    "DAI":   5,
+    "USDT": 1,
+    "USDC": 2,
+    "DAI": 5,
     "FDUSD": 127,
-    "USDE":  146,
+    "USDE": 146,
     "PYUSD": 128,
-    "TUSD":  9,
-    "USDD":  40,
-    "FRAX":  6,
+    "TUSD": 9,
+    "USDD": 40,
+    "FRAX": 6,
 }
 
 
@@ -88,36 +65,23 @@ TOP_STABLES: dict[str, int] = {
 # HTTP
 # ---------------------------------------------------------------------------
 
+
 def _get_json(url: str, params: dict | None = None, max_retries: int = 3) -> dict | list | None:
-    for attempt in range(1, max_retries + 1):
-        try:
-            resp = _SESSION.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            if resp.status_code == 429:
-                backoff = 30 * attempt
-                logger.warning(
-                    "DefiLlama 429 on %s (attempt %d/%d), sleep %ds",
-                    url, attempt, max_retries, backoff,
-                )
-                time.sleep(backoff)
-                continue
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.RequestException as e:
-            logger.warning(
-                "GET %s failed (attempt %d/%d): %s",
-                url, attempt, max_retries, e,
-            )
-            time.sleep(5 * attempt)
-        except Exception:
-            logger.exception("GET %s unexpected error", url)
-            return None
-    logger.error("GET %s: all %d retries exhausted", url, max_retries)
-    return None
+    return get_json(
+        url,
+        session=_SESSION,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=max_retries,
+        label="DefiLlama",
+        log=logger,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _peg_usd_value(point: dict) -> float | None:
     """
@@ -143,31 +107,24 @@ def _ts_to_utc_midnight(ts_str) -> datetime | None:
     """DefiLlama `date` — unix seconds (string или int)."""
     try:
         ts_sec = int(ts_str)
-        return datetime.fromtimestamp(ts_sec, tz=timezone.utc).replace(
-            hour=0, minute=0, second=0, microsecond=0,
+        return datetime.fromtimestamp(ts_sec, tz=UTC).replace(
+            hour=0,
+            minute=0,
+            second=0,
+            microsecond=0,
         )
     except (TypeError, ValueError):
         return None
 
 
 def _save_objs(objs: list) -> int:
-    if not objs:
-        return 0
-    from crypto_analysis.models import OnchainData
-    from django.db import close_old_connections
-
-    close_old_connections()
-    try:
-        OnchainData.objects.bulk_create(objs, ignore_conflicts=True, batch_size=2000)
-        return len(objs)
-    except Exception:
-        logger.exception("OnchainData bulk_create failed (defillama_history)")
-        return 0
+    return save_onchain_objs(objs, log=logger, label="defillama_history")
 
 
 # ---------------------------------------------------------------------------
 # Fetchers
 # ---------------------------------------------------------------------------
+
 
 def backfill_global_history() -> int:
     """
@@ -190,13 +147,15 @@ def backfill_global_history() -> int:
         v = _peg_usd_value(point)
         if v is None:
             continue
-        objs.append(OnchainData(
-            symbol="GLOBAL",
-            timestamp=ts,
-            source=SOURCE,
-            metric_name="stablecoin_mcap_total_usd",
-            value=v,
-        ))
+        objs.append(
+            OnchainData(
+                symbol="GLOBAL",
+                timestamp=ts,
+                source=SOURCE,
+                metric_name="stablecoin_mcap_total_usd",
+                value=v,
+            )
+        )
 
     n = _save_objs(objs)
     logger.info("DefiLlama global stables history: %d daily points", n)
@@ -219,10 +178,11 @@ def backfill_per_stable_history(stables: dict[str, int] | None = None) -> int:
             source=SOURCE,
             metric_name=f"stable_{sym}_supply_usd",
         ).count()
-        if existing > 365:
+        if existing > PER_COIN_BACKFILL_THRESHOLD_ROWS:
             logger.info(
                 "DefiLlama per-coin %s: already %d points, skipping backfill",
-                sym, existing,
+                sym,
+                existing,
             )
             continue
 
@@ -243,13 +203,15 @@ def backfill_per_stable_history(stables: dict[str, int] | None = None) -> int:
             v = _peg_usd_value(point)
             if v is None:
                 continue
-            objs.append(OnchainData(
-                symbol="GLOBAL",
-                timestamp=ts,
-                source=SOURCE,
-                metric_name=f"stable_{sym}_supply_usd",
-                value=v,
-            ))
+            objs.append(
+                OnchainData(
+                    symbol="GLOBAL",
+                    timestamp=ts,
+                    source=SOURCE,
+                    metric_name=f"stable_{sym}_supply_usd",
+                    value=v,
+                )
+            )
 
         n = _save_objs(objs)
         total += n
@@ -258,37 +220,13 @@ def backfill_per_stable_history(stables: dict[str, int] | None = None) -> int:
     return total
 
 
-def refresh_latest(lookback_days: int = 14) -> int:
+def refresh_latest() -> int:
     """
-    Ежедневный refresh: тянем всю историю, но ignore_conflicts отбросит
-    дубли, реально добавим только последние дни. Дёшево (2-3 req), идемпотентно.
+    Ежедневный refresh: тянем всю глобальную историю, дубли отбрасывает
+    unique-key на модели. Дёшево (2-3 req), идемпотентно.
+
+    DefiLlama не поддерживает start_time для /stablecoincharts, поэтому окно
+    задать нельзя. Per-coin историю каждый цикл не перекачиваем — она меняется
+    медленно, её добирает backfill при нехватке точек.
     """
-    # DefiLlama не поддерживает start_time для /stablecoincharts, поэтому
-    # просто перекачиваем и опираемся на unique-key для дедупликации.
-    _ = lookback_days  # зарезервировано, не используется
-    n = 0
-    n += backfill_global_history()
-    # per-coin не перекачиваем каждый цикл — только если в БД < 365 точек.
-    # Это экономит трафик: per-coin история меняется медленно.
-    return n
-
-
-def collect_defillama_history_loop(interval_hours: int = 24, backfill_on_start: bool = True):
-    logger.info(
-        "DefiLlama history loop start (per-coin stables=%d, interval=%dh)",
-        len(TOP_STABLES), interval_hours,
-    )
-    if backfill_on_start:
-        try:
-            backfill_global_history()
-            backfill_per_stable_history()
-        except Exception:
-            logger.exception("DefiLlama backfill on startup failed (continuing loop)")
-
-    sleep_sec = max(interval_hours, 1) * 3600
-    while True:
-        try:
-            refresh_latest()
-        except Exception:
-            logger.exception("DefiLlama refresh cycle error")
-        time.sleep(sleep_sec)
+    return backfill_global_history()

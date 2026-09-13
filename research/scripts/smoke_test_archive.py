@@ -7,16 +7,20 @@
 поймать перепутанные колонки, сбитую единицу времени и сдвиг суток.
 
 Объёмы намеренно не сверяются: они по определению разные на разных биржах.
+
+Вход:  data/legacy_db/marketdata.parquet (convert_legacy_csv) и архив.
+Выход: печатная таблица; файлов не пишет.
+Код возврата 1, если парсер разошёлся с независимым источником.
 """
+
 import sys
-from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binance_archive import fetch_klines, list_months
+from .binance_archive import fetch_klines, list_months
+from .common import DATA_DIR
 
-LEGACY = Path(__file__).resolve().parent.parent / "data" / "legacy_db" / "marketdata.parquet"
+LEGACY = DATA_DIR / "legacy_db" / "marketdata.parquet"
 
 SYMBOL = "BTCUSDT"
 LEGACY_SYMBOL = "BTC/USDT"
@@ -39,8 +43,10 @@ def daily_from_legacy(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> int:
     months_available = list_months(SYMBOL, "1d", "spot")
-    print(f"{SYMBOL}: месяцев в архиве {len(months_available)}, "
-          f"{months_available[0]} .. {months_available[-1]}")
+    print(
+        f"{SYMBOL}: месяцев в архиве {len(months_available)}, "
+        f"{months_available[0]} .. {months_available[-1]}"
+    )
 
     legacy_daily = daily_from_legacy(pd.read_parquet(LEGACY))
     failures = []
@@ -58,22 +64,28 @@ def main() -> int:
             print(f"  {month}: {len(arch)} дней в архиве, пересечения с legacy нет")
             continue
 
-        diff_pct = ((joined["close"] - joined["close_legacy"]).abs()
-                    / joined["close_legacy"] * 100)
-        ohlc_broken = int(((joined["high"] < joined["low"])
-                           | (joined["high"] < joined["close"])
-                           | (joined["low"] > joined["close"])).sum())
+        diff_pct = (joined["close"] - joined["close_legacy"]).abs() / joined["close_legacy"] * 100
+        ohlc_broken = int(
+            (
+                (joined["high"] < joined["low"])
+                | (joined["high"] < joined["close"])
+                | (joined["low"] > joined["close"])
+            ).sum()
+        )
 
         worst = diff_pct.max()
         ok = worst <= CLOSE_TOLERANCE_PCT and ohlc_broken == 0
         if not ok:
-            failures.append(f"{month}: макс. расхождение close {worst:.3f}%, "
-                            f"битых OHLC {ohlc_broken}")
+            failures.append(
+                f"{month}: макс. расхождение close {worst:.3f}%, битых OHLC {ohlc_broken}"
+            )
 
-        print(f"  {'OK  ' if ok else 'FAIL'} {month}: дней {len(joined)}, "
-              f"close medianΔ={diff_pct.median():.3f}% maxΔ={worst:.3f}%, "
-              f"битых OHLC {ohlc_broken}, "
-              f"диапазон {joined.index.min():%Y-%m-%d}..{joined.index.max():%Y-%m-%d}")
+        print(
+            f"  {'OK  ' if ok else 'FAIL'} {month}: дней {len(joined)}, "
+            f"close medianΔ={diff_pct.median():.3f}% maxΔ={worst:.3f}%, "
+            f"битых OHLC {ohlc_broken}, "
+            f"диапазон {joined.index.min():%Y-%m-%d}..{joined.index.max():%Y-%m-%d}"
+        )
 
     if failures:
         print("\nПРОВАЛЫ:")

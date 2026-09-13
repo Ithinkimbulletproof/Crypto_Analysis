@@ -1,5 +1,5 @@
 """
-Phase 2.1d — Multi-Source Sentiment Feature Engineering.
+Multi-Source Sentiment Feature Engineering.
 
 Тесты для `FeatureEngineer.create_sentiment_features`. Проверяем:
 
@@ -14,37 +14,30 @@ Phase 2.1d — Multi-Source Sentiment Feature Engineering.
 * composite regime: bullish / bearish с учётом divergence
 * engineer_features pipeline integration
 """
+
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from crypto_analysis.ml_models.feature_engineering import FeatureEngineer
+from tests.factories import hourly_skeleton as _skeleton
 
-
-UTC = timezone.utc
+UTC = UTC
 
 
 # ───────────────────────────────────────────────────────────────
 # Helpers
 # ───────────────────────────────────────────────────────────────
 
-def _skeleton(n_hours: int = 24 * 40, series: str = "BTC/USDT") -> pd.DataFrame:
-    dates = pd.date_range("2024-01-01", periods=n_hours, freq="h", tz=UTC)
-    return pd.DataFrame({
-        "series": [series] * n_hours,
-        "date": dates,
-        "close_price": np.linspace(100.0, 200.0, n_hours),
-        "volume": np.ones(n_hours) * 1000,
-    })
-
 
 # ───────────────────────────────────────────────────────────────
 # No sentiment/news columns → no-op
 # ───────────────────────────────────────────────────────────────
+
 
 class TestSentimentNoop:
     def test_empty_df(self):
@@ -74,6 +67,7 @@ class TestSentimentNoop:
 # Per-source derivatives
 # ───────────────────────────────────────────────────────────────
 
+
 class TestPerSource:
     def test_z_score_and_velocity(self):
         fe = FeatureEngineer()
@@ -99,9 +93,7 @@ class TestPerSource:
         n = 48
         df = _skeleton(n_hours=n)
         for src in ("lunarcrush", "news", "reddit", "twitter"):
-            df[f"sentiment_{src}_score"] = np.random.default_rng(0).uniform(
-                -1, 1, n
-            )
+            df[f"sentiment_{src}_score"] = np.random.default_rng(0).uniform(-1, 1, n)
         out = fe.create_sentiment_features(df)
         for src in ("lunarcrush", "news", "reddit", "twitter"):
             assert f"sentiment_{src}_z_score_24h" in out.columns
@@ -112,6 +104,7 @@ class TestPerSource:
 # ───────────────────────────────────────────────────────────────
 # Aggregate score
 # ───────────────────────────────────────────────────────────────
+
 
 class TestAggregate:
     def test_aggregate_uses_weighted_mean(self):
@@ -124,7 +117,8 @@ class TestAggregate:
         out = fe.create_sentiment_features(df)
         expected = (0.35 * 1.0 - 0.20 * 1.0) / (0.35 + 0.20)
         assert out["sentiment_aggregate_score"].iloc[-1] == pytest.approx(
-            expected, rel=1e-6,
+            expected,
+            rel=1e-6,
         )
         assert out["sentiment_sources_count"].iloc[-1] == 2
 
@@ -172,6 +166,7 @@ class TestAggregate:
 # News volume / velocity / spike
 # ───────────────────────────────────────────────────────────────
 
+
 class TestNewsVolume:
     def test_news_count_24h_rolling_sum(self):
         fe = FeatureEngineer()
@@ -209,6 +204,7 @@ class TestNewsVolume:
 # Price-sentiment divergence
 # ───────────────────────────────────────────────────────────────
 
+
 class TestPriceSentimentDivergence:
     def test_price_up_sentiment_down_is_divergence(self):
         fe = FeatureEngineer()
@@ -233,6 +229,7 @@ class TestPriceSentimentDivergence:
 # ───────────────────────────────────────────────────────────────
 # Composite regime
 # ───────────────────────────────────────────────────────────────
+
 
 class TestCompositeRegime:
     def test_strong_positive_no_divergence_is_bullish(self):
@@ -272,6 +269,7 @@ class TestCompositeRegime:
 # News-only mode (без sentiment колонок)
 # ───────────────────────────────────────────────────────────────
 
+
 class TestNewsOnlyMode:
     def test_news_count_only_produces_news_features(self):
         fe = FeatureEngineer()
@@ -288,22 +286,25 @@ class TestNewsOnlyMode:
 # Pipeline integration
 # ───────────────────────────────────────────────────────────────
 
+
 class TestFullPipelineIntegration:
     def test_engineer_features_calls_sentiment_block(self):
         fe = FeatureEngineer()
         n = 24 * 10
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-            "sentiment_news_score": np.random.default_rng(0).uniform(-1, 1, n),
-            "sentiment_reddit_score": np.random.default_rng(1).uniform(-1, 1, n),
-            "news_count_1h": np.random.default_rng(2).integers(0, 5, n).astype(float),
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+                "sentiment_news_score": np.random.default_rng(0).uniform(-1, 1, n),
+                "sentiment_reddit_score": np.random.default_rng(1).uniform(-1, 1, n),
+                "news_count_1h": np.random.default_rng(2).integers(0, 5, n).astype(float),
+            }
+        )
         out = fe.engineer_features(df)
         for col in (
             "sentiment_news_z_score_24h",
@@ -320,15 +321,52 @@ class TestFullPipelineIntegration:
     def test_pipeline_without_sentiment_works(self):
         fe = FeatureEngineer()
         n = 200
-        df = pd.DataFrame({
-            "series": ["BTC/USDT"] * n,
-            "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
-            "open_price": np.linspace(100, 200, n),
-            "high_price": np.linspace(101, 201, n),
-            "low_price": np.linspace(99, 199, n),
-            "close_price": np.linspace(100, 200, n),
-            "volume": np.ones(n) * 1000,
-        })
+        df = pd.DataFrame(
+            {
+                "series": ["BTC/USDT"] * n,
+                "date": pd.date_range("2024-01-01", periods=n, freq="h", tz=UTC),
+                "open_price": np.linspace(100, 200, n),
+                "high_price": np.linspace(101, 201, n),
+                "low_price": np.linspace(99, 199, n),
+                "close_price": np.linspace(100, 200, n),
+                "volume": np.ones(n) * 1000,
+            }
+        )
         out = fe.engineer_features(df)
         assert not any(c.startswith("sentiment_") for c in out.columns)
         assert not any(c.startswith("news_count_") for c in out.columns)
+
+
+# ───────────────────────────────────────────────────────────────
+# Look-ahead
+# ───────────────────────────────────────────────────────────────
+
+
+class TestLookAhead:
+    def _sent_frame(self, n: int) -> pd.DataFrame:
+        rng = np.random.default_rng(13)
+        df = _skeleton(n_hours=n)
+        for src in ("news", "lunarcrush"):
+            df[f"sentiment_{src}_score"] = rng.uniform(-1.0, 1.0, n)
+        df["news_count_1h"] = rng.integers(0, 10, n).astype(float)
+        return df
+
+    def test_value_stable_when_future_appended(self):
+        fe = FeatureEngineer()
+        n, cut = 24 * 20, 24 * 12
+        full = fe.create_sentiment_features(self._sent_frame(n))
+        partial = fe.create_sentiment_features(self._sent_frame(n).iloc[: cut + 1].copy())
+
+        rolling_cols = [
+            c
+            for c in full.columns
+            if c.startswith(("sentiment_", "news_")) and ("_z_score_" in c or "_velocity_" in c)
+        ]
+        assert rolling_cols, "не нашли ни одной rolling-колонки — тест потерял смысл"
+        for c in rolling_cols:
+            assert np.isclose(
+                float(full[c].iloc[cut]),
+                float(partial[c].iloc[cut]),
+                atol=1e-9,
+                equal_nan=True,
+            ), c

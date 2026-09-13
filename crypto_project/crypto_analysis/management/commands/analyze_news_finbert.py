@@ -8,6 +8,7 @@ Usage:
     python manage.py analyze_news_finbert --days 90
     python manage.py analyze_news_finbert --days 7 --dry-run
 """
+
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
@@ -21,11 +22,14 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
-            "--days", type=int, default=None,
+            "--days",
+            type=int,
+            default=None,
             help="Анализировать заголовки за последние N дней (по умолчанию — все)",
         )
         parser.add_argument(
-            "--dry-run", action="store_true",
+            "--dry-run",
+            action="store_true",
             help="Не писать в БД, только посчитать",
         )
 
@@ -41,8 +45,9 @@ class Command(BaseCommand):
             self.stderr.write(self.style.ERROR(str(exc)))
             return
 
-        self.stdout.write(self.style.SUCCESS(
-            f"Заголовков: {result['headlines']}, записей: {result['written']}, "
-            f"символов: {result['symbols']}"
-            + (" (dry-run)" if options["dry_run"] else "")
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Заголовков: {result['headlines']}, записей: {result['written']}, "
+                f"символов: {result['symbols']}" + (" (dry-run)" if options["dry_run"] else "")
+            )
+        )

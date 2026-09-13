@@ -8,28 +8,20 @@ funding > 3× нормы (crowded position перед squeeze). На крупн�
 и врезка в live_monitor._evaluate_signal (skip при setup) — слой 6.0. Активация —
 ENABLE_ADVERSARIAL_DETECTION.
 """
+
 from __future__ import annotations
 
 import logging
 import math
-import os
+
+from crypto_analysis.trading.strategy_config import env_float
 
 logger = logging.getLogger(__name__)
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-VOL_SPIKE_MULT = _env_float("PD_VOL_SPIKE_MULT", 10.0)
-FUNDING_SPIKE_MULT = _env_float("PD_FUNDING_SPIKE_MULT", 3.0)
-MARKET_CAP_THRESHOLD_USD = _env_float("PD_MARKET_CAP_THRESHOLD_USD", 50_000_000.0)
+VOL_SPIKE_MULT = env_float("PD_VOL_SPIKE_MULT", 10.0)
+FUNDING_SPIKE_MULT = env_float("PD_FUNDING_SPIKE_MULT", 3.0)
+MARKET_CAP_THRESHOLD_USD = env_float("PD_MARKET_CAP_THRESHOLD_USD", 50_000_000.0)
 
 
 def volume_ratio(current_vol: float, baseline_vol: float) -> float:
@@ -51,8 +43,11 @@ def funding_ratio(current_funding: float, baseline_funding: float) -> float:
 
 
 def is_pump_dump_setup(
-    vol_ratio: float, funding_ratio_: float, market_cap_usd: float | None,
-    vol_mult: float = VOL_SPIKE_MULT, funding_mult: float = FUNDING_SPIKE_MULT,
+    vol_ratio: float,
+    funding_ratio_: float,
+    market_cap_usd: float | None,
+    vol_mult: float = VOL_SPIKE_MULT,
+    funding_mult: float = FUNDING_SPIKE_MULT,
     cap_threshold: float = MARKET_CAP_THRESHOLD_USD,
 ) -> bool:
     """True, если low-cap пара + всплеск объёма > vol_mult И funding > funding_mult.

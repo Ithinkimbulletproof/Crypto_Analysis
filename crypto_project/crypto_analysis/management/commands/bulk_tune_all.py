@@ -13,23 +13,24 @@ Django management command: bulk_tune_all
 Резюм по ТОТАЛУ триалов студии (pruned/fail в зачёт): warmup=50, полный=110,
 инкрементально докручивает. Прогрев после 50 — глушится (не залипает).
 """
-import os
+
 import logging
-from django.core.management.base import BaseCommand
-from django.conf import settings
+import os
 
 import numpy as np
+from django.conf import settings
+from django.core.management.base import BaseCommand
 
+from crypto_analysis.management.commands._console import reconfigure_stdio
 from crypto_analysis.ml_models.hyperparams_tuner import (
-    load_and_preprocess_data_by_currency,
+    EARLY_STOP_PATIENCE,
     get_best_params,
     get_param_grid,
+    load_and_preprocess_data_by_currency,
     studies_complete,
-    EARLY_STOP_PATIENCE,
 )
 from crypto_analysis.ml_models.train_models import train_all_models
-
-logger = logging.getLogger("bulk_tuner")
+from crypto_analysis.symbols import to_underscore
 
 
 def _prepare_xy(data: dict, currency: str, horizon: str):
@@ -44,7 +45,11 @@ def _prepare_xy(data: dict, currency: str, horizon: str):
         raise ValueError("Нет unified-данных для подготовки X/y")
 
     _df_enhanced, X_all, y_all = train_all_models(
-        df_unified, df_processed, currency, horizon, prepare_only=True,
+        df_unified,
+        df_processed,
+        currency,
+        horizon,
+        prepare_only=True,
     )
     X_num = X_all.select_dtypes(include=[np.number]).copy()
     X_num = X_num.replace([np.inf, -np.inf], np.nan).fillna(0.0)
@@ -60,39 +65,39 @@ class Command(BaseCommand):
             type=str,
             default="",
             help="Пары через запятую. По умолчанию — SIGNAL_PAIRS (обучаемые/"
-                 "торгуемые, BTC/ETH/SOL). Явный охват: --pairs BTC/USDT,ETH/USDT "
-                 "(пачка, альты, или все 21 для расширения post-6.0).",
+            "торгуемые, BTC/ETH/SOL). Явный охват: --pairs BTC/USDT,ETH/USDT "
+            "(пачка, альты, или все 21 для расширения post-6.0).",
         )
         parser.add_argument(
             "--warmup",
             action="store_true",
             help="Прогрев: цель 50 триалов ВСЕГО на студию (с прунами в зачёт), "
-                 "потом глушится. Дальше полный добивает до 110.",
+            "потом глушится. Дальше полный добивает до 110.",
         )
         parser.add_argument(
             "--trials",
             type=int,
             default=110,
             help="Целевое ЧИСЛО ТРИАЛОВ ВСЕГО на студию (default 110; warmup=50). "
-                 "Инкрементально: докручивает студию до этого числа (pruned/fail "
-                 "идут в зачёт). 50 warmup + 60 = 110. Меньше — через --trials.",
+            "Инкрементально: докручивает студию до этого числа (pruned/fail "
+            "идут в зачёт). 50 warmup + 60 = 110. Меньше — через --trials.",
         )
         parser.add_argument(
             "--models",
             type=str,
             default="xgb,lgb,catboost,logreg,lstm",
             help="Модели через запятую (default: ВСЕ 5 — xgb,lgb,catboost,logreg,lstm). "
-                 "База без флагов тюнит полный ансамбль; сузить можно явным --models.",
+            "База без флагов тюнит полный ансамбль; сузить можно явным --models.",
         )
         parser.add_argument(
             "--horizons",
             type=str,
             default="4h,24h,7d",
             help="Горизонты через запятую (default: 4h,24h,7d — все горизонты). "
-                 "Дефолт включает 7d, поэтому базовая команда без флагов "
-                 "покрывает полный набор; флаг указывать не нужно. NB: если всё же "
-                 "передаёте вручную в PowerShell — берите в кавычки "
-                 "(--horizons \"4h,24h,7d\"), иначе 7d парсится как decimal 7.",
+            "Дефолт включает 7d, поэтому базовая команда без флагов "
+            "покрывает полный набор; флаг указывать не нужно. NB: если всё же "
+            "передаёте вручную в PowerShell — берите в кавычки "
+            '(--horizons "4h,24h,7d"), иначе 7d парсится как decimal 7.',
         )
         parser.add_argument(
             "--skip-audit",
@@ -109,22 +114,22 @@ class Command(BaseCommand):
             type=int,
             default=EARLY_STOP_PATIENCE,
             help="Early-stop: остановить студию после N триалов без улучшения "
-                 "лучшего результата и перейти к следующей модели (экономия на "
-                 "вышедших на плато). Резюм-безопасно. 0 = выключить early-stop.",
+            "лучшего результата и перейти к следующей модели (экономия на "
+            "вышедших на плато). Резюм-безопасно. 0 = выключить early-stop.",
         )
         parser.add_argument(
             "--use-cache",
             action="store_true",
             help="Использовать кэш best_params JSON (пропустить Optuna, если кэш "
-                 "есть). ПО УМОЛЧАНИЮ база = полный перебор (кэш игнорируется), "
-                 "т.к. устаревший кэш давал no-op. Optuna SQLite-студия всё равно "
-                 "резюмируется (load_if_exists).",
+            "есть). ПО УМОЛЧАНИЮ база = полный перебор (кэш игнорируется), "
+            "т.к. устаревший кэш давал no-op. Optuna SQLite-студия всё равно "
+            "резюмируется (load_if_exists).",
         )
         parser.add_argument(
             "--force-retune",
             action="store_true",
             help="Deprecated: перебор с нуля теперь ДЕФОЛТ. Оставлен для "
-                 "совместимости (= базовому поведению).",
+            "совместимости (= базовому поведению).",
         )
         parser.add_argument(
             "--dry-run",
@@ -136,12 +141,7 @@ class Command(BaseCommand):
         # Windows-консоль (cp1251) падает на emoji в INFO-логах FeatureEngineer
         # → logging печатает полный stacktrace на каждую строку. Переводим
         # потоки в UTF-8, чтобы многочасовой bulk-tune не утонул в спаме.
-        import sys
-        for _stream in (sys.stdout, sys.stderr):
-            try:
-                _stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
-            except Exception:
-                pass
+        reconfigure_stdio()
         # Настройка логирования для Optuna
         logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -152,8 +152,7 @@ class Command(BaseCommand):
             # Дефолт = SIGNAL_PAIRS (реально обучаются/торгуются — BTC/ETH/SOL).
             # Остальные CRYPTOPAIRS (21) лишь копят данные до расширения post-6.0;
             # тюнить их сейчас = впустую. Явный охват (пачки/альты) — через --pairs.
-            pairs = list(getattr(settings, "SIGNAL_PAIRS",
-                                 ["BTC/USDT", "ETH/USDT", "SOL/USDT"]))
+            pairs = list(getattr(settings, "SIGNAL_PAIRS", ["BTC/USDT", "ETH/USDT", "SOL/USDT"]))
 
         models = [m.strip() for m in options["models"].split(",")]
         horizons = [h.strip() for h in options["horizons"].split(",")]
@@ -172,31 +171,38 @@ class Command(BaseCommand):
 
         # --dry-run: показать очередь и выйти (без данных, без gate)
         if options["dry_run"]:
-            self.stdout.write(self.style.SUCCESS(
-                f"DRY-RUN: {len(queue)} studies (pairs={len(pairs)} × "
-                f"horizons={len(horizons)} × models={len(models)}), "
-                f"trials/study={n_trials}, folds={n_splits}"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"DRY-RUN: {len(queue)} studies (pairs={len(pairs)} × "
+                    f"horizons={len(horizons)} × models={len(models)}), "
+                    f"trials/study={n_trials}, folds={n_splits}"
+                )
+            )
             for p, h, m in queue:
                 self.stdout.write(f"  {p} | {h} | {m}")
             return
 
         if not options.get("skip_audit"):
             from crypto_analysis.management.commands.audit_feature_coverage import run_audit
+
             self.stdout.write("Pre-gate 1/2: audit_feature_coverage...")
             audit = run_audit()
             if audit["status"] == "CRITICAL":
-                self.stderr.write(self.style.ERROR(
-                    "CRITICAL: feature-coverage audit не пройден — bulk-tune отменён.\n"
-                    f"  missing_engineering: {audit['missing_engineering']}\n"
-                    f"  missing_transformer: {audit['missing_transformer']}\n"
-                    f"  schema_drift: {audit['schema_drift']}\n"
-                    "Исправьте разрывы или запустите с --skip-audit (на свой риск)."
-                ))
+                self.stderr.write(
+                    self.style.ERROR(
+                        "CRITICAL: feature-coverage audit не пройден — bulk-tune отменён.\n"
+                        f"  missing_engineering: {audit['missing_engineering']}\n"
+                        f"  missing_transformer: {audit['missing_transformer']}\n"
+                        f"  schema_drift: {audit['schema_drift']}\n"
+                        "Исправьте разрывы или запустите с --skip-audit (на свой риск)."
+                    )
+                )
                 raise SystemExit(2)
-            self.stdout.write(self.style.SUCCESS(
-                f"Pre-gate 1/2 OK ({audit['status']}): {audit['mandatory_count']} mandatory-фич покрыты."
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Pre-gate 1/2 OK ({audit['status']}): {audit['mandatory_count']} mandatory-фич покрыты."
+                )
+            )
 
             # Pre-tune gate (Фаза 3.6): Feature Freeze snapshot. Drift схемы фич
             # без bump версии → отказ (накопленные trials стали бы невалидны).
@@ -205,19 +211,24 @@ class Command(BaseCommand):
                 FeatureFreezeError,
                 assert_feature_freeze,
             )
+
             self.stdout.write(f"Pre-gate 2/2: feature_freeze (v{FEATURE_FREEZE_VERSION})...")
             try:
                 assert_feature_freeze()
             except FeatureFreezeError as exc:
                 self.stderr.write(self.style.ERROR(f"FEATURE FREEZE: {exc}"))
-                raise SystemExit(3)
-            self.stdout.write(self.style.SUCCESS("Pre-gate 2/2 OK: схема фич совпадает со snapshot."))
+                raise SystemExit(3) from exc
+            self.stdout.write(
+                self.style.SUCCESS("Pre-gate 2/2 OK: схема фич совпадает со snapshot.")
+            )
 
-        self.stdout.write(self.style.SUCCESS(
-            f"Запуск bulk_tune_all. Пары: {len(pairs)}, Модели: {models}, "
-            f"Горизонты: {horizons}, Trials: {n_trials}, Folds: {n_splits} "
-            f"(warmup={options['warmup']}, shallow={options['shallow']})"
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Запуск bulk_tune_all. Пары: {len(pairs)}, Модели: {models}, "
+                f"Горизонты: {horizons}, Trials: {n_trials}, Folds: {n_splits} "
+                f"(warmup={options['warmup']}, shallow={options['shallow']})"
+            )
+        )
 
         # Создаём директорию для SQLite БД если её нет
         os.makedirs("hyperparams", exist_ok=True)
@@ -226,24 +237,26 @@ class Command(BaseCommand):
         # Грузим ровно запрошенный батч пар (а не жёстко SIGNAL_PAIRS), чтобы
         # тюнить любую пару из общего универсума пачками.
         data_by_currency = load_and_preprocess_data_by_currency(pairs=pairs)
-        
+
         for pair in pairs:
-            safe_pair = pair.replace("/", "_")
+            safe_pair = to_underscore(pair)
             if pair not in data_by_currency and safe_pair not in data_by_currency:
                 self.stdout.write(self.style.WARNING(f"Нет данных для {pair}, пропускаем"))
                 continue
-                
+
             currency_key = pair if pair in data_by_currency else safe_pair
             data = data_by_currency[currency_key]
-            
+
             for horizon in horizons:
                 # Ранний пропуск: если все запрошенные модели пары×горизонта уже
                 # добиты до n_trials, тюнить нечего — не гоняем дорогой FE (~100с).
                 if studies_complete(pair, horizon, models, n_trials, patience):
-                    self.stdout.write(self.style.WARNING(
-                        f"⏭️  {pair} | {horizon}: все {len(models)} студий готовы "
-                        f"(≥ {n_trials} триалов или плато) — пропуск данных и тюнинга."
-                    ))
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"⏭️  {pair} | {horizon}: все {len(models)} студий готовы "
+                            f"(≥ {n_trials} триалов или плато) — пропуск данных и тюнинга."
+                        )
+                    )
                     continue
 
                 self.stdout.write(f"\n--- Подготовка {pair} | {horizon} ---")
@@ -255,10 +268,10 @@ class Command(BaseCommand):
                     continue
 
                 for model_type in models:
-                    self.stdout.write(self.style.SUCCESS(
-                        f"\n>>> Тюнинг {model_type} | {pair} | {horizon} <<<"
-                    ))
-                    
+                    self.stdout.write(
+                        self.style.SUCCESS(f"\n>>> Тюнинг {model_type} | {pair} | {horizon} <<<")
+                    )
+
                     try:
                         get_best_params(
                             X_train=X_train,
@@ -278,4 +291,6 @@ class Command(BaseCommand):
                         self.stdout.write(self.style.ERROR(f"Ошибка тюнинга {model_type}: {e}"))
 
         self.stdout.write(self.style.SUCCESS("\n✅ Bulk tune завершён!"))
-        self.stdout.write("Для просмотра результатов выполните: optuna-dashboard sqlite:///hyperparams/optuna_studies.db")
+        self.stdout.write(
+            "Для просмотра результатов выполните: optuna-dashboard sqlite:///hyperparams/optuna_studies.db"
+        )

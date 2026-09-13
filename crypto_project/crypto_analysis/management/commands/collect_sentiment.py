@@ -9,33 +9,21 @@ Django management command: collect_sentiment
     python manage.py collect_sentiment
     python manage.py collect_sentiment --loop --interval 30
 """
-import signal
-import sys
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.sentiment_collector import (
-    collect_sentiment_snapshot,
-    collect_sentiment_loop,
     backfill_fear_greed,
+    collect_sentiment_loop,
+    collect_sentiment_snapshot,
 )
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "Сбор sentiment данных (Fear&Greed, CoinGecko trending)"
 
     def add_arguments(self, parser):
-        parser.add_argument(
-            "--loop",
-            action="store_true",
-            help="Работать в бесконечном цикле",
-        )
-        parser.add_argument(
-            "--interval",
-            type=int,
-            default=30,
-            help="Интервал в минутах (default: 30)",
-        )
+        self.add_loop_argument(parser, help="Работать в бесконечном цикле")
+        self.add_interval_argument(parser, default=30, help="Интервал в минутах (default: 30)")
         parser.add_argument(
             "--backfill-only",
             action="store_true",
@@ -43,12 +31,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        def _shutdown(signum, frame):
-            self.stdout.write(self.style.WARNING("\nОстановка..."))
-            sys.exit(0)
-
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        self.install_shutdown("\nОстановка...", exit_process=True)
 
         if options["backfill_only"]:
             self.stdout.write("Backfill Fear&Greed данных...")
@@ -57,9 +40,11 @@ class Command(BaseCommand):
             return
 
         if options["loop"]:
-            self.stdout.write(self.style.SUCCESS(
-                f"Запуск sentiment коллектора (loop, каждые {options['interval']} мин)"
-            ))
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Запуск sentiment коллектора (loop, каждые {options['interval']} мин)"
+                )
+            )
             collect_sentiment_loop(interval_min=options["interval"])
         else:
             self.stdout.write("Одноразовый сбор sentiment данных...")

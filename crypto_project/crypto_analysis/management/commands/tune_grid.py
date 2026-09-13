@@ -8,6 +8,7 @@
     manage.py tune_grid --currency BTC_USDT --trials 60 --folds 4
     manage.py tune_grid --currency ETH_USDT --storage sqlite:///grid_tuning/eth.db
 """
+
 import json
 import logging
 import os
@@ -16,10 +17,12 @@ import numpy as np
 import pandas as pd
 from django.core.management.base import BaseCommand
 
-from crypto_analysis.trading.strategy_config import DATA_DIR
 from crypto_analysis.trading.grid_tuner import (
-    tune_grid, build_hmm_state_series, build_adx_series,
+    build_adx_series,
+    build_hmm_state_series,
+    tune_grid,
 )
+from crypto_analysis.trading.strategy_config import DATA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -28,20 +31,34 @@ class Command(BaseCommand):
     help = "Тюнинг параметров грид-стратегии (отдельный Optuna-стади, без зависимости от моделей)."
 
     def add_arguments(self, parser):
-        parser.add_argument("--currency", type=str, default="BTC_USDT",
-                            help="Пара (e.g. BTC_USDT)")
+        parser.add_argument("--currency", type=str, default="BTC_USDT", help="Пара (e.g. BTC_USDT)")
         parser.add_argument("--trials", type=int, default=40)
         parser.add_argument("--folds", type=int, default=4)
-        parser.add_argument("--min-train", type=int, default=2000,
-                            help="min_train_size для PurgedWalkForwardSplit")
-        parser.add_argument("--purge", type=int, default=24, help="purge_bars (≈ горизонт удержания)")
+        parser.add_argument(
+            "--min-train", type=int, default=2000, help="min_train_size для PurgedWalkForwardSplit"
+        )
+        parser.add_argument(
+            "--purge", type=int, default=24, help="purge_bars (≈ горизонт удержания)"
+        )
         parser.add_argument("--blocks", type=int, default=8, help="число блоков для PBO (чётное)")
-        parser.add_argument("--storage", type=str, default=None,
-                            help="Optuna storage URL (sqlite:///...) для резюмируемости")
-        parser.add_argument("--out", type=str, default=None,
-                            help="Куда сохранить best_params JSON (по умолчанию grid_tuning/)")
-        parser.add_argument("--slippage-bps", type=float, default=0.0,
-                            help="проскальзывание на сторону в bps (round-trip = 2×)")
+        parser.add_argument(
+            "--storage",
+            type=str,
+            default=None,
+            help="Optuna storage URL (sqlite:///...) для резюмируемости",
+        )
+        parser.add_argument(
+            "--out",
+            type=str,
+            default=None,
+            help="Куда сохранить best_params JSON (по умолчанию grid_tuning/)",
+        )
+        parser.add_argument(
+            "--slippage-bps",
+            type=float,
+            default=0.0,
+            help="проскальзывание на сторону в bps (round-trip = 2×)",
+        )
 
     def handle(self, *args, **opts):
         currency = opts["currency"]
@@ -61,18 +78,29 @@ class Command(BaseCommand):
             logger.error("❌ В данных нет колонок %s", need - set(history.columns))
             return
 
-        logger.info("🎯 Тюнинг грида %s: %d баров, trials=%d, folds=%d",
-                    currency, len(history), opts["trials"], opts["folds"])
+        logger.info(
+            "🎯 Тюнинг грида %s: %d баров, trials=%d, folds=%d",
+            currency,
+            len(history),
+            opts["trials"],
+            opts["folds"],
+        )
 
         signals_df = build_hmm_state_series(history, currency)
         adx_series = build_adx_series(history)
 
         try:
             result = tune_grid(
-                history, signals_df, adx_series, currency,
-                n_trials=opts["trials"], n_folds=opts["folds"],
-                purge_bars=opts["purge"], min_train_size=opts["min_train"],
-                n_blocks=opts["blocks"], storage=opts["storage"],
+                history,
+                signals_df,
+                adx_series,
+                currency,
+                n_trials=opts["trials"],
+                n_folds=opts["folds"],
+                purge_bars=opts["purge"],
+                min_train_size=opts["min_train"],
+                n_blocks=opts["blocks"],
+                storage=opts["storage"],
                 slippage_frac=opts["slippage_bps"] / 1e4,
                 study_name=f"grid_{currency}",
             )

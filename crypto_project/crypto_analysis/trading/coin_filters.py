@@ -1,10 +1,31 @@
+"""
+Индивидуальные фильтры входа по монетам.
+
+ВАЖНО про происхождение чисел: таблица COIN_FILTER_OVERRIDES — результат
+ручной подгонки под историю четырёх пар, зафиксированный в исходнике. Это
+осознанный оверфит на прошлом (BTC/ETH разрешены только в SHORT), а не
+выведенная закономерность; пересматривать её нужно вместе с гиперпараметрами
+после каждого значимого переобучения. Вынос таблицы в hyperparams/ как данных
+— отдельная задача.
+
+Логгера в модуле нет намеренно: check_coin_signal_filter возвращает причину
+отказа строкой, а пишет её вызывающий код (там есть контекст пары и цикла).
+"""
+
 from __future__ import annotations
 
+import logging
 from copy import deepcopy
 from typing import Any
 
+from crypto_analysis.trading.strategy_config import HORIZONS
+
+logger = logging.getLogger(__name__)
 
 CoinFilters = dict[str, dict[str, dict[str, Any]]]
+
+# Горизонт, под который подобраны оверрайды ниже (ключи внутри таблицы).
+DEFAULT_FILTER_HORIZON = "24h"
 
 
 # Индивидуальные фильтры по монетам/горизонтам.
@@ -48,12 +69,23 @@ COIN_FILTER_OVERRIDES: CoinFilters = {
 }
 
 
-def build_backtest_filters(currencies: list[str]) -> CoinFilters:
-    filters: CoinFilters = {cur: {"24h": {}} for cur in currencies}
-    for cur, horizons in COIN_FILTER_OVERRIDES.items():
+def build_backtest_filters(
+    currencies: list[str],
+    horizons: list[str] | None = None,
+) -> CoinFilters:
+    """Собрать фильтры {валюта: {горизонт: правила}} для набора валют.
+
+    horizons — какие горизонты подготовить (по умолчанию HORIZONS из
+    strategy_config). Для горизонтов, которых нет в COIN_FILTER_OVERRIDES,
+    остаются пустые правила: подобраны оверрайды только под
+    DEFAULT_FILTER_HORIZON.
+    """
+    wanted = list(horizons or HORIZONS) or [DEFAULT_FILTER_HORIZON]
+    filters: CoinFilters = {cur: {h: {} for h in wanted} for cur in currencies}
+    for cur, cur_horizons in COIN_FILTER_OVERRIDES.items():
         if cur not in filters:
-            filters[cur] = {}
-        for horizon, cfg in horizons.items():
+            filters[cur] = {h: {} for h in wanted}
+        for horizon, cfg in cur_horizons.items():
             filters[cur][horizon] = deepcopy(cfg)
     return filters
 
@@ -93,4 +125,3 @@ def check_coin_signal_filter(
             return False, f"ADX >= {max_adx}"
 
     return True, ""
-

@@ -12,32 +12,38 @@ free-tier всё равно daily granularity).
     python manage.py collect_cg_volume --backfill          # только backfill 90д
     python manage.py collect_cg_volume --backfill --days 90
 """
-import signal
-import sys
-import time
-
-from django.core.management.base import BaseCommand
 
 from crypto_analysis.fetching.coingecko_volume_collector import (
     backfill_history,
     collect_live_snapshot,
 )
+from crypto_analysis.management.commands._collector_base import CollectorCommand
 
 
-class Command(BaseCommand):
+class Command(CollectorCommand):
     help = "CoinGecko adjusted-volume collector (wash-volume filter)"
 
     def add_arguments(self, parser):
-        parser.add_argument("--loop", action="store_true",
-                            help="Запустить бесконечный цикл с интервалом")
-        parser.add_argument("--interval-hours", type=int, default=6,
-                            help="Пауза между snapshot-циклами в часах (default=6)")
-        parser.add_argument("--backfill", action="store_true",
-                            help="Выполнить backfill истории (и выйти, если без --loop)")
-        parser.add_argument("--days", type=int, default=90,
-                            help="Сколько дней backfill (free-tier max ≈ 90)")
-        parser.add_argument("--no-backfill", action="store_true",
-                            help="В режиме --loop не выполнять backfill на старте")
+        self.add_loop_argument(parser, help="Запустить бесконечный цикл с интервалом")
+        self.add_interval_argument(
+            parser,
+            flag="--interval-hours",
+            default=6,
+            help="Пауза между snapshot-циклами в часах (default=6)",
+        )
+        parser.add_argument(
+            "--backfill",
+            action="store_true",
+            help="Выполнить backfill истории (и выйти, если без --loop)",
+        )
+        parser.add_argument(
+            "--days", type=int, default=90, help="Сколько дней backfill (free-tier max ≈ 90)"
+        )
+        parser.add_argument(
+            "--no-backfill",
+            action="store_true",
+            help="В режиме --loop не выполнять backfill на старте",
+        )
 
     def handle(self, *args, **options):
         loop = options["loop"]
@@ -46,40 +52,36 @@ class Command(BaseCommand):
         backfill_days = options["days"]
         skip_backfill = options["no_backfill"]
 
-        running = True
+        # Обработчик сигнала только гасит флаг, без sys.exit: SystemExit из
+        # обработчика прилетал в произвольную точку — в том числе посреди
+        # bulk_create.
+        flag = self.install_shutdown("\nОстановка CoinGecko collector…")
 
-        def _shutdown(signum, frame):
-            nonlocal running
-            self.stdout.write(self.style.WARNING("\nОстановка CoinGecko collector…"))
-            running = False
-            sys.exit(0)
+        self.announce_loop(
+            "CoinGecko volume",
+            loop=loop,
+            interval_hours=interval_hours,
+            backfill=do_backfill or (loop and not skip_backfill),
+        )
 
-        signal.signal(signal.SIGINT, _shutdown)
-        signal.signal(signal.SIGTERM, _shutdown)
+        def _backfill():
+            n = backfill_history(days=backfill_days)
+            self.stdout.write(f"Backfill created {n} rows")
 
-        self.stdout.write(self.style.SUCCESS(
-            f"CoinGecko volume: loop={loop} interval={interval_hours}h "
-            f"backfill={do_backfill or (loop and not skip_backfill)}"
-        ))
+        def _snapshot():
+            n = collect_live_snapshot()
+            self.stdout.write(f"Live snapshot: wrote {n} rows")
 
         if do_backfill or (loop and not skip_backfill):
-            try:
-                n = backfill_history(days=backfill_days)
-                self.stdout.write(f"Backfill created {n} rows")
-            except Exception as e:
-                self.stderr.write(self.style.ERROR(f"Backfill error: {e}"))
+            self.run_warmup(_backfill)
             if do_backfill and not loop:
                 return
 
-        while running:
-            try:
-                n = collect_live_snapshot()
-                self.stdout.write(f"Live snapshot: wrote {n} rows")
-            except Exception as e:
-                self.stderr.write(self.style.ERROR(f"Snapshot cycle error: {e}"))
-
-            if not loop:
-                break
-
-            self.stdout.write(f"Next cycle in {interval_hours}h")
-            time.sleep(interval_hours * 3600)
+        self.run_periodic(
+            _snapshot,
+            flag=flag,
+            loop=loop,
+            interval_sec=interval_hours * 3600,
+            next_message=f"Next cycle in {interval_hours}h",
+            error_prefix="Snapshot cycle error",
+        )

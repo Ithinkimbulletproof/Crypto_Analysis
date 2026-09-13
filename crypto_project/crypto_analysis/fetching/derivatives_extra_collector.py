@@ -6,63 +6,69 @@
 
 Работает поверх уже собираемых Bybit OI / Funding / L/S ratio.
 """
+
 import logging
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime
 
-import requests
 from django.db import close_old_connections
 from django.db.models import Max
+
+from crypto_analysis.fetching import _http
+from crypto_analysis.fetching._db import bulk_save_with_fallback
+from crypto_analysis.symbols import to_exchange_symbol, to_slash, to_underscore
 
 logger = logging.getLogger("derivatives_extra_collector")
 
 BINANCE_FAPI_BASE = "https://fapi.binance.com"
+REQUEST_TIMEOUT = 15
 REQUEST_PAUSE_SEC = 0.15
 MAX_RETRIES = 3
-RETRY_BACKOFF = 2.0
+DEFAULT_RETRY_AFTER_SEC = 10  # если Binance не прислал Retry-After
 
 # Типичные уровни leverage на крипто-рынке для расчёта estimated liquidation levels.
-# Maintenance margin rate зависит от биржи и тира; используем Bybit-like approximation.
 LEVERAGE_LEVELS = [5, 10, 25, 50, 100]
-# Bybit Tier 1 maintenance margin rates (position value < 2M USDT).
+# Bybit Tier 1 maintenance margin rate (position value < 2M USDT) — одинаков для
+# всех уровней плеча в пределах тира, поэтому это одно число, а не таблица по
+# плечу (раньше словарь изображал тирную модель, где все значения совпадали,
+# а дефолт при промахе был в 10 раз больше любого из них).
 # Source: https://www.bybit.com/en/help-center/article/Maintenance-Margin-USDT-Contract
-MAINTENANCE_MARGIN_RATE = {
-    5: 0.005,
-    10: 0.005,
-    25: 0.005,
-    50: 0.005,
-    100: 0.005,
-}
+MAINTENANCE_MARGIN_RATE = 0.005
 
 
 def _symbol_bybit_to_binance(symbol: str) -> str:
-    """BTC/USDT → BTCUSDT, BTC_USDT → BTCUSDT."""
-    return symbol.replace("/", "").replace("_", "").upper()
+    """BTC/USDT → BTCUSDT, BTC_USDT → BTCUSDT.
+
+    Алиас общего :func:`crypto_analysis.symbols.to_exchange_symbol` — имя
+    оставлено, потому что читается по месту вызова.
+    """
+    return to_exchange_symbol(symbol)
+
+
+def _on_rate_limit(resp):
+    """429: Binance сам говорит, сколько ждать — уважаем Retry-After."""
+    wait = int(resp.headers.get("Retry-After", DEFAULT_RETRY_AFTER_SEC))
+    logger.warning("Binance rate limit, waiting %ds", wait)
+    time.sleep(wait)
+    return _http.RETRY
 
 
 def _binance_request(path: str, params: dict) -> dict | None:
-    url = f"{BINANCE_FAPI_BASE}{path}"
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            resp = requests.get(url, params=params, timeout=15)
-            if resp.status_code == 429:
-                wait = int(resp.headers.get("Retry-After", 10))
-                logger.warning("Binance rate limit, waiting %ds", wait)
-                time.sleep(wait)
-                continue
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            if attempt >= MAX_RETRIES:
-                logger.warning("Binance API %s failed after %d attempts: %s", path, MAX_RETRIES, e)
-                return None
-            time.sleep(RETRY_BACKOFF * attempt)
-    return None
+    return _http.get_json(
+        f"{BINANCE_FAPI_BASE}{path}",
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=MAX_RETRIES,
+        label="Binance fapi",
+        log=logger,
+        status_handlers={429: _on_rate_limit},
+    )
 
 
 # ─────────────────────────────────────────────────────
 # 1. Binance Taker Buy/Sell Volume
 # ─────────────────────────────────────────────────────
+
 
 def fetch_taker_buy_sell(pairs: list[str], period: str = "1h", limit: int = 500):
     """
@@ -77,9 +83,9 @@ def fetch_taker_buy_sell(pairs: list[str], period: str = "1h", limit: int = 500)
         bn_symbol = _symbol_bybit_to_binance(pair)
         close_old_connections()
 
-        last_ts = TakerBuySellData.objects.filter(
-            symbol=bn_symbol
-        ).aggregate(Max("timestamp"))["timestamp__max"]
+        last_ts = TakerBuySellData.objects.filter(symbol=bn_symbol).aggregate(Max("timestamp"))[
+            "timestamp__max"
+        ]
 
         params = {"symbol": bn_symbol, "period": period, "limit": limit}
         if last_ts:
@@ -92,21 +98,23 @@ def fetch_taker_buy_sell(pairs: list[str], period: str = "1h", limit: int = 500)
 
         objs = []
         for item in data:
-            ts = datetime.fromtimestamp(
-                int(item["timestamp"]) / 1000, tz=timezone.utc
+            ts = datetime.fromtimestamp(int(item["timestamp"]) / 1000, tz=UTC)
+            objs.append(
+                TakerBuySellData(
+                    symbol=bn_symbol,
+                    timestamp=ts,
+                    buy_sell_ratio=float(item.get("buySellRatio", 0)),
+                    buy_volume=float(item.get("buyVol", 0)),
+                    sell_volume=float(item.get("sellVol", 0)),
+                )
             )
-            objs.append(TakerBuySellData(
-                symbol=bn_symbol,
-                timestamp=ts,
-                buy_sell_ratio=float(item.get("buySellRatio", 0)),
-                buy_volume=float(item.get("buyVol", 0)),
-                sell_volume=float(item.get("sellVol", 0)),
-            ))
 
         if objs:
-            TakerBuySellData.objects.bulk_create(objs, ignore_conflicts=True)
-            total_saved += len(objs)
-            logger.info("TakerBuySell %s: +%d records", bn_symbol, len(objs))
+            saved = bulk_save_with_fallback(
+                TakerBuySellData, objs, log=logger, label=f"TakerBuySell {bn_symbol}"
+            )
+            total_saved += saved
+            logger.info("TakerBuySell %s: +%d records", bn_symbol, saved)
 
         time.sleep(REQUEST_PAUSE_SEC)
 
@@ -117,6 +125,7 @@ def fetch_taker_buy_sell(pairs: list[str], period: str = "1h", limit: int = 500)
 # ─────────────────────────────────────────────────────
 # 2. Estimated Liquidation Levels
 # ─────────────────────────────────────────────────────
+
 
 def _calc_liq_price_long(entry_price: float, leverage: int, mmr: float) -> float:
     """Estimated liquidation price для LONG: price * (1 - 1/leverage + mmr)."""
@@ -131,17 +140,17 @@ def _calc_liq_price_short(entry_price: float, leverage: int, mmr: float) -> floa
 def compute_estimated_liq_levels(pairs: list[str], prices: dict[str, float] | None = None):
     """
     Вычислить estimated liquidation levels для каждой пары.
-    
+
     Если prices не переданы, берём последнюю цену из MarketData.
     Уровни сохраняются в EstimatedLiquidationLevel.
     """
     from crypto_analysis.models import EstimatedLiquidationLevel, MarketData
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     objs = []
 
     for pair in pairs:
-        safe_pair = pair.replace("/", "_").upper()
+        safe_pair = to_underscore(pair).upper()
         bn_symbol = _symbol_bybit_to_binance(pair)
 
         if prices and bn_symbol in prices:
@@ -149,13 +158,13 @@ def compute_estimated_liq_levels(pairs: list[str], prices: dict[str, float] | No
         elif prices and safe_pair in prices:
             price = prices[safe_pair]
         else:
-            md = MarketData.objects.filter(
-                cryptocurrency=safe_pair
-            ).order_by("-date").first()
+            md = MarketData.objects.filter(cryptocurrency=safe_pair).order_by("-date").first()
             if not md:
-                md = MarketData.objects.filter(
-                    cryptocurrency=pair.replace("_", "/")
-                ).order_by("-date").first()
+                md = (
+                    MarketData.objects.filter(cryptocurrency=to_slash(pair))
+                    .order_by("-date")
+                    .first()
+                )
             if not md:
                 logger.debug("No price data for %s, skipping liq levels", pair)
                 continue
@@ -164,46 +173,46 @@ def compute_estimated_liq_levels(pairs: list[str], prices: dict[str, float] | No
         long_levels = {}
         short_levels = {}
         for lev in LEVERAGE_LEVELS:
-            mmr = MAINTENANCE_MARGIN_RATE.get(lev, 0.05)
-            long_levels[lev] = round(_calc_liq_price_long(price, lev, mmr), 8)
-            short_levels[lev] = round(_calc_liq_price_short(price, lev, mmr), 8)
+            long_levels[lev] = round(_calc_liq_price_long(price, lev, MAINTENANCE_MARGIN_RATE), 8)
+            short_levels[lev] = round(_calc_liq_price_short(price, lev, MAINTENANCE_MARGIN_RATE), 8)
 
-        nearest_long_pct = min(
-            abs(price - lp) / price * 100 for lp in long_levels.values()
+        nearest_long_pct = min(abs(price - lp) / price * 100 for lp in long_levels.values())
+        nearest_short_pct = min(abs(sp - price) / price * 100 for sp in short_levels.values())
+
+        objs.append(
+            EstimatedLiquidationLevel(
+                symbol=bn_symbol,
+                timestamp=now,
+                current_price=price,
+                long_liq_5x=long_levels[5],
+                long_liq_10x=long_levels[10],
+                long_liq_25x=long_levels[25],
+                long_liq_50x=long_levels[50],
+                long_liq_100x=long_levels[100],
+                short_liq_5x=short_levels[5],
+                short_liq_10x=short_levels[10],
+                short_liq_25x=short_levels[25],
+                short_liq_50x=short_levels[50],
+                short_liq_100x=short_levels[100],
+                nearest_long_cluster_pct=round(nearest_long_pct, 4),
+                nearest_short_cluster_pct=round(nearest_short_pct, 4),
+            )
         )
-        nearest_short_pct = min(
-            abs(sp - price) / price * 100 for sp in short_levels.values()
-        )
 
-        objs.append(EstimatedLiquidationLevel(
-            symbol=bn_symbol,
-            timestamp=now,
-            current_price=price,
-            long_liq_5x=long_levels[5],
-            long_liq_10x=long_levels[10],
-            long_liq_25x=long_levels[25],
-            long_liq_50x=long_levels[50],
-            long_liq_100x=long_levels[100],
-            short_liq_5x=short_levels[5],
-            short_liq_10x=short_levels[10],
-            short_liq_25x=short_levels[25],
-            short_liq_50x=short_levels[50],
-            short_liq_100x=short_levels[100],
-            nearest_long_cluster_pct=round(nearest_long_pct, 4),
-            nearest_short_cluster_pct=round(nearest_short_pct, 4),
-        ))
+    if not objs:
+        return 0
 
-    if objs:
-        close_old_connections()
-        EstimatedLiquidationLevel.objects.bulk_create(objs, ignore_conflicts=True)
-        logger.info("EstimatedLiqLevels: saved %d snapshots", len(objs))
-
-    return len(objs)
+    saved = bulk_save_with_fallback(
+        EstimatedLiquidationLevel, objs, log=logger, label="EstimatedLiqLevels"
+    )
+    logger.info("EstimatedLiqLevels: saved %d snapshots", saved)
+    return saved
 
 
 # ─────────────────────────────────────────────────────
 # 3. Unified collect
 # ─────────────────────────────────────────────────────
+
 
 def collect_all_extra_derivatives(pairs: list[str]):
     """Собрать все дополнительные деривативные данные за один вызов."""
@@ -214,6 +223,7 @@ def collect_all_extra_derivatives(pairs: list[str]):
 
     logger.info(
         "Extra derivatives done: taker=%d, liq_levels=%d",
-        saved_taker, saved_liq,
+        saved_taker,
+        saved_liq,
     )
     return {"taker_buy_sell": saved_taker, "liq_levels": saved_liq}
