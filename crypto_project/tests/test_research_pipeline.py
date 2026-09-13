@@ -235,11 +235,20 @@ class TestForwardFunding:
         assert isinstance(got, pd.Series), "возвращён numpy-массив — индекс потерян"
         assert list(got.index) == [17, 42]
 
-    def test_missing_file_gives_zeros(self, tmp_path, monkeypatch):
+    def test_missing_file_fails_loudly(self, tmp_path, monkeypatch):
+        """Отсутствие календаря — это отказ, а не нулевое фондирование.
+
+        Прежняя версия возвращала здесь нулевой ряд. На пустом каталоге это
+        давало правдоподобную таблицу, где строка funding равна нулю, —
+        неотличимую от честно нейтрализованной. А фондирование в закрывающем
+        прогоне составило 58% всех издержек, то есть молчаливое обнуление
+        переворачивало вывод исследования.
+        """
         monkeypatch.setattr(ev, "FUNDING", tmp_path / "нет.parquet")
         data = pd.DataFrame({"symbol": ["A"], "date": [pd.Timestamp("2024-01-01", tz="UTC")]})
-        got = ev.forward_funding(data)
-        assert (got == 0.0).all()
+
+        with pytest.raises(FileNotFoundError, match="fetch_funding"):
+            ev.forward_funding(data)
 
 
 class TestLegCosts:

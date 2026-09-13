@@ -135,7 +135,19 @@ def forward_funding(data: pd.DataFrame) -> pd.Series:
     величина.
     """
     if not FUNDING.exists():
-        return pd.Series(0.0, index=data.index)
+        # Раньше здесь стоял возврат нулевого ряда. Это тихо превращало
+        # отсутствие данных в утверждение «фондирование равно нулю» — то есть
+        # в САМУЮ КРУПНУЮ статью издержек, обнулённую без единого предупреждения.
+        # Прогон на пустом каталоге давал правдоподобную таблицу, в которой
+        # строка funding равнялась нулю с точностью до машинной погрешности,
+        # и отличить её от честно нейтрализованной было невозможно.
+        raise FileNotFoundError(
+            f"нет календаря фондирования: {FUNDING}. "
+            "Сначала соберите его: python -m research.scripts.fetch_funding "
+            "(ему нужен perp_calendar.parquet из check_shortability). "
+            "Молча считать фондирование нулевым нельзя: в закрывающем прогоне "
+            "оно составило 58% всех издержек"
+        )
 
     funding = pd.read_parquet(FUNDING)
     funding["date"] = pd.to_datetime(funding["date"], utc=True)
