@@ -57,14 +57,15 @@ def _direct_labels(df: pd.DataFrame) -> np.ndarray:
     close = df["close_price"].to_numpy(dtype=float)
     high = df["high_price"].to_numpy(dtype=float)
     low = df["low_price"].to_numpy(dtype=float)
+    open_ = df["open_price"].to_numpy(dtype=float)
     atr = compute_atr(high, low, close)
 
     labels = np.full(len(close), 1, dtype=int)
     for i in range(len(close)):
         if close[i] <= 0 or np.isnan(atr[i]) or atr[i] <= 0:
             continue
-        pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p)
-        pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p)
+        pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p, open_prices=open_)
+        pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p, open_prices=open_)
         if pnl_long > 0 and pnl_long >= pnl_short:
             labels[i] = 2
         elif pnl_short > 0 and pnl_short > pnl_long:
@@ -125,36 +126,37 @@ class TestSimulateTradeDegenerateInputs:
         close = np.full(n, 100.0)
         high = np.full(n, 101.0)
         low = np.full(n, 99.0)
-        return close, high, low
+        open_ = np.full(n, 100.0)
+        return close, high, low, open_
 
     @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
     def test_zero_atr(self, direction):
-        close, high, low = self._arrays()
+        close, high, low, open_ = self._arrays()
         atr = np.zeros(len(close))
         p = build_sim_params(HORIZON)
-        assert simulate_trade(0, direction, close, high, low, atr, p) == 0.0
+        assert simulate_trade(0, direction, close, high, low, atr, p, open_prices=open_) == 0.0
 
     @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
     def test_negative_atr(self, direction):
-        close, high, low = self._arrays()
+        close, high, low, open_ = self._arrays()
         atr = np.full(len(close), -1.0)
         p = build_sim_params(HORIZON)
-        assert simulate_trade(0, direction, close, high, low, atr, p) == 0.0
+        assert simulate_trade(0, direction, close, high, low, atr, p, open_prices=open_) == 0.0
 
     @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
     def test_nan_atr(self, direction):
-        close, high, low = self._arrays()
+        close, high, low, open_ = self._arrays()
         atr = np.full(len(close), np.nan)
         p = build_sim_params(HORIZON)
-        assert simulate_trade(0, direction, close, high, low, atr, p) == 0.0
+        assert simulate_trade(0, direction, close, high, low, atr, p, open_prices=open_) == 0.0
 
     @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
     def test_nonpositive_entry_price(self, direction):
-        close, high, low = self._arrays()
+        close, high, low, open_ = self._arrays()
         close[0] = 0.0
         atr = np.full(len(close), 1.0)
         p = build_sim_params(HORIZON)
-        assert simulate_trade(0, direction, close, high, low, atr, p) == 0.0
+        assert simulate_trade(0, direction, close, high, low, atr, p, open_prices=open_) == 0.0
 
 
 class TestSimulateTradeMechanics:
@@ -166,10 +168,16 @@ class TestSimulateTradeMechanics:
         low = np.full(n, 99.8)
         low[3] = 50.0  # глубокий пробой вниз — SL для LONG
         atr = np.full(n, 2.0)
+        # Открытие внутри диапазона: гэпа нет, стоп исполняется по своей цене,
+        # поэтому граница -(sl_max + комиссия) остаётся осмысленной.
+        open_ = np.full(n, 100.0)
 
-        pnl = simulate_trade(0, "LONG", close, high, low, atr, p)
+        pnl = simulate_trade(0, "LONG", close, high, low, atr, p, open_prices=open_)
         assert pnl < 0.0
-        assert pnl >= -(p.sl_max + p.fee_round_trip) - 1e-9
+        # Худший возможный исход без гэпа: полный SL + круг комиссий +
+        # фондирование за фактические 3 бара удержания.
+        funding = p.funding_rate * 3 / p.funding_interval_hours
+        assert pnl >= -(p.sl_max + p.fee_round_trip + funding) - 1e-9
 
     def test_tp_arms_trailing_instead_of_closing(self):
         """Достижение TP не закрывает сделку: прибыль растёт дальше.
@@ -190,8 +198,9 @@ class TestSimulateTradeMechanics:
         high[2:] = 100.0 * (1 + 5 * tp_pct)
         low[2:] = 100.0 * (1 + 4 * tp_pct)
         close[2:] = 100.0 * (1 + 4.5 * tp_pct)
+        open_ = close.copy()
 
-        pnl = simulate_trade(0, "LONG", close, high, low, atr, p)
+        pnl = simulate_trade(0, "LONG", close, high, low, atr, p, open_prices=open_)
         assert pnl > tp_pct - p.fee_round_trip, (
             "TP закрыл сделку вместо того, чтобы взвести трейлинг"
         )
@@ -204,8 +213,9 @@ class TestSimulateTradeMechanics:
         high = close + 0.05
         low = close - 0.05
         atr = np.full(n, 0.05)  # крошечный ATR → SL/TP зажаты в min
+        open_ = close.copy()
 
-        pnl = simulate_trade(0, "LONG", close, high, low, atr, p)
+        pnl = simulate_trade(0, "LONG", close, high, low, atr, p, open_prices=open_)
         assert np.isfinite(pnl)
 
     def test_short_mirrors_long_on_inverted_series(self):
@@ -216,8 +226,19 @@ class TestSimulateTradeMechanics:
         base = 100.0 + np.cumsum(rng.normal(0.15, 0.2, n))
         atr = np.full(n, 1.0)
 
-        long_pnl = simulate_trade(0, "LONG", base, base * 1.002, base * 0.998, atr, p)
+        long_pnl = simulate_trade(
+            0, "LONG", base, base * 1.002, base * 0.998, atr, p, open_prices=base
+        )
 
         mirrored = 2 * base[0] - base  # отражение относительно цены входа
-        short_pnl = simulate_trade(0, "SHORT", mirrored, mirrored * 1.002, mirrored * 0.998, atr, p)
+        short_pnl = simulate_trade(
+            0,
+            "SHORT",
+            mirrored,
+            mirrored * 1.002,
+            mirrored * 0.998,
+            atr,
+            p,
+            open_prices=mirrored,
+        )
         assert short_pnl == pytest.approx(long_pnl, abs=2e-3)

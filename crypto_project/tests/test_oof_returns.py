@@ -41,7 +41,9 @@ class TestSimulateTrade:
         low = _const(n, 100.0)
         low[1] = 89.0  # пробой SL на баре 1
         atr = _const(n, 5.0)
-        r = simulate_trade(0, "LONG", close, high, low, atr, P)
+        # Бар открылся на 100 — стоп задет тенью, гэпа нет, выход ровно по 90.
+        open_ = _const(n, 100.0)
+        r = simulate_trade(0, "LONG", close, high, low, atr, P, open_prices=open_)
         assert abs(r - (-0.10 - FEE)) < 1e-9
 
     def test_long_timeout_flat(self):
@@ -50,7 +52,7 @@ class TestSimulateTrade:
         high = _const(n, 100.0)
         low = _const(n, 100.0)
         atr = _const(n, 5.0)
-        r = simulate_trade(0, "LONG", close, high, low, atr, P)
+        r = simulate_trade(0, "LONG", close, high, low, atr, P, open_prices=close)
         assert abs(r - (-FEE)) < 1e-9  # выход по close=entry, минус комиссия
 
     def test_long_uptrend_positive(self):
@@ -59,7 +61,7 @@ class TestSimulateTrade:
         high = close + 0.5
         low = close - 0.5
         atr = _const(n, 5.0)
-        r = simulate_trade(0, "LONG", close, high, low, atr, P)
+        r = simulate_trade(0, "LONG", close, high, low, atr, P, open_prices=close)
         assert r > 0.05
 
     def test_short_downtrend_positive(self):
@@ -68,13 +70,20 @@ class TestSimulateTrade:
         high = close + 0.5
         low = close - 0.5
         atr = _const(n, 5.0)
-        r = simulate_trade(0, "SHORT", close, high, low, atr, P)
+        r = simulate_trade(0, "SHORT", close, high, low, atr, P, open_prices=close)
         assert r > 0.05
 
     def test_zero_atr_returns_zero(self):
         n = 12
         r = simulate_trade(
-            0, "LONG", _const(n, 100), _const(n, 100), _const(n, 100), _const(n, 0), P
+            0,
+            "LONG",
+            _const(n, 100),
+            _const(n, 100),
+            _const(n, 100),
+            _const(n, 0),
+            P,
+            open_prices=_const(n, 100),
         )
         assert r == 0.0
 
@@ -88,7 +97,7 @@ class TestSignalReturns:
         atr = _const(n, 5.0)
         preds = np.array([2, 1, 0, 1])  # LONG, NO_TRADE, SHORT, NO_TRADE
         positions = np.array([0, 1, 2, 3])
-        r = simulate_signal_returns(preds, close, high, low, atr, P, positions)
+        r = simulate_signal_returns(preds, close, high, low, atr, P, positions, open_prices=close)
         assert len(r) == 2  # только 2 сделки (NO_TRADE пропущены)
 
     def test_no_trades_empty(self):
@@ -101,6 +110,7 @@ class TestSignalReturns:
             _const(n, 5),
             P,
             np.array([0, 1, 2]),
+            open_prices=_const(n, 100),
         )
         assert len(r) == 0
 
@@ -131,7 +141,7 @@ class TestEconomicMetrics:
         high = close + 0.3
         low = close - 0.3
         preds = np.full(n, 2)  # всё LONG в аптренде
-        econ = oof_economic_metrics(preds, close, high, low, "24h")
+        econ = oof_economic_metrics(preds, close, high, low, "24h", open_prices=close)
         assert set(econ) == {"sharpe", "profit_factor", "deflated_sharpe", "n_trades"}
         assert econ["n_trades"] > 0
         assert econ["profit_factor"] > 1.0
@@ -139,6 +149,11 @@ class TestEconomicMetrics:
     def test_no_trades_graceful(self):
         n = 20
         econ = oof_economic_metrics(
-            np.full(n, 1), _const(n, 100), _const(n, 100), _const(n, 100), "24h"
+            np.full(n, 1),
+            _const(n, 100),
+            _const(n, 100),
+            _const(n, 100),
+            "24h",
+            open_prices=_const(n, 100),
         )
         assert econ["n_trades"] == 0

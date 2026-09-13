@@ -33,12 +33,15 @@ __all__ = [
 
 
 def oof_economic_metrics(
-    pred_classes, close, high, low, horizon: str, entry_positions=None
+    pred_classes, close, high, low, horizon: str, entry_positions=None, *, open_prices
 ) -> dict:
     """OOF-предсказания → {sharpe, profit_factor, deflated_sharpe(=PSR), n_trades}.
 
     deflated_sharpe здесь = PSR (P(SR>0)) — в авто-ретрейне нет Optuna-sweep, так
     что multiple-testing дефляции нет (полный DSR с trial-Sharpes — в bulk-tune).
+
+    ``open_prices`` обязателен: без цен открытия стоп в симуляции исполнялся бы
+    ровно по своей цене, то есть экономический гейт мерил бы завышенный PnL.
     """
     from crypto_analysis.ml_models.deflated_sharpe import (
         economic_summary,
@@ -48,7 +51,14 @@ def oof_economic_metrics(
     atr = compute_atr(high, low, close)
     p = build_sim_params(horizon)
     returns = simulate_signal_returns(
-        pred_classes, close, high, low, atr, p, entry_positions=entry_positions
+        pred_classes,
+        close,
+        high,
+        low,
+        atr,
+        p,
+        entry_positions=entry_positions,
+        open_prices=open_prices,
     )
     summary = economic_summary(returns)
     psr = (

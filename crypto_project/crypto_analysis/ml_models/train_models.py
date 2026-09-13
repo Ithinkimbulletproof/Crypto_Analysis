@@ -345,6 +345,9 @@ def build_path_aware_target(df_unified: pd.DataFrame, horizon: str) -> pd.DataFr
     close = out["close_price"].values
     high = out["high_price"].values
     low = out["low_price"].values
+    # Открытия нужны симуляции: стоп при гэпе исполняется по открытию бара,
+    # а не по своей цене (см. barrier_sim.stop_exit_price).
+    open_prices = out["open_price"].values
     n = len(close)
 
     atr = compute_atr(high, low, close)
@@ -398,8 +401,10 @@ def build_path_aware_target(df_unified: pd.DataFrame, horizon: str) -> pd.DataFr
             )
         else:
             trend_count += 1
-            pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p)
-            pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p)
+            pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p, open_prices=open_prices)
+            pnl_short = simulate_trade(
+                i, "SHORT", close, high, low, atr, p, open_prices=open_prices
+            )
             if pnl_long > 0 and pnl_long >= pnl_short:
                 targets[i] = 2  # LONG
             elif pnl_short > 0 and pnl_short > pnl_long:

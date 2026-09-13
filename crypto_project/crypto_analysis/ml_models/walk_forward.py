@@ -440,7 +440,9 @@ class WalkForwardTrainer:
         #     симуляцией (Sharpe/PF/PSR). F1 ≠ PnL; кормит экономический
         #     ValidationGate. Guarded — никогда не ломает WF.
         try:
-            price_cols = ("close_price", "high_price", "low_price")
+            # open_price здесь не роскошь: без него симуляция считала бы стоп
+            # исполненным ровно по своей цене, игнорируя гэпы.
+            price_cols = ("close_price", "high_price", "low_price", "open_price")
             if all(c in X_all.columns for c in price_cols):
                 from crypto_analysis.ml_models.oof_returns import oof_economic_metrics
 
@@ -452,6 +454,7 @@ class WalkForwardTrainer:
                     X_all["low_price"].values,
                     self.horizon,
                     entry_positions=valid_positions,
+                    open_prices=X_all["open_price"].values,
                 )
                 metrics.update(econ)
                 logger.info(

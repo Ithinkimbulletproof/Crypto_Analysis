@@ -16,6 +16,13 @@
 клип в ADAPTIVE_*_MIN/MAX. Достижение TP НЕ закрывает позицию, а взводит
 трейлинг (lock-уровень зависит от того, насколько далеко ушла цена);
 выход — по trailing-SL либо по таймауту ``max_holding`` баров.
+
+Исполнение стопа — с учётом ГЭПА. Стоп-маркет не исполняется по своей цене,
+если бар открылся уже за ней: ордер срабатывает на открытии и уходит по рынку.
+Поэтому цена выхода — ``min(open, sl)`` для LONG и ``max(open, sl)`` для SHORT,
+а массив открытий приходит СНАРУЖИ обязательным аргументом: подстановка close
+по умолчанию тихо сохраняла бы прежний оптимизм там, где вызывающий забыл
+передать данные.
 """
 
 from __future__ import annotations
@@ -45,6 +52,13 @@ class SimParams:
     lock_150: float
     lock_200: float
     fee_round_trip: float
+    # Стоимость удержания. Комиссия платится за круг и не зависит от времени,
+    # а фондирование начисляется каждые funding_interval_hours часов, поэтому
+    # оно считается от фактической длины сделки, а не входит в fee_round_trip.
+    # Знак — как в trading/funding_adjuster: LONG платит при положительной
+    # ставке, SHORT получает.
+    funding_rate: float = 0.0
+    funding_interval_hours: int = 8
 
 
 def compute_atr(high, low, close, period: int = 14) -> np.ndarray:
@@ -75,8 +89,39 @@ def _lock_for(progress: float, p: SimParams) -> float:
     return p.lock_ratio
 
 
-def simulate_trade(entry_idx: int, direction: str, close, high, low, atr, p: SimParams) -> float:
+def stop_exit_price(bar_open: float, sl_price: float, is_long: bool) -> float:
+    """Фактическая цена исполнения стоп-маркета на баре с учётом гэпа.
+
+    Условие срабатывания стопа — касание уровня тенью бара, но исполнение по
+    этому уровню возможно только если бар до него ДОШЁЛ. Если бар открылся уже
+    за стопом (новость, каскад ликвидаций, тонкий ночной стакан), ордер
+    срабатывает на открытии и уходит по рынку — то есть заметно хуже.
+
+    Если открытие непригодно (NaN или неположительное), остаётся уровень стопа:
+    выдумывать цену не из чего.
+    """
+    if not np.isfinite(bar_open) or bar_open <= 0:
+        return sl_price
+    return min(bar_open, sl_price) if is_long else max(bar_open, sl_price)
+
+
+def simulate_trade(
+    entry_idx: int,
+    direction: str,
+    close,
+    high,
+    low,
+    atr,
+    p: SimParams,
+    *,
+    open_prices,
+) -> float:
     """PnL одной сделки в долях от входа, после комиссий round-trip.
+
+    ``open_prices`` — цены открытия тех же баров; параметр обязательный и
+    keyword-only, потому что от него зависит цена выхода по стопу при гэпе
+    (см. :func:`stop_exit_price`), а умолчание по close вернуло бы прежнюю
+    систематическую недооценку убытков.
 
     Возвращает 0.0, если вход вырожден (нет ATR или неположительная цена).
     """
@@ -89,6 +134,12 @@ def simulate_trade(entry_idx: int, direction: str, close, high, low, atr, p: Sim
     is_long = direction == "LONG"
     sl_pct = np.clip(cur_atr * p.sl_mult / entry_price, p.sl_min, p.sl_max)
     tp_pct = np.clip(cur_atr * p.tp_mult / entry_price, p.tp_min, p.tp_max)
+
+    funding_sign = 1.0 if is_long else -1.0
+
+    def _net(gross: float, holding_bars: int) -> float:
+        """Чистый PnL: из валового вычитаются круг и фондирование за удержание."""
+        return gross - p.fee_round_trip - funding_sign * _funding_cost(holding_bars, p)
 
     if is_long:
         sl_price = entry_price * (1 - sl_pct)
@@ -121,7 +172,8 @@ def simulate_trade(entry_idx: int, direction: str, close, high, low, atr, p: Sim
 
         if is_long:
             if c_low <= sl_price:
-                return (sl_price - entry_price) / entry_price - p.fee_round_trip
+                fill = stop_exit_price(open_prices[k], sl_price, True)
+                return _net((fill - entry_price) / entry_price, k - entry_idx)
             if not trailing_active and c_high >= tp_price:
                 trailing_active = True
                 progress = (c_high - entry_price) / entry_price / tp_pct if tp_pct > 0 else 0.0
@@ -130,7 +182,8 @@ def simulate_trade(entry_idx: int, direction: str, close, high, low, atr, p: Sim
                     sl_price = max(sl_price, entry_price + lock * (c_high - entry_price))
         else:
             if c_high >= sl_price:
-                return (entry_price - sl_price) / entry_price - p.fee_round_trip
+                fill = stop_exit_price(open_prices[k], sl_price, False)
+                return _net((entry_price - fill) / entry_price, k - entry_idx)
             if not trailing_active and c_low <= tp_price:
                 trailing_active = True
                 progress = (entry_price - c_low) / entry_price / tp_pct if tp_pct > 0 else 0.0
@@ -140,23 +193,34 @@ def simulate_trade(entry_idx: int, direction: str, close, high, low, atr, p: Sim
 
     # Таймаут: закрытие по close последнего бара окна удержания.
     exit_price = close[end_idx]
+    holding = end_idx - entry_idx
     if is_long:
-        return (exit_price - entry_price) / entry_price - p.fee_round_trip
-    return (entry_price - exit_price) / entry_price - p.fee_round_trip
+        return _net((exit_price - entry_price) / entry_price, holding)
+    return _net((entry_price - exit_price) / entry_price, holding)
 
 
 def simulate_signal_returns(
-    pred_classes, close, high, low, atr, p: SimParams, entry_positions=None
+    pred_classes,
+    close,
+    high,
+    low,
+    atr,
+    p: SimParams,
+    entry_positions=None,
+    *,
+    open_prices,
 ) -> np.ndarray:
     """Массив PnL по сделкам, которые предсказала модель (2=LONG, 0=SHORT).
 
     ``entry_positions`` — позиции баров-входов в полных массивах цен (для OOF,
     разбросанных по фолдам); по умолчанию 0..len-1. NO_TRADE (1) пропускается.
+    ``open_prices`` обязателен — см. :func:`simulate_trade`.
     """
     close = np.asarray(close, float)
     high = np.asarray(high, float)
     low = np.asarray(low, float)
     atr = np.asarray(atr, float)
+    open_prices = np.asarray(open_prices, float)
     pred_classes = np.asarray(pred_classes, int)
     if entry_positions is None:
         entry_positions = np.arange(len(pred_classes))
@@ -166,9 +230,13 @@ def simulate_signal_returns(
     returns = []
     for pred, idx in zip(pred_classes, entry_positions, strict=False):
         if pred == 2:
-            returns.append(simulate_trade(idx, "LONG", close, high, low, atr, p))
+            returns.append(
+                simulate_trade(idx, "LONG", close, high, low, atr, p, open_prices=open_prices)
+            )
         elif pred == 0:
-            returns.append(simulate_trade(idx, "SHORT", close, high, low, atr, p))
+            returns.append(
+                simulate_trade(idx, "SHORT", close, high, low, atr, p, open_prices=open_prices)
+            )
     return np.asarray(returns, dtype=float)
 
 
@@ -184,6 +252,7 @@ def build_sim_params(horizon: str, strength: str = "very_strong") -> SimParams:
         ADAPTIVE_SL_MIN,
         ADAPTIVE_TP_MAX,
         ADAPTIVE_TP_MIN,
+        FUNDING_INTERVAL_HOURS,
         TRAILING_LOCK_150,
         TRAILING_LOCK_200,
         TRAILING_LOCK_RATIO,
@@ -205,6 +274,8 @@ def build_sim_params(horizon: str, strength: str = "very_strong") -> SimParams:
         lock_150=TRAILING_LOCK_150,
         lock_200=TRAILING_LOCK_200,
         fee_round_trip=fee_round_trip(),
+        funding_rate=funding_rate_for_sim(),
+        funding_interval_hours=FUNDING_INTERVAL_HOURS,
     )
 
 
@@ -217,6 +288,28 @@ def max_holding_for(horizon: str) -> int:
     from crypto_analysis.trading.strategy_config import MAX_HOLDING_PERIODS
 
     return int(MAX_HOLDING_PERIODS.get(horizon, MAX_HOLDING_PERIODS["24h"]))
+
+
+def _funding_cost(holding_bars: int, p: SimParams) -> float:
+    """Фондирование за `holding_bars` часов, без знака направления.
+
+    Начисление идёт каждые ``funding_interval_hours``; за 36 баров при ставке
+    0.01% это 0.045% — порядка трети комиссионного круга, поэтому пропускать
+    его в разметке нельзя: таргет становится систематически оптимистичнее live.
+    """
+    if p.funding_rate == 0.0 or p.funding_interval_hours <= 0:
+        return 0.0
+    return p.funding_rate * (holding_bars / p.funding_interval_hours)
+
+
+def funding_rate_for_sim() -> float:
+    """Ставка фондирования для симуляции: 0.0, если учёт выключен флагом."""
+    from crypto_analysis.trading.strategy_config import (
+        BACKTEST_FUNDING_COST_ENABLED,
+        FUNDING_RATE_DEFAULT,
+    )
+
+    return float(FUNDING_RATE_DEFAULT) if BACKTEST_FUNDING_COST_ENABLED else 0.0
 
 
 def fee_round_trip() -> float:

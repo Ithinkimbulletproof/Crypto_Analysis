@@ -450,6 +450,8 @@ def _build_target(df: pd.DataFrame, horizon: str = "24h") -> pd.Series:
     close = df["close_price"].to_numpy(dtype=np.float64)
     high = df["high_price"].to_numpy(dtype=np.float64)
     low = df["low_price"].to_numpy(dtype=np.float64)
+    # Открытия обязательны: стоп при гэпе исполняется по открытию бара.
+    open_prices = df["open_price"].to_numpy(dtype=np.float64)
     atr = compute_atr(high, low, close)
     n = close.shape[0]
 
@@ -457,8 +459,8 @@ def _build_target(df: pd.DataFrame, horizon: str = "24h") -> pd.Series:
     for i in range(n - 1):
         if close[i] <= 0 or atr[i] <= 0 or np.isnan(atr[i]):
             continue
-        pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p)
-        pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p)
+        pnl_long = simulate_trade(i, "LONG", close, high, low, atr, p, open_prices=open_prices)
+        pnl_short = simulate_trade(i, "SHORT", close, high, low, atr, p, open_prices=open_prices)
         if pnl_long > 0 and pnl_long >= pnl_short:
             y[i] = 2
         elif pnl_short > 0 and pnl_short > pnl_long:

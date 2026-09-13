@@ -1,17 +1,24 @@
 import logging
+import math
 import os
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 
 import pandas as pd
 from django.conf import settings as django_settings
 from django.core.management.base import BaseCommand
 
+from crypto_analysis.ml_models.barrier_sim import stop_exit_price
 from crypto_analysis.ml_models.predictions import (
     load_model_and_transformer,
     precompute_signals_bulk,
 )
+
+# Импорт модуля, а не функции: _slippage_fraction() вызывается в горячих циклах
+# по барам, и import внутри неё стоил бы дороже самого расчёта.
+from crypto_analysis.trading import slippage_adapter
 from crypto_analysis.trading.adaptive_controller import AdaptiveController
 from crypto_analysis.trading.coin_filters import (
     build_backtest_filters,
@@ -34,7 +41,6 @@ from crypto_analysis.trading.strategy_config import (
     DATA_DIR,
     DEFAULT_LOOKBACK,
     DEFAULT_MAX_HOLDING,
-    DEFAULT_SLIPPAGE,
     GRID_FEE_PER_FILL,
     LEVERAGE_BY_STRENGTH,
     MAKER_FEE,
@@ -101,6 +107,102 @@ BACKTEST_START_DATE = pd.Timestamp("2024-01-01").date()
 # прежними — на них ссылаются вызовы ниже и тест паритета backtest/live.
 _normalize_unified_dataframe_dates = normalize_unified_dates
 _compute_conf_floor = compute_conf_floor
+
+
+# =====================================================================
+# Проскальзывание: единая точка входа
+# =====================================================================
+# Раньше бэктест умножал цену на константу DEFAULT_SLIPPAGE в ~14 местах, и
+# флаг REALISTIC_SLIPPAGE_ENABLED не влиял ни на что: модель проскальзывания
+# просто не звалась. Теперь все эти места идут через _slippage_fraction(),
+# которая делегирует в trading/slippage_adapter и передаёт туда контекст,
+# доступный в точке вызова.
+
+
+def _atr_pct(atr, price) -> float | None:
+    """
+    ATR в долях цены — вход модели проскальзывания (и impact, и time-risk
+    компоненты масштабируются волатильностью).
+
+    Возвращает None, если ATR или цена отсутствуют, нулевые, отрицательные
+    или NaN: модель трактует None как «волатильность неизвестна» и уходит во
+    fallback, тогда как NaN протёк бы в арифметику и отравил всю оценку.
+    """
+    try:
+        value = float(atr) / float(price)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not (value > 0.0) or not math.isfinite(value):
+        return None
+    return value
+
+
+def _order_usd(balance: float, signal_strength: str | None = None) -> float:
+    """
+    Нотионал ордера в долларах — вход модели проскальзывания (physical impact
+    растёт как sqrt(order_usd / depth)).
+
+    Баланс внутри бэктеста нормирован (1.0 == INITIAL_BALANCE_USD), поэтому
+    размер считается той же формулой, что и ``trade_size`` в расчёте PnL, затем
+    переводится в USD и домножается на плечо силы сигнала: на бирже в стакан
+    уходит именно нотионал с плечом, а не маржа.
+    """
+    trade_size = max(balance * POSITION_SIZE_PCT, MIN_ORDER_USD / INITIAL_BALANCE_USD)
+    leverage = LEVERAGE_BY_STRENGTH.get(signal_strength, 1) if signal_strength else 1
+    return trade_size * INITIAL_BALANCE_USD * leverage
+
+
+def _slippage_fraction(
+    *,
+    symbol: str,
+    side: str,
+    order_usd: float | None = None,
+    atr_pct: float | None = None,
+    timestamp=None,
+) -> float:
+    """
+    Единственная точка получения проскальзывания в бэктесте: доля цены,
+    готовая для ``price * (1 ± frac)``.
+
+    При ``REALISTIC_SLIPPAGE_ENABLED=0`` (дефолт) адаптер возвращает ровно
+    ``DEFAULT_SLIPPAGE`` — числа бэктеста бит-в-бит те же, что были до врезки.
+    При ``=1`` включается `RealisticSlippageModel`, и ATR, размер ордера и
+    торговая сессия начинают влиять на цену исполнения.
+
+    ``order_usd=None`` означает «ордер ещё не размерен» (например, добарьерная
+    проверка окупаемости, где сторона и сила сигнала ещё не прочитаны). Модель
+    принимает только число, поэтому передаём 0.0: при нулевом размере impact-
+    компонента зануляется — ровно то поведение «нет входа», что нужно.
+
+    ``ob_depth_top5_usd`` и ``spread_bps`` не передаются никогда: истории
+    стакана у бэктеста нет, эти компоненты остаются нулевыми.
+    """
+    # NaT — подкласс datetime, но ломает classify_session, поэтому отсеиваем.
+    ts = timestamp if isinstance(timestamp, datetime) and not pd.isna(timestamp) else None
+    return slippage_adapter.get_slippage_fraction(
+        symbol=symbol,
+        side=side,
+        order_usd=0.0 if order_usd is None else float(order_usd),
+        atr_pct=atr_pct,
+        timestamp=ts,
+    )
+
+
+def _position_exit_slippage(pos: dict, ref_price, atr, timestamp) -> float:
+    """
+    Проскальзывание на выход из портфельной позиции.
+
+    Размер берём из сохранённого на входе ``trade_size`` (нормированная доля
+    баланса) — переводим в USD и домножаем на плечо силы сигнала.
+    """
+    leverage = LEVERAGE_BY_STRENGTH.get(pos["signal_strength"], 1)
+    return _slippage_fraction(
+        symbol=pos["currency"],
+        side=pos["type"],
+        order_usd=pos["trade_size"] * INITIAL_BALANCE_USD * leverage,
+        atr_pct=_atr_pct(atr, ref_price),
+        timestamp=timestamp,
+    )
 
 
 def _sl_tp_from_atr(atr: float, price: float, signal_strength: str) -> tuple[float, float]:
@@ -286,6 +388,21 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
     skip_hold = 0
     skip_consecutive = 0
 
+    def _exit_slip(bar_idx: int, ref_price, ref_date) -> float:
+        """
+        Проскальзывание на выход из текущей открытой позиции.
+
+        Замыкание, а не аргументы: сторона, баланс и сила сигнала лежат в
+        локальных переменных цикла, а звать это надо из семи мест.
+        """
+        return _slippage_fraction(
+            symbol=currency,
+            side=position,
+            order_usd=_order_usd(balance, entry_signal_strength),
+            atr_pct=_atr_pct(atr_series.iloc[bar_idx], ref_price),
+            timestamp=ref_date,
+        )
+
     total_iterations = len(history) - lookback - max_holding_period
     start_time = time.time()
     last_log_time = start_time
@@ -332,7 +449,17 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             atr = atr_series.iloc[i]
 
             estimated_fee = (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE) * 2
-            breakeven_move = current_price * (estimated_fee + 2 * DEFAULT_SLIPPAGE)
+            # Сторона сделки здесь ещё неизвестна (сигнал читается ниже), а
+            # модель её всё равно игнорирует — передаём LONG как нейтральную.
+            # Множитель 2 — круговой рейс: проскальзывание на входе и на выходе.
+            breakeven_slip = _slippage_fraction(
+                symbol=currency,
+                side="LONG",
+                order_usd=_order_usd(balance),
+                atr_pct=_atr_pct(atr, current_price),
+                timestamp=current_date,
+            )
+            breakeven_move = current_price * (estimated_fee + 2 * breakeven_slip)
 
             min_volatility = breakeven_move * 2.0
 
@@ -463,8 +590,15 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 position = signal
                 trailing_active = False
                 entry_fee = MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
+                entry_slip = _slippage_fraction(
+                    symbol=currency,
+                    side=signal,
+                    order_usd=_order_usd(balance, signal_strength),
+                    atr_pct=_atr_pct(atr, current_price),
+                    timestamp=current_date,
+                )
                 entry_price = current_price * (
-                    1 + DEFAULT_SLIPPAGE if signal == "LONG" else 1 - DEFAULT_SLIPPAGE
+                    1 + entry_slip if signal == "LONG" else 1 - entry_slip
                 )
                 entry_idx = i
                 entry_date = current_date
@@ -498,6 +632,7 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
 
             candle_high = history["high_price"].iloc[i]
             candle_low = history["low_price"].iloc[i]
+            candle_open = history["open_price"].iloc[i]
 
             if trailing_active:
                 extreme = candle_high if position == "LONG" else candle_low
@@ -513,7 +648,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 if candle_low <= stop_loss_price:
                     should_close = True
                     exit_reason = "TRAILING" if trailing_active else "SL"
-                    exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(candle_open, stop_loss_price, True) * (
+                        1 - _exit_slip(i, current_price, current_date)
+                    )
                 elif not trailing_active and candle_high >= take_profit_price:
                     trailing_active = True
                     stop_loss_price = trailing_sl(
@@ -527,7 +664,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                 if candle_high >= stop_loss_price:
                     should_close = True
                     exit_reason = "TRAILING" if trailing_active else "SL"
-                    exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(candle_open, stop_loss_price, False) * (
+                        1 + _exit_slip(i, current_price, current_date)
+                    )
                 elif not trailing_active and candle_low <= take_profit_price:
                     trailing_active = True
                     stop_loss_price = trailing_sl(
@@ -541,8 +680,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             if not should_close and bars_held >= max_holding_period:
                 should_close = True
                 exit_reason = "TIMEOUT"
+                timeout_slip = _exit_slip(i, current_price, current_date)
                 exit_price = current_price * (
-                    1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE
+                    1 - timeout_slip if position == "LONG" else 1 + timeout_slip
                 )
 
             if should_close:
@@ -615,6 +755,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             check_high = history["high_price"].iloc[exit_idx]
             check_low = history["low_price"].iloc[exit_idx]
             check_close = history["close_price"].iloc[exit_idx]
+            check_open = history["open_price"].iloc[exit_idx]
+            check_date = history["date"].iloc[exit_idx]
 
             if trailing_active:
                 extreme = check_high if position == "LONG" else check_low
@@ -629,7 +771,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             if position == "LONG":
                 if check_low <= stop_loss_price:
                     exit_reason = "TRAILING" if trailing_active else "SL"
-                    exit_price = stop_loss_price * (1 - DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(check_open, stop_loss_price, True) * (
+                        1 - _exit_slip(exit_idx, check_close, check_date)
+                    )
                     break
                 if not trailing_active and check_high >= take_profit_price:
                     trailing_active = True
@@ -643,7 +787,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
             else:  # SHORT
                 if check_high >= stop_loss_price:
                     exit_reason = "TRAILING" if trailing_active else "SL"
-                    exit_price = stop_loss_price * (1 + DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(check_open, stop_loss_price, False) * (
+                        1 + _exit_slip(exit_idx, check_close, check_date)
+                    )
                     break
                 if not trailing_active and check_low <= take_profit_price:
                     trailing_active = True
@@ -656,9 +802,8 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
                     )
 
             if exit_idx - entry_idx >= max_holding_period:
-                exit_price = check_close * (
-                    1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE
-                )
+                tail_slip = _exit_slip(exit_idx, check_close, check_date)
+                exit_price = check_close * (1 - tail_slip if position == "LONG" else 1 + tail_slip)
                 break
 
             exit_idx += 1
@@ -666,9 +811,9 @@ def run_single_backtest(currency, horizon, lookback, verbose=False):
         # Если не закрыли выше, закрываем по последней цене
         if exit_price is None:
             exit_idx = len(history) - 1
-            exit_price = history["close_price"].iloc[exit_idx] * (
-                1 - DEFAULT_SLIPPAGE if position == "LONG" else 1 + DEFAULT_SLIPPAGE
-            )
+            last_close = history["close_price"].iloc[exit_idx]
+            last_slip = _exit_slip(exit_idx, last_close, history["date"].iloc[exit_idx])
+            exit_price = last_close * (1 - last_slip if position == "LONG" else 1 + last_slip)
 
         # Комиссия при выходе
         exit_fee = (
@@ -1439,6 +1584,7 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
             bars_held = date_i - pos["entry_date_i"]
             candle_high = cd["history"]["high_price"].iloc[idx]
             candle_low = cd["history"]["low_price"].iloc[idx]
+            candle_open = cd["history"]["open_price"].iloc[idx]
             current_price = cd["history"]["close_price"].iloc[idx]
 
             should_close = False
@@ -1460,7 +1606,12 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
                 if candle_low <= pos["sl_price"]:
                     should_close = True
                     exit_reason = "TRAILING" if pos.get("trailing_active") else "SL"
-                    exit_price = pos["sl_price"] * (1 - DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(candle_open, pos["sl_price"], True) * (
+                        1
+                        - _position_exit_slippage(
+                            pos, current_price, cd["atr"].iloc[idx], current_date
+                        )
+                    )
                 elif not pos.get("trailing_active") and candle_high >= pos["tp_price"]:
                     pos["trailing_active"] = True
                     pos["sl_price"] = trailing_sl(
@@ -1474,7 +1625,12 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
                 if candle_high >= pos["sl_price"]:
                     should_close = True
                     exit_reason = "TRAILING" if pos.get("trailing_active") else "SL"
-                    exit_price = pos["sl_price"] * (1 + DEFAULT_SLIPPAGE)
+                    exit_price = stop_exit_price(candle_open, pos["sl_price"], False) * (
+                        1
+                        + _position_exit_slippage(
+                            pos, current_price, cd["atr"].iloc[idx], current_date
+                        )
+                    )
                 elif not pos.get("trailing_active") and candle_low <= pos["tp_price"]:
                     pos["trailing_active"] = True
                     pos["sl_price"] = trailing_sl(
@@ -1487,8 +1643,11 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
 
             if not should_close and bars_held >= max_holding_period:
                 should_close, exit_reason = True, "TIMEOUT"
+                timeout_slip = _position_exit_slippage(
+                    pos, current_price, cd["atr"].iloc[idx], current_date
+                )
                 exit_price = current_price * (
-                    1 - DEFAULT_SLIPPAGE if pos["type"] == "LONG" else 1 + DEFAULT_SLIPPAGE
+                    1 - timeout_slip if pos["type"] == "LONG" else 1 + timeout_slip
                 )
 
             if should_close:
@@ -1562,7 +1721,16 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
             atr = cd["atr"].iloc[idx]
 
             estimated_fee = (MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE) * 2
-            breakeven_move = current_price * (estimated_fee + 2 * DEFAULT_SLIPPAGE)
+            # Сторона сделки здесь ещё неизвестна (сигнал читается ниже), а
+            # модель её всё равно игнорирует — передаём LONG как нейтральную.
+            breakeven_slip = _slippage_fraction(
+                symbol=currency,
+                side="LONG",
+                order_usd=_order_usd(balance),
+                atr_pct=_atr_pct(atr, current_price),
+                timestamp=current_date,
+            )
+            breakeven_move = current_price * (estimated_fee + 2 * breakeven_slip)
             if pd.isna(atr) or atr < breakeven_move * 2.0:
                 skip_atr += 1
                 continue
@@ -1716,7 +1884,14 @@ def run_portfolio_backtest(lookback=DEFAULT_LOOKBACK, verbose=False, precompute_
             cprice = best["current_price"]
             sig_strength = best["signal_strength"]
 
-            entry_price = cprice * (1 + DEFAULT_SLIPPAGE if sig == "LONG" else 1 - DEFAULT_SLIPPAGE)
+            entry_slip = _slippage_fraction(
+                symbol=cur,
+                side=sig,
+                order_usd=_order_usd(balance, sig_strength),
+                atr_pct=_atr_pct(best["atr"], cprice),
+                timestamp=current_date,
+            )
+            entry_price = cprice * (1 + entry_slip if sig == "LONG" else 1 - entry_slip)
             entry_fee = MAKER_FEE if USE_MAKER_ORDERS else TAKER_FEE
 
             stop_loss_pct, take_profit_pct = _sl_tp_from_atr(best["atr"], cprice, sig_strength)
