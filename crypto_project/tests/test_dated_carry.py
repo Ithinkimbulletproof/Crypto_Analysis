@@ -364,3 +364,141 @@ class TestStepOne:
         assert coin == "BTC" and expiry == pd.Timestamp("2024-06-28 08:00", tz=UTC)
         assert fd.parse_dated("ETHUSDT_261225")[0] == "ETH"
         assert fd.parse_dated("BTCUSD_PERP") is None
+
+
+# ════════════════════════════════════════════════════════════════
+# Ревью кода после шага 2: тесты, падающие на прежней логике
+# ════════════════════════════════════════════════════════════════
+
+
+class TestReviewAfterStepTwo:
+    def test_rate_shift_moves_premium_against_rate(self):
+        """Ставка выше на 0.5 п.п. — премия ниже. Прежняя диагностика прибавляла
+        сдвиг к премии и подписывала его как сдвиг ставки: подписи менялись местами."""
+        e = pd.Series(np.full(10, 0.001))
+        up = dc.rate_shifted_excess(e, +0.005)
+        down = dc.rate_shifted_excess(e, -0.005)
+        assert (up < e).all() and (down > e).all()
+        assert float((e - up).iloc[0]) == pytest.approx(0.005 * 7 / 365.25)
+
+    def test_interval_centred_on_block_means(self):
+        """Интервал IM — вокруг среднего средних блоков, как t_IM. При неравных
+        блоках недельное среднее с ним не совпадает; ноль вне 95% интервала тогда
+        и только тогда, когда |t_IM| > t₀.₉₇₅."""
+        rng = np.random.default_rng(7)
+        t95 = float(stats.t.ppf(0.975, dc.N_BLOCKS - 1))
+        checked = 0
+        for _ in range(400):
+            x = rng.normal(0.0, 1.0, 251) + rng.normal(0.0, 0.3)
+            _z, t_im, means = dc.im_z(x)
+            lo, hi = dc.im_interval(means, t95)
+            assert (lo + hi) / 2 == pytest.approx(np.mean(means))
+            assert (lo > 0 or hi < 0) == (abs(t_im) > t95)
+            checked += 1
+        assert checked == 400
+        x = np.r_[np.full(51, 1.0), np.zeros(200)] + np.linspace(0, 0.1, 251)
+        _z, _t, means = dc.im_z(x)
+        lo, hi = dc.im_interval(means, t95)
+        assert (lo + hi) / 2 != pytest.approx(float(np.mean(x)))
+
+    def test_usdm_costs_enter_the_return(self):
+        """F = S: без издержек рукав USD-M стоит на месте. С издержками итог ниже
+        ровно на заплаченное. Прежняя версия вычитала издержки из стоимости и
+        мерила доходность от уже уменьшенной — издержки не входили никуда."""
+        m = _market(basis=0.0, spread=0.0004)
+        cal = dc.calendar()
+        gross, liq_g, cost_g = dc.usdm_sleeve(m, cal, 100_000.0, dc.Costs(enabled=False))
+        assert liq_g == [] and cost_g == 0.0
+        assert np.allclose(gross.to_numpy(), 0.0, atol=1e-12)
+        net, liq, cost = dc.usdm_sleeve(m, cal, 100_000.0, dc.Costs(slip_k=0.0))
+        assert liq == []
+        growth = float((1.0 + net).prod())
+        assert growth < 1.0
+        assert 100_000.0 * (1.0 - growth) == pytest.approx(cost, rel=1e-9)
+        # вход, 22 перекладки и выход: каждая неделя со сделками дешевле нуля
+        assert int((net < -1e-12).sum()) == 24
+
+    def test_usdm_fees_on_traded_volume(self):
+        """Комиссии — на объём сделок: при неподвижных ценах спот торгуется только
+        на входе и выходе, шорт — на входе, на выходе и дважды на перекладке.
+        Прежняя версия брала обе комиссии со всей стоимости на каждой перекладке."""
+        m = _market(basis=0.0)
+        for key, row in m.fut.items():
+            m.fut[key] = {**row, "close": 30_000.0, "mark": 30_000.0, "high": 30_000.0}
+        m.spot["close"] = 30_000.0
+        cal = dc.calendar()
+        _n, _l, spot_cost = dc.usdm_sleeve(m, cal, 100_000.0, dc.Costs(fee_fut=0.0, slip_k=0.0))
+        assert spot_cost == pytest.approx(dc.FEE_SPOT * 50_000.0 * 2, rel=0.01)
+        _n, _l, fut_cost = dc.usdm_sleeve(m, cal, 100_000.0, dc.Costs(fee_spot=0.0, slip_k=0.0))
+        assert fut_cost == pytest.approx(dc.FEE_FUT * 50_000.0 * (1 + 2 * 22 + 1), rel=0.01)
+
+    def test_usdm_liquidation_loses_collateral(self):
+        cal = dc.calendar()
+        m = _market(basis=0.0)
+        t = cal[20]
+        sym = m.contracts[dc.held_contract(t, sorted(m.contracts))]
+        d = t + pd.Timedelta(days=3)
+        m.fut[(sym, d)] = {**m.fut[(sym, d)], "high": m.fut[(sym, d)]["close"] * 5}
+        net, liq, _ = dc.usdm_sleeve(m, cal, 100_000.0, dc.Costs(enabled=False))
+        assert liq == [t]
+        assert net.loc[t] < -0.2
+
+    def test_value_after_is_marked_value_between_rolls(self):
+        """value_after — стоимость после сделок; в неделю без сделок она равна value."""
+        m = _market(basis=0.05)
+        cal = dc.calendar()
+        sl = dc.run_sleeve(m, cal, 50_000.0, dc.Costs(slip_k=0.0))
+        paid = sl[["fee", "spread", "slippage", "delisting"]].sum(axis=1)
+        body = sl.iloc[:-1]
+        assert np.allclose(body["value_after"], body["value"] - paid.iloc[:-1], rtol=1e-12)
+
+    def test_weekly_returns_does_not_touch_input(self):
+        m = _market(basis=0.05)
+        cal = dc.calendar()
+        sl = dc.run_sleeve(m, cal, 50_000.0, dc.Costs(slip_k=0.0))
+        before = sl["value"].copy()
+        assert sl["value_after"].iloc[-1] != before.iloc[-1]  # на выходе платятся издержки
+        dc.weekly_returns({"BTC": sl}, cal)
+        pd.testing.assert_series_equal(sl["value"], before)
+
+    def test_rounding_error_to_whole_contracts(self):
+        n = pd.Series([56_650.0, 50_000.0, 50_049.0])
+        err = dc.rounding_error(n, 100.0)
+        assert err.tolist() == pytest.approx([50.0, 0.0, 49.0])
+
+    def test_closing_contract_turnover_in_step_one(self):
+        """Шаг 1 печатает оборот и закрываемого контракта на каждой перекладке."""
+        m = _market()
+        cal = dc.calendar()
+        rolls = dc.roll_flags(cal, QUARTERLY)
+        closing, opening = dc.roll_turnover(m, cal, rolls)
+        assert len(closing) == int(rolls.sum()) and len(opening) == int(rolls.sum()) + 1
+        held = [dc.held_contract(t, sorted(m.contracts)) for t in cal]
+        first = int(np.flatnonzero(rolls)[0])
+        assert held[first - 1] != held[first]
+
+    def test_mark_dedupe_keeps_complete_bar(self):
+        """Дневной файл mark-цен бывает обрезан (2022-11-15): берётся бар с
+        большим числом сделок, а не последний прочитанный."""
+        day = pd.Timestamp("2022-11-15", tz=UTC)
+        base = {
+            "market": "cm",
+            "symbol": "BTCUSD_221230",
+            "date": day,
+            "open": 1.0,
+            "high": 1.0,
+            "low": 1.0,
+            "volume": 1.0,
+            "quote_volume": 1.0,
+        }
+        frames = [
+            pd.DataFrame([{**base, "close": 100.0, "trades": 10, "dataset": "klines"}]),
+            pd.DataFrame(
+                [{**base, "close": 16798.95, "trades": 86399, "dataset": "markPriceKlines"}]
+            ),
+            pd.DataFrame(
+                [{**base, "close": 16455.46, "trades": 3849, "dataset": "markPriceKlines"}]
+            ),
+        ]
+        out = fd.assemble(frames)
+        assert out["mark_close"].iloc[0] == pytest.approx(16798.95)

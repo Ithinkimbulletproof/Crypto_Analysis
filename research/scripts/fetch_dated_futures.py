@@ -131,10 +131,13 @@ def assemble(frames: list[pd.DataFrame]) -> pd.DataFrame:
     klines = klines.sort_values(["symbol", "date", "trades"]).drop_duplicates(
         ["market", "symbol", "date"], keep="last"
     )
-    mark = raw[raw["dataset"] == "markPriceKlines"][["market", "symbol", "date", "close"]]
-    mark = mark.drop_duplicates(["market", "symbol", "date"], keep="last").rename(
-        columns={"close": "mark_close"}
+    # дневной файл бывает обрезан (mark 2022-11-15: 3 849 записей против 86 399
+    # в месячном) — как у klines, остаётся бар с большим числом записей
+    mark = raw[raw["dataset"] == "markPriceKlines"][["market", "symbol", "date", "close", "trades"]]
+    mark = mark.sort_values(["symbol", "date", "trades"]).drop_duplicates(
+        ["market", "symbol", "date"], keep="last"
     )
+    mark = mark.drop(columns="trades").rename(columns={"close": "mark_close"})
     out = klines.merge(mark, on=["market", "symbol", "date"], how="left")
     parsed = out["symbol"].map(parse_dated)
     out["coin"] = parsed.map(lambda x: x[0])

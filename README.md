@@ -7,8 +7,8 @@
 
 Количественное исследование на дневных данных 604 монет за 2021–2026 и инженерная система полного цикла
 на Django, из которой оно выросло. Python 3.12; исследование — `pandas`/`numpy`/`scipy`/`statsmodels`,
-без базы и без фреймворка; система — Django 5.2, PostgreSQL, бустинг, исполнение на Bybit. 84 014
-строк Python, разработка с 2024-12-30; 2157 тестов, все зелёные, `ruff` и pre-commit.
+без базы и без фреймворка; система — Django 5.2, PostgreSQL, бустинг, исполнение на Bybit. 84 298
+строк Python, разработка с 2024-12-30; 2167 тестов, все зелёные, `ruff` и pre-commit.
 
 **Исследование закрыто отрицательным результатом по стоп-крану, объявленному до эксперимента:** net
 Sharpe на walk-forward out-of-sample **-0.09** при требуемых **0.30**. Deflated Sharpe **0.014** при
@@ -35,7 +35,11 @@ COIN-M (BTC и ETH), без фондирования и без ликвидац�
 рыночно-нейтрально, но это почти целиком ставка T-bill: премия над ней после всех издержек
 **+1.29%** годовых, z = **0.59** при пороге 2.148, после дна цикла 2022-11 — +0.11%. Исход «премии не
 видно». **Итог: 36 попыток, ни одна не прошла порог; переход к ML не оправдан** — раздел «Когда
-оправдан ML».
+оправдан ML». Внешний рецензент, получивший всё это для независимого разбора, пришёл к тому же: в
+пределах спота и обычных фьючерсов с публичными данными, розничными издержками и удержанием от дня
+доказанного способа заработать сверх безрисковой ставки и рыночной беты нет. **Исследование в этом
+классе задач закрыто**; маркет-мейкинг, опционы, межбиржевой арбитраж и чужие источники потока
+ордеров лежат за его границей.
 Все положительные числа проекта и что их убило — в [research/README.md](research/README.md); как
 искать дальше, не обманув себя, — [research/HANDOFF.md](research/HANDOFF.md).
 
@@ -43,13 +47,13 @@ COIN-M (BTC и ETH), без фондирования и без ликвидац�
 
 | Каталог | Что это | Объём |
 |---|---|---|
-| [research/](research/) | Исследование: 21 шаг пайплайна и четыре библиотеки, без Django и без БД | 31 файл / 9 253 строки |
+| [research/](research/) | Исследование: 21 шаг пайплайна и четыре библиотеки, без Django и без БД | 31 файл / 9 399 строк |
 | [ml_models/](crypto_project/crypto_analysis/ml_models/) | Признаки, обучение, стекинг, walk-forward, DSR | 39 / 12 229 |
 | [trading/](crypto_project/crypto_analysis/trading/) | Сигнальная логика, риск, исполнение на Bybit | 38 / 10 756 |
 | [fetching/](crypto_project/crypto_analysis/fetching/) | Коллекторы рыночных и внешних данных | 28 / 6 668 |
 | [preprocess/](crypto_project/crypto_analysis/preprocess/) | Агрегация, склейка, контроль качества | 8 / 3 607 |
 | [management/commands/](crypto_project/crypto_analysis/management/commands/) | 50 команд, из них 19 коллекторов | 11 947 строк |
-| [tests/](crypto_project/tests/) | 102 файла `test_*.py`, 2157 тестов | 25 011 строк |
+| [tests/](crypto_project/tests/) | 102 файла `test_*.py`, 2167 тестов | 25 149 строк |
 
 Две половины намеренно не связаны: `research/` запускается на голом клоне, от одних только файлов.
 
@@ -299,7 +303,7 @@ long/cash закрыта по заранее записанному правил
 | Калиброванная модель издержек | [calibrate_spread.py](research/scripts/calibrate_spread.py), [evaluate_net_alpha.py](research/scripts/evaluate_net_alpha.py) — спред по bookTicker, фондирование календарным окном, участие в обороте с потолком | [test_research_pipeline.py](crypto_project/tests/test_research_pipeline.py) — `TestLegCosts`, `TestWeeklyFunding`, `TestForwardFunding` |
 | Воспроизводимость пайплайна | [run_pipeline.py](research/scripts/run_pipeline.py) — порядок шагов, различение стоп-крана и поломки | прогон с нуля на заново скачанных данных, числа — в [research/README.md](research/README.md) |
 | Заранее объявленные стоп-краны | пять скриптов из таблицы выше, порог OOS импортируется, а не копируется | [test_research_pipeline.py](crypto_project/tests/test_research_pipeline.py) — `TestStopValves`; [test_funding_neutral.py](crypto_project/tests/test_funding_neutral.py) — `TestStopValve`, `TestVerdict` |
-| Дисциплина сборки | [pyproject.toml](pyproject.toml), [.pre-commit-config.yaml](.pre-commit-config.yaml) | 2157 тестов зелёные, `ruff check .` и `ruff format --check .` чистые |
+| Дисциплина сборки | [pyproject.toml](pyproject.toml), [.pre-commit-config.yaml](.pre-commit-config.yaml) | 2167 тестов зелёные, `ruff check .` и `ruff format --check .` чистые |
 
 ## Что я сделал бы иначе
 
@@ -369,7 +373,7 @@ long/cash закрыта по заранее записанному правил
 
 ```bash
 pip install -r crypto_project/requirements-dev.txt
-pytest                                        # 2157 тестов, из корня, без переменных окружения
+pytest                                        # 2167 тестов, из корня, без переменных окружения
 ruff check . && ruff format --check .
 python -m research.scripts.run_pipeline       # данные исследования одной командой (--plan, --force)
 ```

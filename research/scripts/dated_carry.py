@@ -162,6 +162,31 @@ def roll_sampled_drawdown(excess: np.ndarray, roll_flags: np.ndarray) -> float:
     return float(np.max(np.maximum.accumulate(c) - c))
 
 
+def im_interval(means, q: float) -> tuple[float, float]:
+    """Интервал Ibragimov–Müller: среднее средних блоков ± q · sd(блоков) / √n.
+
+    Центр — тот же, что у t_IM, поэтому ноль вне интервала с q = t₀.₉₇₅ тогда и
+    только тогда, когда |t_IM| > t₀.₉₇₅. Недельное среднее при неравных блоках
+    (51/50/50/50/50) сдвигает центр — так было до ревью после шага 2.
+    """
+    m = np.asarray(means, dtype=float)
+    centre = float(m.mean())
+    half = q * float(np.std(m, ddof=1)) / np.sqrt(m.size)
+    return centre - half, centre + half
+
+
+def rate_shifted_excess(excess, dy: float):
+    """Недельная премия при ставке, сдвинутой на dy годовых: ставка выше — премия ниже."""
+    return excess - dy * 7.0 / 365.25
+
+
+def rounding_error(notional, mult: float):
+    """Ошибка округления номинала до целого числа контрактов, USD."""
+    x = np.asarray(notional, dtype=float) / mult
+    out = np.abs(np.round(x) - x) * mult
+    return pd.Series(out, index=notional.index) if isinstance(notional, pd.Series) else out
+
+
 def c3_passes(excess: np.ndarray, roll_flags: np.ndarray) -> bool:
     mean = float(np.mean(excess))
     if not np.isfinite(mean) or mean <= 0:
@@ -538,6 +563,7 @@ def run_sleeve(
             value = cash
         target = None if final else mkt.contracts.get(held_contract(t, expiries))
         roll = False
+        traded = False
         locked = float("nan")
         # Досрочное завершение: у контракта больше нет живых баров.
         if (
@@ -562,6 +588,7 @@ def run_sleeve(
             coins = notional = 0.0
             terminated, symbol = symbol, None
             counters["early"] += 1
+            traded = True
         if final:
             if symbol is not None:
                 coins += notional * (1.0 / f - 1.0 / f0)
@@ -581,6 +608,7 @@ def run_sleeve(
                     "contract": None,
                     "roll": False,
                     "locked": np.nan,
+                    "notional": 0.0,
                     "f": f,
                     "s": s,
                 }
@@ -611,10 +639,15 @@ def run_sleeve(
             f0 = f_new
             symbol = target
             roll = i > 0
+            traded = True
             expiry = next(e for e, sym in mkt.contracts.items() if sym == target)
             days = (expiry - (t + pd.Timedelta(days=1))).total_seconds() / 86400.0
             locked = (f_new / s - 1.0) * 365.25 / days
-        after = sleeve_value(coins, notional, f0, f0, s) if symbol is not None else cash
+        if symbol is None:
+            after = cash
+        else:
+            # после сделок шорт открыт по f0; без сделок — переоценка по f
+            after = sleeve_value(coins, notional, f0 if traded else f, f0, s)
         records.append(
             {
                 "date": t,
@@ -624,6 +657,7 @@ def run_sleeve(
                 "contract": symbol,
                 "roll": roll,
                 "locked": locked,
+                "notional": notional,
                 "f": f,
                 "s": s,
             }
@@ -638,7 +672,7 @@ def weekly_returns(sleeves: dict[str, pd.DataFrame], cal: pd.DatetimeIndex) -> p
     out = {}
     total = None
     for coin, sl in sleeves.items():
-        v = sl["value"].to_numpy()
+        v = sl["value"].to_numpy(copy=True)
         v[-1] = sl["value_after"].iloc[-1]
         out[coin] = v[1:] / v[:-1] - 1.0
         total = v if total is None else total + v
@@ -685,8 +719,6 @@ def main() -> int:
 
     fut_all = load_futures("cm")
     fut = fut_all[fut_all["coin"].isin(COINS)]
-    if (fut_all["date"] > BOOK_END).any():
-        raise RuntimeError("поломка: данные позже 2026-08-31")
     spot = load_spot(COINS + ALT_COINS)
     spreads = calibrate_spreads(fut_all, COINS + ALT_COINS)
     cal = calendar()
@@ -748,6 +780,11 @@ def main() -> int:
     grs = weekly_returns(gross, cal)
     if net.isna().any().any():
         raise RuntimeError("поломка: NaN в посчитанной неделе")
+    # панель содержит бары после 2026-08-31 (окно вперёд); читать их ряд не должен
+    if net.index[-1] + pd.Timedelta(days=7) > BOOK_END or any(
+        sl.index.max() > BOOK_END for sl in sleeves.values()
+    ):
+        raise RuntimeError("поломка: в ряду есть данные позже 2026-08-31")
     hurdle = weekly_hurdle(cal, rolls)
     e = net["book"] - hurdle
     e_gross = grs["book"] - hurdle
@@ -772,7 +809,6 @@ def main() -> int:
     OUT.parent.mkdir(parents=True, exist_ok=True)
     weekly.to_csv(OUT, encoding="utf-8")
 
-    sd_blocks = float(np.std(means, ddof=1))
     t_crit = float(stats.t.ppf(stats.norm.cdf(thr), N_BLOCKS - 1))
     t95 = float(stats.t.ppf(0.975, N_BLOCKS - 1))
     ann = 52.0
@@ -797,21 +833,19 @@ def main() -> int:
         f"досрочных завершений {sum(v['early'] for v in counters.values())}"
     )
     print(f"\nИСХОД {outcome}: {label}")
-    half95 = t95 * sd_blocks / np.sqrt(N_BLOCKS)
+    lo95, hi95 = im_interval(means, t95)
     if outcome in ("1", "2а"):
         print(
-            f"нижняя граница премии на уровне порога: {(mean_net - t_crit * sd_blocks / np.sqrt(N_BLOCKS)) * ann:.2%} годовых"
+            f"нижняя граница премии на уровне порога: {im_interval(means, t_crit)[0] * ann:.2%} годовых"
         )
     if outcome == "3":
         print(
             f"валовая премия {float(e_gross[pk].mean()) * ann:.2%}, издержки {float((grs['book'] - net['book'])[pk].mean()) * ann:.2%} годовых"
         )
     if outcome == "4":
-        print(
-            f"95% интервал премии: {(mean_net - half95) * ann:.2%} .. {(mean_net + half95) * ann:.2%} годовых"
-        )
+        print(f"95% интервал премии: {lo95 * ann:.2%} .. {hi95 * ann:.2%} годовых")
     if outcome in ("5", "6"):
-        print(f"верхняя граница 95%: премии выше {(mean_net + half95) * ann:.2%} годовых исключены")
+        print(f"верхняя граница 95%: премии выше {hi95 * ann:.2%} годовых исключены")
     print(f"недельный ряд: {OUT}")
 
     try:
@@ -826,6 +860,20 @@ def main() -> int:
     if code:
         print("\nСТОП-КРАН: исход не «1», код возврата 1 (README, попытка 36)")
     return code
+
+
+def roll_turnover(m: Market, cal: pd.DatetimeIndex, rolls: np.ndarray) -> tuple[list, list]:
+    """Медианный дневной номинал закрываемого (на перекладках) и открываемого
+    (на входе и перекладках) контрактов, USD. Цен не требует."""
+    expiries = sorted(m.contracts)
+    held = [m.contracts[held_contract(t, expiries)] for t in cal]
+    closing, opening = [], []
+    for i, t in enumerate(cal):
+        if i == 0 or rolls[i]:
+            opening.append(m.fut.get((held[i], t), {}).get("adv", np.nan))
+        if i > 0 and rolls[i]:
+            closing.append(m.fut.get((held[i - 1], t), {}).get("adv", np.nan))
+    return closing, opening
 
 
 def sanity_lines(fut, fut_all, spot, markets, cal, rolls, cuts, mult, spreads) -> list[str]:
@@ -878,14 +926,21 @@ def sanity_lines(fut, fut_all, spot, markets, cal, rolls, cuts, mult, spreads) -
         lines.append(
             f"  нет живого бара открываемого контракта на перекладке: {missing_next or 'нет'}"
         )
-        advs = [
-            m.fut.get((h, t), {}).get("adv", np.nan)
-            for t, is_r, h in zip(cal, rolls, held, strict=True)
-            if is_r or t == cal[0]
-        ]
+        closing, advs = roll_turnover(m, cal, rolls)
         lines.append(
             f"  медианный дневной номинал открываемого контракта на перекладках, млн USD: "
             f"мин {np.nanmin(advs) / 1e6:.2f}, медиана {np.nanmedian(advs) / 1e6:.2f}, макс {np.nanmax(advs) / 1e6:.2f}"
+        )
+        lines.append(
+            f"  то же закрываемого контракта: мин {np.nanmin(closing) / 1e6:.2f}, "
+            f"медиана {np.nanmedian(closing) / 1e6:.2f}, макс {np.nanmax(closing) / 1e6:.2f}; "
+            f"закрываемый оборотистее открываемого в {int(np.sum(np.asarray(closing) > np.asarray(advs[1:])))} "
+            f"из {len(closing)} перекладок"
+        )
+        half = multiplier(c) / 2.0
+        lines.append(
+            f"  ошибка округления до целого контракта: не больше {half:.0f} USD, "
+            f"{half / (CAPITAL / len(COINS)):.3%} номинала рукава 50 000 USD (без цен)"
         )
         dead = sum(
             1
@@ -898,12 +953,17 @@ def sanity_lines(fut, fut_all, spot, markets, cal, rolls, cuts, mult, spreads) -
         # ожидаемые издержки перекладки на рукав 50 000 USD — без цен
         sp = m.spot
         rv = float(sp["rvol_30"].reindex(cal[rolls]).median())
-        adv_med = float(np.nanmedian(advs))
-        slip = ev.SLIPPAGE_K * rv * np.sqrt(min(CAPITAL / 2 / adv_med, ev.MAX_PARTICIPATION))
-        per_roll = 2 * (FEE_FUT + m.fut_spread / 2 + slip)
+        slip = sum(
+            ev.SLIPPAGE_K
+            * rv
+            * np.sqrt(min(CAPITAL / 2 / float(np.nanmedian(a)), ev.MAX_PARTICIPATION))
+            for a in (advs, closing)
+        )
+        per_roll = 2 * (FEE_FUT + m.fut_spread / 2) + slip
         lines.append(
             f"  ожидаемые издержки перекладки: {per_roll:.3%} номинала (комиссии {2 * FEE_FUT:.3%}, "
-            f"спред {m.fut_spread:.4%}, проскальзывание {2 * slip:.3%}); ≈ {4 * per_roll:.2%} годовых"
+            f"спред {m.fut_spread:.4%}, проскальзывание {slip:.3%} — открываемый и закрываемый "
+            f"по своим оборотам); ≈ {4 * per_roll:.2%} годовых"
         )
     lines.append(
         "ставка по циклам (дисконтная → облигационный эквивалент): "
@@ -1014,6 +1074,15 @@ def diagnostics(weekly, sleeves, markets, fut_all, spot, spreads, cal, rolls, hu
         + ", ".join(f"{c} {costs[c][pk].mean() * ann:.3%}" for c in costs.columns)
         + f"; всего {costs[pk].sum(axis=1).mean() * ann:.3%}"
     )
+    for c, sl in sleeves.items():
+        body = sl.iloc[:-1]
+        traded = body[body["roll"] | (body.index == cal[0])]
+        err = rounding_error(traded["notional"], multiplier(c))
+        worst = err.idxmax()
+        print(
+            f"  рукав {c}: наибольшая ошибка округления до целого контракта {err.max():.1f} USD "
+            f"({err.max() / traded['notional'][worst]:.3%} номинала, {worst:%Y-%m-%d})"
+        )
     cum = np.cumsum(e[pk].to_numpy())
     print(
         f"недельная просадка переоценки (сумма премии): {np.max(np.maximum.accumulate(np.r_[0, cum]) - np.r_[0, cum]):.2%}; "
@@ -1021,9 +1090,12 @@ def diagnostics(weekly, sleeves, markets, fut_all, spot, spreads, cal, rolls, hu
     )
     ac = [e[pk].autocorr(k) for k in range(1, 5)]
     print("автокорреляция премии на лагах 1–4: " + ", ".join(f"{a:.2f}" for a in ac))
-    for dh in (-0.005, 0.005):
-        z, _, _ = im_z((e + dh * 7 / 365.25)[pk])
-        print(f"  ставка {dh * 100:+.1f} п.п.: z_IM {z:.2f}")
+    for dy in (-0.005, 0.005):
+        shifted = rate_shifted_excess(e, dy)[pk]
+        z, _, _ = im_z(shifted)
+        print(
+            f"  ставка {dy * 100:+.1f} п.п.: премия {shifted.mean() * ann:.2%} годовых, z_IM {z:.2f}"
+        )
     z0, _, _ = im_z(r[pk])
     print(f"  кэш под 0% (без ставки): z_IM {z0:.2f}")
     for label, cfg in (
@@ -1071,20 +1143,31 @@ def diagnostics(weekly, sleeves, markets, fut_all, spot, spreads, cal, rolls, hu
                 days = (b - a).days
                 carry.append(f[(f.index > a) & (f.index <= b)].sum() * 365.25 / max(days, 1))
             g = g.assign(funding=carry)
+            g_pk = g[g["date"] >= PK_START]
             lines.append(
                 f"{coin}: фондирование перпа за цикл {g['funding'].mean():.2%} годовых против "
-                f"зафиксированного базиса {g['locked'].mean():.2%}"
+                f"зафиксированного базиса {g['locked'].mean():.2%} (после пика "
+                f"{g_pk['funding'].mean():.2%} против {g_pk['locked'].mean():.2%})"
             )
         print("  " + "; ".join(lines))
     except Exception as exc:
         print(f"  фондирование против базиса не посчитано: {exc!r}")
     # альткоины COIN-M: таблица циклов при обороте ≥ 1 млн USD в день
     alt_markets = {}
+    alt_spreads = [spreads[c] for c in ALT_COINS if c in spreads]
     for coin in ALT_COINS:
-        if coin in spreads and (spot["coin"] == coin).any():
-            alt_markets[coin] = build_market(
-                coin, fut_all[fut_all["coin"] == coin], spot, spreads[coin]
+        if not (spot["coin"] == coin).any():
+            print(f"  {coin}: нет спота в панели — не в таблице")
+            continue
+        sp = spreads.get(coin)
+        if sp is None:
+            # на днях калибровки (2023–24) у монеты не было датированных контрактов
+            sp = max(alt_spreads)
+            print(
+                f"  {coin}: спред по bookTicker не откалиброван (контракты позже дней калибровки) — "
+                f"берётся наибольший спред альткоинов {sp * 1e4:.2f} б.п."
             )
+        alt_markets[coin] = build_market(coin, fut_all[fut_all["coin"] == coin], spot, sp)
     if alt_markets:
         alt_rolls = rolls
         alt_cyc = cycle_table(alt_markets, cal, alt_rolls, extra_coins=tuple(alt_markets))
@@ -1097,9 +1180,9 @@ def diagnostics(weekly, sleeves, markets, fut_all, spot, spreads, cal, rolls, hu
                 summary.to_string(formatters={"locked": "{:.2%}".format, "excess": "{:.2%}".format})
             )
     cyc.to_csv(OUT_CYCLES, index=False, encoding="utf-8")
-    # USD-M линейная версия, упрощённо: издержки — комиссии и полспреда
+    # USD-M линейная версия: издержки той же модели, что у книги
     try:
-        usdm_lines = usdm_linear(cal, rolls, hurdle)
+        usdm_lines = usdm_linear(cal, rolls, hurdle, spreads)
         for line in usdm_lines:
             print(line)
     except Exception as exc:
@@ -1111,60 +1194,120 @@ def diagnostics(weekly, sleeves, markets, fut_all, spot, spreads, cal, rolls, hu
     )
 
 
-def usdm_linear(cal: pd.DatetimeIndex, rolls: np.ndarray, hurdle: pd.Series) -> list[str]:
-    """Спот Q + USDT-обеспечение Q·F₀ + шорт Q USD-M, капитал 2 единицы; ликвидация шорта,
-    если high контракта за неделю ≥ F₀ · 2 / 1.10 (правило A): обеспечение теряется, спот
-    держится без хеджа до перекладки. Перекладка некуда — рукав в USDT."""
+def usdm_sleeve(
+    m: Market, cal: pd.DatetimeIndex, capital: float, cfg: Costs = Costs(), liquidate: bool = True
+) -> tuple[pd.Series, list, float]:
+    """Линейная версия USD-M (диагностика): спот q, USDT-обеспечение и шорт q.
+
+    Капитал 2 единицы: половина в споте, половина — обеспечение шорта 1×.
+    Ликвидация (правило A): high контракта за неделю ≥ F₀ · 2 / 1.10 —
+    обеспечение теряется, спот держится без хеджа до перекладки. Нет живого
+    контракта на перекладке — рукав в USDT до следующей. Издержки — те же
+    функции, что у инверсной книги (комиссия, полспреда, проскальзывание), на
+    объём сделок: на перекладке закрытие старого и открытие нового шорта плюс
+    ребаланс спота; платятся из обеспечения. Доходность недели — от стоимости
+    ДО сделок, поэтому издержки в неё входят (прежняя версия мерила от стоимости
+    после издержек — ревью после шага 2). Возвращает (доходности, даты недель
+    с ликвидацией, издержки в USD).
+    """
+    expiries = sorted(m.contracts)
+    counters = {"spot_missing": 0, "mark": 0}
+    q = coll = f0 = 0.0
+    cash = capital
+    sym = None
+    rets, liq, paid = [], [], 0.0
+    dates = [*cal, BOOK_END]
+
+    def close_of(symbol, t):
+        row = m.fut.get((symbol, t))
+        return row["close"] if row is not None else float("nan")
+
+    def marked(symbol, t, st):
+        if symbol is None:
+            return cash
+        pnl = q * (f0 - close_of(symbol, t)) if coll > 0 else 0.0
+        return q * st + coll + pnl
+
+    for i, t in enumerate(dates[:-1]):
+        spot = _spot(m, t, counters)
+        st = spot["close"]
+        value = marked(sym, t, st)
+        target = m.contracts.get(held_contract(t, expiries))
+        cost = 0.0
+        if target != sym:
+            book = {"fee": 0.0, "spread": 0.0, "slippage": 0.0, "delisting": 0.0}
+            if sym is not None and coll > 0:
+                ft = close_of(sym, t)
+                cost += _pay(book, _fut_rate(m, sym, t, q * ft, spot, cfg), q * ft)
+            nxt = m.fut.get((target, t)) if target is not None else None
+            if nxt is None or not nxt["alive"]:
+                if q > 0:
+                    cost += _pay(book, _spot_rate(spot, q * st, cfg), q * st)
+                cash = value - cost
+                sym, q, coll = None, 0.0, 0.0
+            else:
+                q_new = value / 2.0 / st
+                trade = abs(q_new - q) * st
+                cost += _pay(book, _spot_rate(spot, trade, cfg), trade)
+                f_new = nxt["close"]
+                cost += _pay(book, _fut_rate(m, target, t, q_new * f_new, spot, cfg), q_new * f_new)
+                q, coll, f0, sym = q_new, value / 2.0 - cost, f_new, target
+            paid += cost
+        t2 = dates[i + 1]
+        if liquidate and sym is not None and coll > 0:
+            highs = [
+                m.fut[(sym, d)]["high"]
+                for d in pd.date_range(t + pd.Timedelta(days=1), t2, freq="D")
+                if (sym, d) in m.fut
+            ]
+            if highs and max(highs) >= f0 * 2 / 1.10:
+                liq.append(t)
+                coll = 0.0
+        s2 = _spot(m, t2, counters)
+        v2 = marked(sym, t2, s2["close"])
+        if t2 == BOOK_END and sym is not None:
+            book = {"fee": 0.0, "spread": 0.0, "slippage": 0.0, "delisting": 0.0}
+            exit_cost = 0.0
+            if coll > 0:
+                f2 = close_of(sym, t2)
+                exit_cost += _pay(book, _fut_rate(m, sym, t2, q * f2, s2, cfg), q * f2)
+            exit_cost += _pay(book, _spot_rate(s2, q * s2["close"], cfg), q * s2["close"])
+            v2 -= exit_cost
+            paid += exit_cost
+        rets.append(v2 / value - 1.0 if value > 0 else 0.0)
+    return pd.Series(rets, index=cal), liq, paid
+
+
+def usdm_linear(
+    cal: pd.DatetimeIndex, rolls: np.ndarray, hurdle: pd.Series, spreads: dict
+) -> list[str]:
+    """Строки диагностики USD-M: рукав на монету, капитал 2 × 50 000 USD. Спред
+    USD-M по bookTicker не калибровался — берётся спред COIN-M той же монеты."""
     um = load_futures("um")
     spot = load_spot(COINS)
-    lines = ["USD-M линейная версия (диагностика, издержки: комиссии и полспреда):"]
+    pk = cal >= PK_START
+    lines = [
+        "USD-M линейная версия (диагностика; издержки книги: комиссии, полспреда "
+        "по спреду COIN-M, проскальзывание; капитал 2 единицы):"
+    ]
     for coin in COINS:
-        f = um[um["coin"] == coin]
-        contracts = dict(f.drop_duplicates("symbol").set_index("expiry")["symbol"])
-        px = {(r.symbol, r.date): (r.close, r.high, r.alive) for r in f.itertuples(index=False)}
-        s = spot[spot["coin"] == coin].set_index("date")["close"]
-        highs = f.set_index(["symbol", "date"])["high"]
-        value = 1.0
-        q = coll = f0 = 0.0
-        sym = None
-        rets, liq = [], 0
-        dates = [*cal, BOOK_END]
-        for i, t in enumerate(dates[:-1]):
-            st = s.get(t, np.nan)
-            target = contracts.get(held_contract(t, sorted(contracts)))
-            if sym is not None:
-                ft = px.get((sym, t), (np.nan,))[0]
-                value = q * st + coll + (q * (f0 - ft) if coll > 0 else 0.0)
-            if target != sym:
-                if target is None or not px.get((target, t), (0, 0, False))[2]:
-                    sym, q, coll = None, 0.0, 0.0
-                else:
-                    cost = value * (FEE_SPOT + FEE_FUT)
-                    value -= cost
-                    q = value / 2 / st
-                    coll = value / 2
-                    f0 = px[(target, t)][0]
-                    sym = target
-            t2 = dates[i + 1]
-            s2 = s.get(t2, np.nan)
-            if sym is None:
-                v2 = value
-            else:
-                window = highs.loc[sym][(highs.loc[sym].index > t) & (highs.loc[sym].index <= t2)]
-                if coll > 0 and len(window) and window.max() >= f0 * 2 / 1.10:
-                    liq += 1
-                    coll = 0.0
-                f2 = px.get((sym, t2), (np.nan,))[0]
-                v2 = q * s2 + coll + (q * (f0 - f2) if coll > 0 else 0.0)
-            rets.append(v2 / value - 1.0 if value > 0 else 0.0)
-            value = v2
-        ex = pd.Series(rets, index=cal) - hurdle
-        pk = cal >= PK_START
+        m = build_market(coin, um, spot, spreads[coin], market="um")
+        r, liq, paid = usdm_sleeve(m, cal, CAPITAL, Costs())
+        ex = r - hurdle
         z, _, _ = im_z(ex[pk])
+        liq_pk = [d for d in liq if d >= PK_START]
         lines.append(
-            f"  {coin}: премия на P_pk {ex[pk].mean() * 52:.2%} годовых на капитал 2 единиц, "
-            f"z_IM {z:.2f}, ликвидаций шорта {liq}"
+            f"  {coin}: премия на P_pk {ex[pk].mean() * 52:.2%} годовых, z_IM {z:.2f}; "
+            f"ликвидаций шорта {len(liq)} ({', '.join(f'{d:%Y-%m-%d}' for d in liq) or 'нет'}), "
+            f"из них в P_pk {len(liq_pk)}; издержки за P {paid / CAPITAL:.2%} капитала"
         )
+        if liq:
+            r0, _, _ = usdm_sleeve(m, cal, CAPITAL, Costs(), liquidate=False)
+            ex0 = (r0 - hurdle)[pk]
+            z0, _, _ = im_z(ex0)
+            lines.append(
+                f"    если бы ликвидаций не было: премия на P_pk {ex0.mean() * 52:.2%} годовых, z_IM {z0:.2f}"
+            )
     return lines
 
 
