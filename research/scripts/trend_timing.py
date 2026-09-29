@@ -568,6 +568,36 @@ def perf(r: pd.Series) -> dict:
     }
 
 
+# События для диагностики вклада: крах Terra (старая LUNA — инструмент до
+# разрыва номинала, ищется по биржевому символу base) и крах FTX.
+EVENTS = (("LUNAUSDT", "2022-05-09"), ("FTTUSDT", "2022-11-07"))
+
+
+def event_contributions(members: pd.DataFrame, events=EVENTS) -> list[tuple[str, float | None]]:
+    """Вклад монеты в D на дату: v · (w − 0.5) · r; None, если монеты нет в составе.
+
+    Ищется по base, а не по symbol: после И1 история до разрыва — отдельный
+    инструмент с суффиксом (LUNAUSDT~0), и символ его заранее не известен.
+    """
+    v = sleeve_weights(members)
+    out = []
+    for base, date in events:
+        mask = (members["base"] == base) & (members["date"] == pd.Timestamp(date, tz=UTC))
+        if not mask.any():
+            out.append((f"{base} {date}", None))
+            continue
+        idx = members.index[mask][0]
+        r = members.loc[idx]
+        out.append((f"{base} {date}", float(v.loc[idx] * (r["w"] - BENCHMARK) * r["r"])))
+    return out
+
+
+def top_weeks(series: pd.Series, ks=(1, 5, 10)) -> dict[int, float]:
+    """Сумма D за k лучших недель — печатается и при отрицательной сумме D."""
+    ordered = series.dropna().sort_values(ascending=False)
+    return {k: float(ordered.head(k).sum()) for k in ks}
+
+
 def diagnostics(weekly, members, data, panel, calendar, cuts, res) -> None:
     print("\n=== диагностика (вердикт не меняет) ===")
     net = weekly["net"]
@@ -639,13 +669,11 @@ def diagnostics(weekly, members, data, panel, calendar, cuts, res) -> None:
     for line in ec.phase_report(net.reindex(p), panel):
         print(line)
     s = net.reindex(p)
-    total = s.sum()
-    top = s.sort_values(ascending=False)
+    top = top_weeks(s)
     print(
-        "доля суммы D от лучших недель: "
-        + ", ".join(f"top-{k} {top.head(k).sum() / total:.0%}" for k in (1, 5, 10))
-        if total > 0
-        else f"сумма D на P ≤ 0 ({total:.4f})"
+        f"сумма D на P {s.sum():.4%}; лучшие недели дают: "
+        + ", ".join(f"top-{k} {v:.4%}" for k, v in top.items())
+        + f"; без 10 лучших сумма {s.sum() - top[10]:.4%}"
     )
     ac = [s.autocorr(k) for k in range(1, 5)]
     print("автокорреляция D на лагах 1–4: " + ", ".join(f"{a:.2f}" for a in ac))
@@ -658,14 +686,9 @@ def diagnostics(weekly, members, data, panel, calendar, cuts, res) -> None:
         f"IC_ts (корреляция w и r по монете, ≥ 26 недель): среднее {ic.mean():.3f}, "
         f"медиана {ic.median():.3f}, монет {ic.notna().sum()}"
     )
-    for sym, date in (("LUNAUSDT~1", "2022-05-09"), ("FTTUSDT", "2022-11-07")):
-        row = members[(members["symbol"] == sym) & (members["date"] == pd.Timestamp(date, tz=UTC))]
-        if len(row):
-            r = row.iloc[0]
-            v = float(sleeve_weights(members).loc[row.index[0]])
-            print(
-                f"  вклад {sym} {date}: w {r['w']:.3f}, r {r['r']:.1%}, в D {v * (r['w'] - 0.5) * r['r']:.4%}"
-            )
+    for label, value in event_contributions(members, EVENTS):
+        text = "не в составе" if value is None else f"в D {value:.4%}"
+        print(f"  вклад {label}: {text}")
 
 
 # ════════════════════════════════════════════════════════════════

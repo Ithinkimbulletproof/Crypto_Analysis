@@ -499,3 +499,34 @@ class TestPowerScript:
         assert len(pw.P_DATES) - pw.POST_TROUGH == tt.EXPECTED_WEEKS["P_post"]
         assert pw.P_DATES[pw.BEAR[0]].tz_localize("UTC") == tt.BEAR_START
         assert pw.P_DATES[pw.BEAR[1]].tz_localize("UTC") == tt.BEAR_END
+
+
+class TestDiagnosticsAfterReview:
+    """Дефекты диагностики, найденные ревью после шага 2; вердикт они не меняют.
+    Тесты написаны до исправления и падают на старом коде (там функций не было,
+    а вклад LUNA искался по символу LUNAUSDT~1, которого нет: инструмент до
+    разрыва называется LUNAUSDT~0)."""
+
+    def test_event_contribution_finds_pre_break_instrument(self):
+        members = pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2022-05-09", tz="UTC")] * 2,
+                "symbol": ["LUNAUSDT~0", "BTCUSDT"],
+                "base": ["LUNAUSDT", "BTCUSDT"],
+                "w": [0.0, 1.0],
+                "r": [-1.0, 0.0],
+                "rvol_30": [0.05, 0.025],
+            }
+        )
+        out = dict(
+            tt.event_contributions(members, (("LUNAUSDT", "2022-05-09"), ("FTTUSDT", "2022-11-07")))
+        )
+        v = min(tt.SIGMA_REF / 0.05, 1.0) / 2
+        assert out["LUNAUSDT 2022-05-09"] == pytest.approx(v * (0.0 - 0.5) * -1.0)
+        assert out["FTTUSDT 2022-11-07"] is None  # не в составе — печатается явно
+
+    def test_top_weeks_reported_when_sum_negative(self):
+        s = pd.Series([0.03, -0.05, 0.01, -0.02, 0.005])
+        top = tt.top_weeks(s, ks=(1, 2))
+        assert top[1] == pytest.approx(0.03)
+        assert top[2] == pytest.approx(0.04)
