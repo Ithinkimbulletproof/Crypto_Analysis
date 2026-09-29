@@ -135,9 +135,11 @@ class Command(BaseCommand):
                 avg_pnl=("virtual_pnl", "mean"),
                 pf=(
                     "virtual_pnl",
-                    lambda s: float(s[s > 0].sum() / abs(s[s < 0].sum()))
-                    if (s < 0).any()
-                    else float("inf"),
+                    lambda s: (
+                        float(s[s > 0].sum() / abs(s[s < 0].sum()))
+                        if (s < 0).any()
+                        else float("inf")
+                    ),
                 ),
             )
             .sort_values("avg_pnl", ascending=False)

@@ -1,5 +1,10 @@
 # Кросс-секционная альфа на крипторынке: отрицательный результат
 
+[![CI](https://github.com/ithinkimbulletproof/crypto_analysis/actions/workflows/ci.yml/badge.svg)](https://github.com/ithinkimbulletproof/crypto_analysis/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+[![Ruff](https://img.shields.io/badge/lint-ruff-261230)](https://github.com/astral-sh/ruff)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Количественное исследование на дневных данных 604 монет за 2021–2026 и инженерная система полного цикла
 на Django, из которой оно выросло. Python 3.12; исследование — `pandas`/`numpy`/`scipy`/`statsmodels`,
 без базы и без фреймворка; система — Django 5.2, PostgreSQL, бустинг, исполнение на Bybit. 80 183
@@ -259,7 +264,7 @@ TSM незначим на всех горизонтах (t = 1.11 … 1.82), н�
 
 ```bash
 pip install -r crypto_project/requirements-dev.txt
-pytest                                        # 1960 тестов, из корня, без переменных окружения
+pytest                                        # 2040 тестов, из корня, без переменных окружения
 ruff check . && ruff format --check .
 python -m research.scripts.run_pipeline       # данные исследования одной командой (--plan, --force)
 ```
