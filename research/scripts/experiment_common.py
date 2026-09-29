@@ -124,9 +124,13 @@ def split_pre_break_history(panel: pd.DataFrame, breaks: pd.DataFrame) -> pd.Dat
     return out
 
 
-def load_panel_split() -> pd.DataFrame:
-    """Панель как в build_universe.load_panel, но с И1 вместо удаления истории."""
-    panel = pd.read_parquet(bu.PANEL)
+def load_panel_split(path=None) -> pd.DataFrame:
+    """Панель как в build_universe.load_panel, но с И1 вместо удаления истории.
+
+    path — другой файл панели (попытка 35 читает панель с 2017-08); по
+    умолчанию — панель закрытого исследования.
+    """
+    panel = pd.read_parquet(bu.PANEL if path is None else path)
     panel["date"] = pd.to_datetime(panel["date"], utc=True)
     excluded = bu.non_coin_symbols(set(panel["symbol"].unique()))
     panel = panel[~panel["symbol"].isin(excluded)]

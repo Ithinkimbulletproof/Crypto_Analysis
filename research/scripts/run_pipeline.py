@@ -53,6 +53,9 @@ class Step:
     outputs: tuple[str, ...]
     stop_valve: bool = False
     needs: tuple[str, ...] = field(default_factory=tuple)
+    # Модуль и аргументы, если шаг — тот же скрипт с другими опциями.
+    module: str = ""
+    args: tuple[str, ...] = field(default_factory=tuple)
 
 
 # Порядок установлен эмпирически: именно в нём сборка проходит на чистом клоне.
@@ -118,6 +121,20 @@ STEPS: tuple[Step, ...] = (
             "costs/funding.parquet",
         ),
     ),
+    Step(
+        "build_daily_panel_2017",
+        "дневные бары с 2017-08 в отдельный файл — для попытки 35 (MA200 и выборка до T2)",
+        ("panel/daily_ohlcv_usdt_2017.parquet",),
+        # Код 1 здесь — найденная аномалия, а не сбой: файл пишется до проверки
+        # качества, и в архиве до 2021 есть одна несогласованная строка
+        # (AUDUSDT 2020-11-13, close выше high) — у фиатной пары, которую
+        # попытка 35 исключает. Сама попытка повторяет проверку качества на
+        # своей вселенной, и там любая проблема — поломка.
+        stop_valve=True,
+        needs=("universe/listing_calendar_usdt.parquet",),
+        module="build_daily_panel",
+        args=("--start-month", "2017-08", "--out", "panel/daily_ohlcv_usdt_2017.parquet"),
+    ),
 )
 
 
@@ -138,7 +155,7 @@ def _run(step: Step) -> tuple[str, float]:
     started = time.monotonic()
     # Модуль запуска фиксирован кодом, а не вводом пользователя.
     proc = subprocess.run(
-        [sys.executable, "-m", f"research.scripts.{step.name}"],
+        [sys.executable, "-m", f"research.scripts.{step.module or step.name}", *step.args],
         check=False,
     )
     elapsed = time.monotonic() - started
