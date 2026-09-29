@@ -342,13 +342,23 @@ class TestFundingWindow:
 # ════════════════════════════════════════════════════════════════
 
 
-def _pair(spot=None, perp=None, high=None, alive=None, rate=None, spot_end=7, perp_end=7):
+def _pair(
+    spot=None,
+    perp=None,
+    high=None,
+    alive=None,
+    rate=None,
+    spot_end=7,
+    perp_end=7,
+    spot_dies=False,
+    perp_dies=False,
+):
     spot = np.array(spot if spot is not None else [100.0] * 8)
     perp = np.array(perp if perp is not None else [100.0] * 8)
     high = np.array(high if high is not None else perp)
     alive = np.array(alive if alive is not None else [True] * 8)
     rate = np.array(rate if rate is not None else [0.0] * 8)
-    return ce.simulate_pair(spot, perp, high, alive, rate, spot_end, perp_end)
+    return ce.simulate_pair(spot, perp, high, alive, rate, spot_end, perp_end, spot_dies, perp_dies)
 
 
 class TestCarryPair:
@@ -381,10 +391,12 @@ class TestCarryPair:
         week = _pair(spot=spot, perp=perp, high=high, rate=rate)
         # порог (2 + Φ)/1.1: день 3 — Φ = 0.01 + 0.012 = 0.022, порог 183.8 → 185 ликвидирует
         assert week.liquidated
-        assert week.perp_leg == -1.0
         # до дня 3: 0.01 × 1 + 0.01 × 1.2; день 3 — только отрицательная часть −0.02 × 1.5
         assert week.funding == pytest.approx(0.01 + 0.012 - 0.03)
         assert week.r_spot == pytest.approx(1.1), "спот держится до t+7 без хеджа"
+        # счёт перпа обнуляется целиком, вместе с фондированием на нём
+        assert week.total == pytest.approx(1.1 - 1.0)
+        assert week.perp_leg == pytest.approx(-1.0 - week.funding)
 
     def test_no_liquidation_just_below_threshold(self):
         high = [100.0, 181.0, 100, 100, 100, 100, 100, 100]
@@ -393,20 +405,44 @@ class TestCarryPair:
     def test_spot_death_closes_both_legs(self):
         spot = [100.0, 90, 80, np.nan, np.nan, np.nan, np.nan, np.nan]
         perp = [100.0, 91, 79, 60, 60, 60, 60, 60]
-        week = _pair(spot=spot, perp=perp, high=perp, spot_end=2, rate=[0] + [0.001] * 7)
+        week = _pair(
+            spot=spot, perp=perp, high=perp, spot_end=2, spot_dies=True, rate=[0] + [0.001] * 7
+        )
         assert week.d_star == 2 and week.spot_died and not week.perp_died
+        assert week.spot_closed and week.perp_closed
         assert week.r_spot == pytest.approx(-0.2)
         assert week.r_perp == pytest.approx(-0.21)
         assert week.funding == pytest.approx(0.001 + 0.001 * 0.91)
 
     def test_perp_death(self):
-        week = _pair(perp_end=3)
+        week = _pair(perp_end=3, perp_dies=True)
         assert week.d_star == 3 and week.perp_died and not week.spot_died
 
-    def test_unit_break(self):
-        perp = [100.0, 100, 100, 100, 1_000, 1_000, 1_000, 1_000]
-        week = _pair(perp=perp, high=perp)
-        assert week.unit_break
+    def test_death_exactly_at_t_plus_7_closes_in_week(self):
+        """И2: окно (t, t+7] включает t+7 — утроенный спред и закрытие в эту неделю."""
+        week = _pair(spot_end=7, spot_dies=True)
+        assert week.spot_died and week.spot_closed and week.perp_closed
+        assert week.d_star == 7
+
+    def test_unit_break_needs_a_pause(self):
+        perp = [100.0, 100, 100, np.nan, 1_000, 1_000, 1_000, 1_000]
+        alive = [True, True, True, False, True, True, True, True]
+        assert _pair(perp=perp, high=perp, alive=alive).broken == "разрыв единиц"
+
+    def test_basis_blowout_without_pause_is_not_a_unit_break(self):
+        """Крах Terra: перп 0.0080 при споте 0.00032 — настоящий базис, а не смена единиц."""
+        spot = [30.0, 10, 1, 0.00032, 0.0003, 0.0003, 0.0003, 0.0003]
+        perp = [30.0, 10, 1, 0.0080, 0.007, 0.007, 0.007, 0.007]
+        week = _pair(spot=spot, perp=perp, high=perp)
+        assert not week.broken
+        assert week.basis == pytest.approx((0.0003 / 30 - 1) - (0.007 / 30 - 1))
+
+    def test_stale_perp_close_is_breakage(self):
+        """Нельзя закрывать перп по «последней известной» цене при свежем споте."""
+        perp = [100.0, 100, 100, 100, 100, np.nan, np.nan, np.nan]
+        alive = [True] * 5 + [False] * 3
+        week = _pair(perp=perp, high=perp, alive=alive)
+        assert week.broken == "нет цены на выходе"
 
     def test_missing_price_day(self):
         perp = [100.0, np.nan, 100, 100, 100, 100, 100, 100]
@@ -435,6 +471,7 @@ def _market(prices: dict[str, list[float]], rates: dict[str, list[float]], start
         rate=rate,
         spot_last=pd.Series(dict.fromkeys(prices, days[-1])),
         perp_last=pd.DataFrame({s: [days[-1]] * n for s in prices}, index=days),
+        panel_end=days[-1],
     )
     market.day_pos = {d: i for i, d in enumerate(days)}
     return market
@@ -465,9 +502,10 @@ class TestCarryPortfolio:
         assert weekly.iloc[0]["fee"] + weekly.iloc[0]["spread"] == pytest.approx(
             (spot_rate + perp_rate) * ce.CAPITAL / (2 * ce.CAPITAL)
         )
-        # неделя 2: возврат к 1:1:1 после +10% — объём 10% на каждой ноге
+        # неделя 2: возврат к 1:1:1 после +10% — объём 10% на каждой ноге; неделя
+        # последняя, поэтому позиции ещё и закрываются в ней же
         assert weekly.iloc[1]["fee"] + weekly.iloc[1]["spread"] == pytest.approx(
-            (spot_rate + perp_rate) * 0.1 * ce.CAPITAL / (2 * ce.CAPITAL)
+            (spot_rate + perp_rate) * (0.1 + 1.0) * ce.CAPITAL / (2 * ce.CAPITAL)
         )
         assert weekly["gross"].tolist() == pytest.approx([0.0, 0.0])
         assert counters["пар-недель"] == 2
@@ -612,6 +650,87 @@ class TestTakerDirection:
         frame = _b_frame()
         frame["mom_7"] = frame["ti7"] * 3 + 1
         assert tf.momentum_rho(frame) == pytest.approx(1.0)
+
+
+class TestPerpLife:
+    def _perp(self, alive_days: list[int], dead_days: list[int]) -> pd.DataFrame:
+        days = _days("2024-01-01", 60)
+        rows = [
+            {"symbol": "XUSDT", "perp": "XUSDT", "date": days[d], "alive": True} for d in alive_days
+        ] + [
+            {"symbol": "XUSDT", "perp": "XUSDT", "date": days[d], "alive": False} for d in dead_days
+        ]
+        return pd.DataFrame(rows)
+
+    def test_relisted_contract_dies_at_first_life_end(self):
+        perp = self._perp(list(range(3)) + list(range(30, 40)), list(range(3, 30)))
+        ends = ce.alive_run_end(perp)
+        living = perp[perp["alive"]].sort_values(["perp", "date"])
+        by_date = dict(zip(living["date"], ends.loc[living.index], strict=True))
+        assert by_date[pd.Timestamp("2024-01-01", tz="UTC")] == pd.Timestamp("2024-01-03", tz="UTC")
+        assert by_date[pd.Timestamp("2024-02-05", tz="UTC")] == pd.Timestamp("2024-02-09", tz="UTC")
+
+    def test_short_hole_stays_inside_life(self):
+        perp = self._perp([d for d in range(20) if d not in (5, 6, 7)], [])
+        ends = ce.alive_run_end(perp)
+        assert ends.nunique() == 1
+
+
+class TestCalendarGuard:
+    def test_registered_calendar_passes(self):
+        ec.check_calendar(pd.date_range("2021-03-08", "2026-08-24", freq="7D", tz="UTC"))
+
+    def test_longer_sample_is_breakage(self):
+        with pytest.raises(RuntimeError, match="календарь"):
+            ec.check_calendar(pd.date_range("2021-03-08", "2026-09-21", freq="7D", tz="UTC"))
+
+    def test_subperiod_has_upper_bound(self):
+        idx = pd.date_range("2026-08-17", periods=4, freq="7D", tz="UTC")
+        net = pd.Series([0.01, -0.01, 5.0, 5.0], index=idx)
+        # после SAMPLE_END — только две недели; Sharpe по ним не считается (мало)
+        assert np.isnan(ec.subperiod_sharpe(net))
+
+    def test_nan_inside_computed_week_is_breakage(self):
+        cal = pd.DatetimeIndex(["2024-01-01", "2024-01-08"], tz="UTC")
+        weekly = pd.DataFrame({"net": [np.nan]}, index=cal[:1])
+        with pytest.raises(RuntimeError, match="NaN"):
+            ec.on_calendar(weekly, cal)
+
+
+class TestPerpGaps:
+    def _bars(self, days: list[str], trades: list[int]) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "symbol": "GRTUSDT",
+                "date": pd.to_datetime(days, utc=True),
+                "trades": trades,
+            }
+        )
+
+    def test_interior_gaps(self):
+        bars = self._bars(["2022-02-24", "2022-02-25", "2022-03-01"], [1, 1, 1])
+        assert fp.interior_gaps(bars) == [
+            ("GRTUSDT", "2022-02-26"),
+            ("GRTUSDT", "2022-02-27"),
+            ("GRTUSDT", "2022-02-28"),
+        ]
+
+    def test_funded_gap_between_live_bars_is_breakage(self):
+        bars = self._bars(["2022-02-25", "2022-03-01"], [1, 1])
+        gaps = fp.interior_gaps(bars)
+        funding = pd.DataFrame(
+            {"symbol": "GRTUSDT", "date": pd.to_datetime(["2022-02-26"], utc=True)}
+        )
+        assert fp.unfilled_funded_days(bars, gaps, funding) == [("GRTUSDT", "2022-02-26")]
+
+    def test_gap_inside_dead_period_is_not_breakage(self):
+        """ICPUSDT 2022-09: плоские бары до дыры, повторный листинг после."""
+        bars = self._bars(["2022-09-21", "2022-09-27"], [0, 5])
+        gaps = fp.interior_gaps(bars)
+        funding = pd.DataFrame(
+            {"symbol": "GRTUSDT", "date": pd.to_datetime(["2022-09-23"], utc=True)}
+        )
+        assert fp.unfilled_funded_days(bars, gaps, funding) == []
 
 
 # ════════════════════════════════════════════════════════════════

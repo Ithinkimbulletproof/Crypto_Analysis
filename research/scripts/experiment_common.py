@@ -45,6 +45,15 @@ NW_LAGS = 8
 # понедельников. Задан ДАТОЙ, чтобы пропуски в ряде эксперимента его не сдвигали.
 SUBPERIOD_START = pd.Timestamp("2022-09-12", tz="UTC")
 
+# Выборка зафиксирована предрегистрацией: 286 понедельников 2021-03-08 ..
+# 2026-08-24, из них 207 в подпериоде. Данные обрезаются по концу недели
+# удержания последней даты, чтобы дозагрузка архива не сдвинула ни календарь,
+# ни правило делистинга «последний бар раньше конца панели».
+SAMPLE_END = pd.Timestamp("2026-08-24", tz="UTC")
+PANEL_END = SAMPLE_END + pd.Timedelta(days=7)
+EXPECTED_WEEKS = 286
+EXPECTED_SUBPERIOD_WEEKS = 207
+
 # Границы «t не доказан» / «нет эффекта» в таблицах исходов.
 T_WEAK = 1.0
 
@@ -60,7 +69,27 @@ PRE_BREAK_SEP = "~"
 
 
 def verdict_threshold() -> float:
+    """trial_threshold_sigma(34) = 2.1245; в README округлённо 2.125."""
     return trial_threshold_sigma(TRIALS_AB)
+
+
+def check_calendar(calendar: pd.DatetimeIndex) -> None:
+    """Поломка, если календарь не тот, что зарегистрирован."""
+    problems = []
+    if len(calendar) != EXPECTED_WEEKS:
+        problems.append(f"недель {len(calendar)} вместо {EXPECTED_WEEKS}")
+    if len(calendar) and calendar[-1] != SAMPLE_END:
+        problems.append(f"последняя дата {calendar[-1]:%Y-%m-%d} вместо {SAMPLE_END:%Y-%m-%d}")
+    start = dw.MIN_TRAIN_WEEKS + dw.PURGE_WEEKS
+    if len(calendar) > start and calendar[start] != SUBPERIOD_START:
+        problems.append(f"дата {start} — {calendar[start]:%Y-%m-%d}, а не начало подпериода")
+    inside = int(((calendar >= SUBPERIOD_START) & (calendar <= SAMPLE_END)).sum())
+    if inside != EXPECTED_SUBPERIOD_WEEKS:
+        problems.append(f"в подпериоде {inside} недель вместо {EXPECTED_SUBPERIOD_WEEKS}")
+    if problems:
+        raise RuntimeError(
+            "поломка: календарь не совпадает с предрегистрацией — " + "; ".join(problems)
+        )
 
 
 # ════════════════════════════════════════════════════════════════
@@ -260,7 +289,8 @@ def prepare_corrected(
     Без with_returns доходности выхода удаляются из таблицы: шаг 1 прогона
     (санитарный отчёт) не должен иметь к ним доступа даже случайно.
     """
-    panel = bu.add_rolling_features(load_panel_split())
+    panel = load_panel_split()
+    panel = bu.add_rolling_features(panel[panel["date"] <= PANEL_END].copy())
     panel["range"] = (panel["high"] - panel["low"]) / panel["close"]
     computed = fx.compute(panel)
     universe = build_corrected_universe(panel)
@@ -269,6 +299,7 @@ def prepare_corrected(
     data = data.merge(panel[["symbol", "date", "range"]], on=["symbol", "date"], how="left")
 
     perp = load_perp()
+    perp = perp[perp["date"] <= PANEL_END].copy()
     funding = alive_funding(perp)
     data["shortable"] = attach_alive(data, perp)
     data["spread"] = ev.spread_estimate(data)
@@ -312,12 +343,26 @@ def verdict_t(series: pd.Series) -> float:
 
 
 def on_calendar(weekly: pd.DataFrame, calendar: pd.DatetimeIndex) -> pd.DataFrame:
-    """Недельный ряд на полном календаре: дата без позиции — нули, а не пропуск."""
-    return weekly.reindex(calendar).fillna(0.0)
+    """Недельный ряд на полном календаре: дата без позиции — нули, а не пропуск.
+
+    Нулями заполняются только ОТСУТСТВУЮЩИЕ даты; NaN внутри посчитанной недели
+    — поломка, а не ноль.
+    """
+    if weekly.isna().any().any():
+        bad = weekly[weekly.isna().any(axis=1)].index
+        raise RuntimeError(f"поломка: NaN в посчитанных неделях {list(bad[:5])}")
+    out = weekly.reindex(calendar)
+    return out.fillna(0.0)
+
+
+def missing_weeks(weekly: pd.DataFrame, calendar: pd.DatetimeIndex) -> int:
+    """Сколько дат календаря ряд не покрыл (они идут в ряд нулями)."""
+    return len(calendar.difference(weekly.index))
 
 
 def subperiod_sharpe(net: pd.Series) -> float:
-    return annualized_sharpe(net[net.index >= SUBPERIOD_START])
+    inside = (net.index >= SUBPERIOD_START) & (net.index <= SAMPLE_END)
+    return annualized_sharpe(net[inside])
 
 
 def subperiod_passes(sharpe: float) -> bool:

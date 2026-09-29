@@ -1,8 +1,8 @@
 """Эксперимент A (попытка 33): cash-and-carry с отбором по прогнозу фондирования.
 
-Спецификация — README, раздел «Эксперименты A и B: предрегистрация». Здесь она
-исполняется, а не придумывается: каждое правило ниже ссылается на строку
-таблицы «Конструкция».
+Спецификация — README, раздел «Эксперименты A и B: предрегистрация», с
+уточнениями шага 1. Здесь она исполняется, а не придумывается: каждое правило
+ниже ссылается на строку таблицы «Конструкция».
 
 Пара — лонг спот + шорт USD-M перп той же монеты с плечом 1×: спот = номинал
 шорта = обеспечение. Доход пары за неделю на единицу номинала:
@@ -15,9 +15,9 @@
 где оно издержка.
 
 Отбор: на дату t допускаются монеты вселенной с И1–И2, у которых перп жив в
-день t и жив с начислением в каждый из 30 дней t-29..t. Прогноз F — среднее
-дневной суммы начислений за эти 30 дней. Держится верхний квинтиль F, равные
-веса, знак F не фильтруется.
+день t, жив с начислением в каждый из 30 дней t-29..t и не умирает в сам день
+t. Прогноз F — среднее дневной суммы начислений за эти 30 дней. Держится
+верхняя корзина F, равные веса, знак F не фильтруется.
 
 Прогон в два шага (README, «Один прогон»):
     python -m research.scripts.carry_experiment --sanity   # без доходностей
@@ -71,15 +71,15 @@ class PairWeek:
     """Итог пары за неделю, всё на единицу номинала."""
 
     r_spot: float = 0.0
-    perp_leg: float = 0.0  # −r_перп или −1 при ликвидации
+    perp_leg: float = 0.0  # −r_перп; при ликвидации — весь счёт перпа
     funding: float = 0.0
     r_perp: float = 0.0
     liquidated: bool = False
-    unit_break: bool = False
+    broken: str = ""  # причина исключения пары-недели как поломки данных
     d_star: int = HOLD_DAYS
     spot_exit: int = HOLD_DAYS
-    spot_closed_early: bool = False
-    perp_closed_early: bool = False
+    spot_closed: bool = False  # спот продан внутри недели t
+    perp_closed: bool = False  # перп откуплен внутри недели t
     spot_died: bool = False
     perp_died: bool = False
     held_days: int = 0
@@ -101,6 +101,21 @@ def _last_finite(values: np.ndarray, upto: int) -> float:
     return float(window[finite[-1]]) if finite.size else float("nan")
 
 
+def _unit_break(spot: np.ndarray, perp: np.ndarray, alive: np.ndarray, d_star: int) -> bool:
+    """Разрыв единиц: перп/спот вне [1/5, 5] И в окне есть пропуск торгов.
+
+    Смена единиц всегда идёт через остановку торгов (как у redenomination_breaks);
+    без пропуска такое отношение — настоящий разлёт базиса (крах Terra
+    2022-05-12: перп 0.0080 при споте 0.00032), и исключать его нельзя.
+    """
+    span = slice(0, d_star + 1)
+    both = np.isfinite(spot[span]) & np.isfinite(perp[span])
+    ratio = perp[span][both] / spot[span][both]
+    outside = ratio.size and ((ratio > REDENOM_JUMP).any() or (ratio < 1.0 / REDENOM_JUMP).any())
+    paused = (~np.isfinite(spot[1 : d_star + 1])).any() or (~alive[1 : d_star + 1]).any()
+    return bool(outside and paused)
+
+
 def simulate_pair(
     spot: np.ndarray,
     perp: np.ndarray,
@@ -109,28 +124,29 @@ def simulate_pair(
     rate: np.ndarray,
     spot_end: int,
     perp_end: int,
+    spot_dies: bool = False,
+    perp_dies: bool = False,
 ) -> PairWeek:
     """Пара от close дня t (индекс 0) до close t+7 (индекс 7).
 
     spot, perp, perp_high — цены по дням (NaN, где бара нет или перп не жив);
     rate — начисление дня (NaN, где его нет); alive — перп жив в этот день;
-    spot_end и perp_end — индекс последнего бара ноги, если она умирает внутри
-    окна, иначе 7. Строки README: «выход раньше t+7», «ликвидация», «gross»,
-    «разрыв единиц перпа».
+    spot_end и perp_end — индекс последнего бара ноги в окне (7, если нога
+    переживает окно); spot_dies и perp_dies — нога умирает в окне (t, t+7],
+    ВКЛЮЧАЯ t+7 (И2). Строки README: «выход раньше t+7», «ликвидация»,
+    «gross», «разрыв единиц перпа».
     """
     out = PairWeek()
     d_star = min(spot_end, perp_end, HOLD_DAYS)
     out.d_star = d_star
     s0, p0 = spot[0], perp[0]
 
-    both = np.isfinite(spot[: d_star + 1]) & np.isfinite(perp[: d_star + 1])
-    ratio = perp[: d_star + 1][both] / spot[: d_star + 1][both]
-    if ratio.size and ((ratio > REDENOM_JUMP).any() or (ratio < 1.0 / REDENOM_JUMP).any()):
-        out.unit_break = True
+    if _unit_break(spot, perp, alive, d_star):
+        out.broken = "разрыв единиц"
         return out
 
     phi = 0.0
-    liquidated_on = None
+    liquidated = False
     for d in range(1, d_star + 1):
         out.held_days += 1
         if not alive[d]:
@@ -142,30 +158,42 @@ def simulate_pair(
         if not np.isfinite(rate[d]):
             out.missing_funding_days += 1
         if perp_high[d] >= threshold:
-            liquidated_on = d
+            liquidated = True
             out.funding += min(0.0, accrual)
             break
         out.funding += accrual
         phi += accrual
 
-    if liquidated_on is not None:
+    if liquidated:
+        # Ликвидация обнуляет счёт перпа целиком: обеспечение вместе с
+        # накопленным на нём фондированием. Доход пары = r_спот − 1;
+        # фондирование показывается отдельной статьёй, поэтому оно же и
+        # вычитается из перповой ноги.
         out.liquidated = True
-        out.perp_leg = -1.0
+        out.perp_leg = -1.0 - out.funding
         out.spot_exit = min(spot_end, HOLD_DAYS)
-        out.r_spot = _last_finite(spot, out.spot_exit) / s0 - 1.0
-        out.spot_closed_early = out.spot_exit < HOLD_DAYS
-        out.spot_died = spot_end < HOLD_DAYS
+        if not np.isfinite(spot[out.spot_exit]):
+            out.broken = "нет цены спота на выходе"
+            return out
+        out.r_spot = spot[out.spot_exit] / s0 - 1.0
+        out.spot_died = spot_dies
+        out.spot_closed = out.spot_exit < HOLD_DAYS or spot_dies
         return out
 
+    # Выход обеих ног по close дня d*: цена обязана быть именно этого дня,
+    # «последняя известная» перпа при свежем споте — это непокрытый спот.
+    if not (np.isfinite(spot[d_star]) and np.isfinite(perp[d_star])):
+        out.broken = "нет цены на выходе"
+        return out
     out.spot_exit = d_star
-    out.r_spot = _last_finite(spot, d_star) / s0 - 1.0
-    out.r_perp = _last_finite(perp, d_star) / p0 - 1.0
+    out.r_spot = spot[d_star] / s0 - 1.0
+    out.r_perp = perp[d_star] / p0 - 1.0
     out.perp_leg = -out.r_perp
-    early = d_star < HOLD_DAYS
-    out.spot_closed_early = early
-    out.perp_closed_early = early
-    out.spot_died = spot_end == d_star and early
-    out.perp_died = perp_end == d_star and early
+    out.spot_died = spot_dies and spot_end == d_star
+    out.perp_died = perp_dies and perp_end == d_star
+    closed = d_star < HOLD_DAYS or out.spot_died or out.perp_died
+    out.spot_closed = closed
+    out.perp_closed = closed
     return out
 
 
@@ -185,8 +213,23 @@ class Market:
     alive: pd.DataFrame
     rate: pd.DataFrame
     spot_last: pd.Series
-    perp_last: pd.DataFrame  # последний живой день контракта на каждую дату
+    perp_last: pd.DataFrame  # конец текущего периода жизни перпа на каждую живую дату
+    panel_end: pd.Timestamp
     day_pos: dict = field(default_factory=dict)
+
+
+def alive_run_end(perp: pd.DataFrame) -> pd.Series:
+    """Для каждого живого бара — последний день его периода жизни.
+
+    Период жизни контракта кончается там, где за живым баром следует пауза
+    дольше недели удержания: так распознаётся делистинг перпа, который потом
+    вернули под тем же символом (SLPUSDT 2024-05-15, LITUSDT 2025-01-31).
+    Короткая дыра внутри жизни остаётся пропуском цены, а не смертью.
+    """
+    living = perp[perp["alive"]].sort_values(["perp", "date"])
+    gap = living.groupby("perp")["date"].diff().dt.days
+    run = (gap.isna() | (gap > HOLD_DAYS)).astype(int).groupby(living["perp"]).cumsum()
+    return living.groupby([living["perp"], run])["date"].transform("max")
 
 
 def build_market(panel: pd.DataFrame, perp: pd.DataFrame, funding: pd.DataFrame) -> Market:
@@ -202,10 +245,8 @@ def build_market(panel: pd.DataFrame, perp: pd.DataFrame, funding: pd.DataFrame)
     alive = perp_close.notna()
     rate = funding.pivot_table(index="date", columns="symbol", values="funding_daily").reindex(days)
     rate = rate.reindex(columns=perp_close.columns)
-    contract_last = living.groupby("perp")["date"].max()
-    last = perp.assign(last=perp["perp"].map(contract_last))
-    perp_last = last.pivot_table(index="date", columns="symbol", values="last", aggfunc="max")
-    perp_last = perp_last.reindex(days)
+    ends = living.assign(last=alive_run_end(perp))
+    perp_last = ends.pivot_table(index="date", columns="symbol", values="last", aggfunc="max")
     market = Market(
         days=days,
         spot=spot,
@@ -214,30 +255,45 @@ def build_market(panel: pd.DataFrame, perp: pd.DataFrame, funding: pd.DataFrame)
         alive=alive,
         rate=rate,
         spot_last=panel.groupby("symbol")["date"].max(),
-        perp_last=perp_last,
+        perp_last=perp_last.reindex(days),
+        panel_end=max(panel["date"].max(), perp["date"].max()),
     )
     market.day_pos = {d: i for i, d in enumerate(days)}
     return market
 
 
-def eligible_rows(data: pd.DataFrame, market: Market) -> pd.DataFrame:
-    """Строки вселенной, допущенные к отбору A, с прогнозом F.
+def eligible_rows(data: pd.DataFrame, market: Market) -> tuple[pd.DataFrame, dict]:
+    """Строки вселенной, допущенные к отбору A, с прогнозом F, и счётчики отсева.
 
-    Перп жив в день t и жив с начислением в каждый из 30 дней t-29..t;
-    F — среднее дневной суммы начислений за эти дни. Пропусков в окне нет по
-    построению, поэтому нулём ничего не заполняется.
+    Перп жив в день t и жив с начислением в каждый из 30 дней t-29..t; F —
+    среднее дневной суммы начислений за эти дни, пропусков в окне нет по
+    построению. Перп, чей период жизни кончается в сам день t, не допускается:
+    торги остановлены внутри дня, вход по close t невозможен — то же
+    основание, что у И2 для спота (уточнение шага 1).
     """
     good = market.alive & market.rate.notna()
     full = good.astype(float).rolling(FUNDING_WINDOW_DAYS, min_periods=FUNDING_WINDOW_DAYS).sum()
     mean = market.rate.rolling(FUNDING_WINDOW_DAYS, min_periods=FUNDING_WINDOW_DAYS).mean()
-    ok_long = full.stack().rename("n_good").reset_index()
-    ok_long.columns = ["date", "base", "n_good"]
-    f_long = mean.stack().rename("F").reset_index()
-    f_long.columns = ["date", "base", "F"]
-    rows = data[data["shortable"]].merge(ok_long, on=["date", "base"], how="left")
+    last = market.perp_last
+
+    def long(frame: pd.DataFrame, name: str) -> pd.DataFrame:
+        out = frame.stack().rename(name).reset_index()
+        out.columns = ["date", "base", name]
+        return out
+
+    shortable = data[data["shortable"]]
+    rows = shortable.merge(long(full, "n_good"), on=["date", "base"], how="left")
     rows = rows[rows["n_good"] == FUNDING_WINDOW_DAYS]
-    rows = rows.merge(f_long, on=["date", "base"], how="left")
-    return rows.dropna(subset=["F"]).reset_index(drop=True)
+    rows = rows.merge(long(mean, "F"), on=["date", "base"], how="left")
+    rows = rows.merge(long(last, "perp_last"), on=["date", "base"], how="left")
+    dies_at_entry = rows["perp_last"] == rows["date"]
+    counts = {
+        "шортабельных строк": len(shortable),
+        "без полного окна 30 дней": len(shortable) - int(dies_at_entry.size),
+        "перп умирает в день t": int(dies_at_entry.sum()),
+    }
+    rows = rows[~dies_at_entry].dropna(subset=["F"]).reset_index(drop=True)
+    return rows, counts
 
 
 def realized_funding(rows: pd.DataFrame, market: Market) -> pd.Series:
@@ -249,6 +305,7 @@ def realized_funding(rows: pd.DataFrame, market: Market) -> pd.Series:
 
 
 def pair_inputs(market: Market, symbol: str, base: str, t: pd.Timestamp) -> tuple:
+    """Дневные ряды пары на [t, t+7] и то, умирает ли каждая нога в окне."""
     i = market.day_pos[t]
     sl = slice(i, i + HOLD_DAYS + 1)
     spot = market.spot[symbol].to_numpy()[sl]
@@ -256,11 +313,16 @@ def pair_inputs(market: Market, symbol: str, base: str, t: pd.Timestamp) -> tupl
     high = market.perp_high[base].to_numpy()[sl]
     alive = market.alive[base].to_numpy()[sl]
     rate = market.rate[base].to_numpy()[sl]
+    horizon = t + pd.Timedelta(days=HOLD_DAYS)
+
     spot_last = market.spot_last[symbol]
     spot_end = min(HOLD_DAYS, (spot_last - t).days)
+    spot_dies = bool(spot_last <= horizon and spot_last < market.panel_end)
+
     perp_last = market.perp_last[base].iloc[i]
-    perp_end = HOLD_DAYS if pd.isna(perp_last) else min(HOLD_DAYS, (perp_last - t).days)
-    return spot, perp, high, alive, rate, spot_end, perp_end
+    perp_end = min(HOLD_DAYS, (perp_last - t).days)
+    perp_dies = bool(perp_last <= horizon and perp_last < market.panel_end)
+    return spot, perp, high, alive, rate, spot_end, perp_end, spot_dies, perp_dies
 
 
 # ════════════════════════════════════════════════════════════════
@@ -284,6 +346,27 @@ def _charge(book: dict, rates: dict, volume: float) -> None:
         book[item] += rate * volume
 
 
+def _empty_book() -> dict:
+    return {
+        "gross": 0.0,
+        "basis": 0.0,
+        "funding": 0.0,
+        "fee": 0.0,
+        "spread": 0.0,
+        "slippage": 0.0,
+        "delisting": 0.0,
+    }
+
+
+def _record(t: pd.Timestamp, n: int, book: dict) -> dict:
+    capital = 2.0 * CAPITAL
+    costs = book["fee"] + book["spread"] + book["slippage"] + book["delisting"]
+    out = {"date": t, "n": n}
+    out.update({key: value / capital for key, value in book.items()})
+    out["net"] = (book["gross"] - costs) / capital
+    return out
+
+
 def run_portfolio(
     rows: pd.DataFrame,
     selected: pd.DataFrame,
@@ -295,7 +378,9 @@ def run_portfolio(
     rows — все допущенные строки (нужны параметры издержек выбывающих монет);
     selected — выбранные пары по датам. Объём сделки на ребалансе — разница
     между целевой позицией и позицией прошлой недели после движения цены
-    (README, строка «объём сделок»).
+    (README, строка «объём сделок»). Пара-неделя с поломкой данных (разрыв
+    единиц, нет цены на выходе) исключается ДО расчёта весов и печатается.
+    Позиции, открытые на последнем ребалансе, закрываются в его же неделе.
     """
     params = {(r["date"], r["symbol"]): r for r in rows.to_dict("records")}
     by_date = {d: g.to_dict("records") for d, g in selected.groupby("date")}
@@ -304,29 +389,30 @@ def run_portfolio(
         "пар-недель": 0,
         "ликвидаций": 0,
         "досрочных выходов": 0,
-        "разрывов единиц": 0,
+        "делистингов спота": 0,
+        "делистингов перпа": 0,
+        "исключено как поломка": 0,
         "удерживаемых пар-дней": 0,
         "дней без цены перпа": 0,
         "дней без начисления": 0,
     }
-    unit_breaks = []
+    named: dict[str, list[str]] = {"поломки": [], "досрочные выходы": []}
     records = []
     for t in calendar:
-        chosen = by_date.get(t, [])
-        n = len(chosen)
+        valid = []
+        for row in by_date.get(t, []):
+            week = simulate_pair(*pair_inputs(market, row["symbol"], row["base"], t))
+            if week.broken:
+                counters["исключено как поломка"] += 1
+                named["поломки"].append(f"{row['symbol']} {t:%Y-%m-%d} ({week.broken})")
+                continue
+            valid.append((row, week))
+        n = len(valid)
         target = CAPITAL / n if n else 0.0
-        book = {
-            "gross": 0.0,
-            "basis": 0.0,
-            "funding": 0.0,
-            "fee": 0.0,
-            "spread": 0.0,
-            "slippage": 0.0,
-            "delisting": 0.0,
-        }
+        book = _empty_book()
 
         # Ребаланс: вход, выход, выравнивание весов и возврат к 1:1:1.
-        wanted = {pair["symbol"] for pair in chosen}
+        wanted = {row["symbol"] for row, _ in valid}
         for symbol in sorted(set(state) | wanted):
             held = state.get(symbol, {"spot": 0.0, "perp": 0.0, "row": None})
             # Выбывающая монета может выпасть и из вселенной: тогда издержки
@@ -338,39 +424,30 @@ def run_portfolio(
             _charge(book, perp_rates, abs(goal - held["perp"]))
         state = {}
 
-        for row in chosen:
+        for row, week in valid:
             symbol = row["symbol"]
             counters["пар-недель"] += 1
-            spot, perp, high, alive, rate, spot_end, perp_end = pair_inputs(
-                market, symbol, row["base"], t
-            )
-            week = simulate_pair(spot, perp, high, alive, rate, spot_end, perp_end)
-            spot_rates, perp_rates = unit_costs(row, target)
-            if week.unit_break:
-                counters["разрывов единиц"] += 1
-                unit_breaks.append(f"{symbol} {t:%Y-%m-%d}")
-                counters["удерживаемых пар-дней"] += HOLD_DAYS
-                counters["дней без цены перпа"] += HOLD_DAYS
-                # Пара выходит из расчёта этой недели: закрытие по цене входа.
-                _charge(book, spot_rates, target)
-                _charge(book, perp_rates, target)
-                continue
             counters["удерживаемых пар-дней"] += week.held_days
             counters["дней без цены перпа"] += week.missing_price_days
             counters["дней без начисления"] += week.missing_funding_days
             counters["ликвидаций"] += week.liquidated
-            counters["досрочных выходов"] += week.d_star < HOLD_DAYS
+            counters["делистингов спота"] += week.spot_died
+            counters["делистингов перпа"] += week.perp_died
+            if week.d_star < HOLD_DAYS:
+                counters["досрочных выходов"] += 1
+                named["досрочные выходы"].append(f"{symbol} {t:%Y-%m-%d} d*={week.d_star}")
 
             book["gross"] += target * week.total
             book["basis"] += target * week.basis
             book["funding"] += target * week.funding
 
+            spot_rates, perp_rates = unit_costs(row, target)
             spot_value = target * (1.0 + week.r_spot)
             perp_value = 0.0 if week.liquidated else target * (1.0 + week.r_perp)
-            if week.spot_closed_early:
+            if week.spot_closed:
                 _charge(book, spot_rates, spot_value)
                 spot_value = 0.0
-            if week.perp_closed_early:
+            if week.perp_closed:
                 _charge(book, perp_rates, perp_value)
                 perp_value = 0.0
             spread = float(row["spread"])
@@ -383,28 +460,21 @@ def run_portfolio(
             if spot_value or perp_value:
                 state[symbol] = {"spot": spot_value, "perp": perp_value, "row": row}
 
-        costs = book["fee"] + book["spread"] + book["slippage"] + book["delisting"]
-        capital = 2.0 * CAPITAL
-        records.append(
-            {
-                "date": t,
-                "n": n,
-                "gross": book["gross"] / capital,
-                "basis": book["basis"] / capital,
-                "funding": book["funding"] / capital,
-                "fee": book["fee"] / capital,
-                "spread": book["spread"] / capital,
-                "slippage": book["slippage"] / capital,
-                "delisting": book["delisting"] / capital,
-                "net": (book["gross"] - costs) / capital,
-            }
-        )
-    counters["разрывы единиц поимённо"] = unit_breaks
+        if t == calendar[-1]:
+            # Конец выборки: открытые позиции закрываются, иначе последний
+            # выход остался бы неоплаченным.
+            for held in state.values():
+                spot_rates, perp_rates = unit_costs(held["row"], max(held["spot"], held["perp"]))
+                _charge(book, spot_rates, held["spot"])
+                _charge(book, perp_rates, held["perp"])
+            state = {}
+        records.append(_record(t, n, book))
+    counters["поимённо"] = named
     return pd.DataFrame(records).set_index("date"), counters
 
 
 # ════════════════════════════════════════════════════════════════
-# Отбор
+# Отбор и диагностика
 # ════════════════════════════════════════════════════════════════
 
 
@@ -430,8 +500,10 @@ def select(rows: pd.DataFrame, rule: str) -> pd.DataFrame:
 
 
 def broken_share(counters: dict) -> float:
-    held = counters["удерживаемых пар-дней"]
-    bad = counters["дней без цены перпа"] + counters["дней без начисления"]
+    """Доля пар-дней без цены перпа или начисления; исключённая пара-неделя — 7 дней."""
+    broken_days = HOLD_DAYS * counters["исключено как поломка"]
+    held = counters["удерживаемых пар-дней"] + broken_days
+    bad = counters["дней без цены перпа"] + counters["дней без начисления"] + broken_days
     return bad / held if held else 0.0
 
 
@@ -465,95 +537,55 @@ def describe(name: str, weekly: pd.DataFrame) -> dict:
 # ════════════════════════════════════════════════════════════════
 
 
-def sanity(rows: pd.DataFrame, top: pd.DataFrame, counters: dict, calendar) -> None:
+def sanity(
+    rows: pd.DataFrame,
+    top: pd.DataFrame,
+    data: pd.DataFrame,
+    counters: dict,
+    eligible: dict,
+    calendar,
+) -> None:
     per_date = rows.groupby("date").size().reindex(calendar).fillna(0)
+    shortable = data[data["shortable"]].groupby("date").size().reindex(calendar).fillna(0)
     chosen = top.groupby("date").size().reindex(calendar).fillna(0)
+    ratio = (per_date / shortable.where(shortable > 0)).fillna(0)
     print("\n=== шаг 1: санитарный отчёт (без доходностей) ===")
+    print(f"календарь: {calendar[0]:%Y-%m-%d} .. {calendar[-1]:%Y-%m-%d}, {len(calendar)} недель")
     print(
         f"допущено пар на дату: медиана {per_date.median():.0f}, мин {per_date.min():.0f}, "
         f"макс {per_date.max():.0f}; дат без допущенных: {int((per_date == 0).sum())}"
     )
-    first = per_date[per_date > 0].index.min()
-    print(f"первая дата с допущенными парами: {first:%Y-%m-%d}")
     print(
-        f"в верхнем квинтиле на дату: медиана {chosen.median():.0f}, мин {chosen.min():.0f}; "
+        f"допущено / шортабельно: мин {ratio.min():.2f}, дат ниже 0.8: {int((ratio < 0.8).sum())}"
+    )
+    for key, value in eligible.items():
+        print(f"  {key}: {value:,}")
+    print(
+        f"в верхней корзине на дату: медиана {chosen.median():.0f}, мин {chosen.min():.0f}; "
         f"дат без позиции: {int((chosen == 0).sum())}"
     )
     for key, value in counters.items():
-        if key != "разрывы единиц поимённо":
+        if key != "поимённо":
             print(f"  {key}: {value:,}")
-    if counters["разрывы единиц поимённо"]:
-        print(f"  разрывы единиц: {', '.join(counters['разрывы единиц поимённо'])}")
+    for key, names in counters["поимённо"].items():
+        if names:
+            shown = ", ".join(names[:25]) + (" …" if len(names) > 25 else "")
+            print(f"  {key}: {shown}")
     print(
         f"доля пар-дней без цены перпа или начисления: {broken_share(counters):.3%} "
         f"(порог поломки {ec.MAX_BROKEN_SHARE:.0%})"
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--sanity", action="store_true", help="шаг 1: отчёт без доходностей")
-    args = parser.parse_args()
-
-    data, panel, perp, funding = ec.prepare_corrected(with_returns=False)
-    market = build_market(panel, perp, funding)
-    calendar = pd.DatetimeIndex(sorted(data["date"].unique()))
-    rows = eligible_rows(data, market)
-    top = select(rows, "top")
-
-    weekly, counters = run_portfolio(rows, top, market, calendar)
-    if args.sanity:
-        sanity(rows, top, counters, calendar)
-        return 0
-
-    share = broken_share(counters)
-    if share > ec.MAX_BROKEN_SHARE:
-        raise RuntimeError(
-            f"поломка данных: {share:.2%} удерживаемых пар-дней без цены перпа или "
-            f"начисления при допуске {ec.MAX_BROKEN_SHARE:.0%} — это не вердикт"
-        )
-
-    weekly = ec.on_calendar(weekly, calendar)
-    net, gross = weekly["net"], weekly["gross"]
-    thr = ec.verdict_threshold()
-    t_net, t_gross = ec.verdict_t(net), ec.verdict_t(gross)
-    sub = ec.subperiod_sharpe(net)
-    sub_ok = ec.subperiod_passes(sub)
-    tail = ec.tail_ok(net)
-    outcome, label = ec.classify(t_net, t_gross, sub_ok, tail)
-
-    print(f"\n=== эксперимент A (попытка 33): {len(weekly)} недель ===")
-    print(pd.DataFrame([describe("верхний квинтиль F", weekly)]).to_string(index=False))
-    print(
-        f"\nстатьи издержек, % в неделю: комиссии {weekly['fee'].mean():.3%}, "
-        f"спред {weekly['spread'].mean():.3%}, проскальзывание {weekly['slippage'].mean():.3%}, "
-        f"делистинг {weekly['delisting'].mean():.3%}"
-    )
-    print(
-        f"t(net) = {t_net:.2f} (обычная {tstat(net):.2f}, HAC {ec.hac_tstat(net):.2f}), "
-        f"t(gross) = {t_gross:.2f}, порог {thr:.3f} при N = {ec.TRIALS_AB}"
-    )
-    print(
-        f"подпериод с {ec.SUBPERIOD_START:%Y-%m-%d}: Sharpe {sub:.2f} (порог {ec.dw.MIN_OOS_SHARPE})"
-    )
-    print(
-        f"хвост: просадка суммы {ec.max_drawdown_of_sum(net):.2%} против "
-        f"52 × среднего {52 * net.mean():.2%} — {'пройдено' if tail else 'провалено'}"
-    )
-    print(
-        f"ликвидаций {counters['ликвидаций']}, досрочных выходов {counters['досрочных выходов']}, "
-        f"разрывов единиц {counters['разрывов единиц']}"
-    )
-    print(f"\nИСХОД {outcome}: {label}")
-
+def diagnostics(rows, market, calendar, weekly, net, panel) -> None:
     print("\n=== диагностика (вердикт не меняет) ===")
     ic, ic_t = information_coefficient(rows, market)
     print(f"информационный коэффициент F: {ic:.3f} (t {ic_t:.2f})")
-    variants = [describe("верхний квинтиль F", weekly)]
+    variants = [describe("верхняя корзина F", weekly)]
     for rule, name in (
         ("all", "все допущенные"),
         ("bottom", "нижний квинтиль"),
-        ("top_positive", "верхний ∩ F > 0"),
+        ("top_positive", "верхняя ∩ F > 0"),
     ):
         alt, _ = run_portfolio(rows, select(rows, rule), market, calendar)
         variants.append(describe(name, ec.on_calendar(alt, calendar)))
@@ -564,9 +596,73 @@ def main() -> int:
     acf = [net.autocorr(lag) for lag in range(1, 5)]
     print("автокорреляция net, лаги 1–4: " + ", ".join(f"{a:.2f}" for a in acf))
 
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--sanity", action="store_true", help="шаг 1: отчёт без доходностей")
+    args = parser.parse_args()
+
+    data, panel, perp, funding = ec.prepare_corrected(with_returns=False)
+    calendar = pd.DatetimeIndex(sorted(data["date"].unique()))
+    ec.check_calendar(calendar)
+    market = build_market(panel, perp, funding)
+    rows, eligible = eligible_rows(data, market)
+    top = select(rows, "top")
+
+    weekly, counters = run_portfolio(rows, top, market, calendar)
+    if args.sanity:
+        sanity(rows, top, data, counters, eligible, calendar)
+        return 0
+
+    share = broken_share(counters)
+    if share > ec.MAX_BROKEN_SHARE:
+        raise RuntimeError(
+            f"поломка данных: {share:.2%} удерживаемых пар-дней без цены перпа или "
+            f"начисления при допуске {ec.MAX_BROKEN_SHARE:.0%} — это не вердикт"
+        )
+
+    empty = ec.missing_weeks(weekly, calendar) + int((weekly["n"] == 0).sum())
+    weekly = ec.on_calendar(weekly, calendar)
+    net, gross = weekly["net"], weekly["gross"]
+    thr = ec.verdict_threshold()
+    t_net, t_gross = ec.verdict_t(net), ec.verdict_t(gross)
+    sub = ec.subperiod_sharpe(net)
+    tail = ec.tail_ok(net)
+    outcome, label = ec.classify(t_net, t_gross, ec.subperiod_passes(sub), tail)
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
     weekly.to_csv(OUT, encoding="utf-8")
-    print(f"\nнедельный ряд: {OUT}")
+
+    print(f"\n=== эксперимент A (попытка 33): {len(weekly)} недель, без позиции {empty} ===")
+    print(pd.DataFrame([describe("верхняя корзина F", weekly)]).to_string(index=False))
+    print(
+        f"\nстатьи издержек, % в неделю: комиссии {weekly['fee'].mean():.3%}, "
+        f"спред {weekly['spread'].mean():.3%}, проскальзывание {weekly['slippage'].mean():.3%}, "
+        f"делистинг {weekly['delisting'].mean():.3%}"
+    )
+    print(
+        f"t(net) = {t_net:.3f} (обычная {tstat(net):.3f}, HAC {ec.hac_tstat(net):.3f}), "
+        f"t(gross) = {t_gross:.3f}, порог {thr:.4f} при N = {ec.TRIALS_AB}"
+    )
+    print(
+        f"подпериод {ec.SUBPERIOD_START:%Y-%m-%d} .. {ec.SAMPLE_END:%Y-%m-%d}: Sharpe {sub:.3f} "
+        f"(порог {ec.dw.MIN_OOS_SHARPE})"
+    )
+    print(
+        f"хвост: просадка суммы {ec.max_drawdown_of_sum(net):.2%} против "
+        f"52 × среднего {52 * net.mean():.2%} — {'пройдено' if tail else 'провалено'}"
+    )
+    print(
+        f"ликвидаций {counters['ликвидаций']}, досрочных выходов {counters['досрочных выходов']}, "
+        f"исключено как поломка {counters['исключено как поломка']}"
+    )
+    print(f"\nИСХОД {outcome}: {label}")
+    print(f"недельный ряд: {OUT}")
+
+    try:
+        diagnostics(rows, market, calendar, weekly, net, panel)
+    except Exception as exc:  # диагностика не может изменить вердикт и код возврата
+        print(f"\nдиагностика не посчитана: {exc!r}")
 
     if outcome != "1":
         print("\nСТОП-КРАН: исход не «1», код возврата 1 (README, эксперимент A)")

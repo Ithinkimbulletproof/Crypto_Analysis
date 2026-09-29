@@ -26,6 +26,14 @@
 для делистнутых перпов плоские бары с нулевым объёмом, и «живость» перпа (И4)
 определяется по trades > 0, а не по наличию бара.
 
+Месячные файлы klines USD-M бывают ОБРЕЗАНЫ: у 48 перпов файл 2022-02 кончается
+25-м числом, у 49 файл 2022-04 начинается 3-м, хотя перпы торговались, и за эти
+дни есть и начисления, и дневные файлы архива. Без докачки такие дни читались
+как смерть перпа (найдено ревью кода на шаге 1 экспериментов). Поэтому каждый
+день между первым и последним баром контракта, которого нет в месячных файлах,
+докачивается из дневного архива, а день, оставшийся без бара при наличии
+начисления, — поломка.
+
 Фондирование перпов с точным символом уже скачано fetch_funding; здесь
 докачивается только фондирование перпов с множителем, и итог сводится в один
 файл по СПОТОВОМУ символу. Закрытое исследование этот шаг не читает.
@@ -141,6 +149,51 @@ def fetch_perp_month(task: tuple[str, str]) -> tuple[pd.DataFrame, bool]:
     return frame[["symbol", "date", "close", "high", "volume", "quote_volume", "trades"]], True
 
 
+def interior_gaps(bars: pd.DataFrame) -> list[tuple[str, str]]:
+    """Дни между первым и последним баром контракта, которых нет в барах.
+
+    Возвращает задачи (перп, 'YYYY-MM-DD') для дневного архива.
+    """
+    tasks = []
+    for perp, dates in bars.groupby("symbol")["date"]:
+        present = pd.DatetimeIndex(dates.unique())
+        span = pd.date_range(present.min(), present.max(), freq="D")
+        tasks.extend((perp, f"{day:%Y-%m-%d}") for day in span.difference(present))
+    return tasks
+
+
+def unfilled_funded_days(
+    bars: pd.DataFrame, gaps: list[tuple[str, str]], funding: pd.DataFrame
+) -> list[tuple[str, str]]:
+    """Дни из gaps без бара, хотя перп в них торговался.
+
+    Торговался — значит ближайшие бары контракта ДО и ПОСЛЕ дня живые
+    (trades > 0) и за день есть начисление. Пропуск внутри мёртвого периода
+    (ICPUSDT 2022-09-22..26: плоские бары до, повторный листинг 27-го, ставка
+    по умолчанию 0.0003) поломкой не считается: И4 его всё равно отбросит.
+    """
+    funded = set(zip(funding["symbol"], funding["date"].dt.strftime("%Y-%m-%d"), strict=True))
+    trades = pd.to_numeric(bars["trades"])
+    ordered = bars.assign(alive=trades > 0).sort_values(["symbol", "date"])
+    lives = {p: g.set_index("date")["alive"] for p, g in ordered.groupby("symbol")}
+    out = []
+    for perp, day in gaps:
+        if (perp, day) not in funded:
+            continue
+        life = lives[perp]
+        when = pd.Timestamp(day, tz="UTC")
+        before, after = life[life.index < when], life[life.index > when]
+        if (
+            len(before)
+            and len(after)
+            and before.iloc[-1]
+            and after.iloc[0]
+            and when not in life.index
+        ):
+            out.append((perp, day))
+    return out
+
+
 def to_spot_units(bars: pd.DataFrame, mapping: pd.DataFrame) -> pd.DataFrame:
     """Бары перпа, пересчитанные в единицы спота и привязанные к спотовому символу."""
     joined = bars.rename(columns={"symbol": "perp"}).merge(mapping, on="perp", how="inner")
@@ -228,7 +281,7 @@ def main() -> int:
     if not frames or not failures_within_tolerance("архив klines перпов", failed, len(tasks)):
         print("СТОП: цены перпов получились бы урезанными, файлы не записаны")
         return 1
-    bars = to_spot_units(pd.concat(frames, ignore_index=True), mapping)
+    raw = pd.concat(frames, ignore_index=True)
 
     months_of = {perp: months for perp, months, ok in listed if ok}
     # fetch_funding качал ставки только по перпам из perp_calendar, то есть с
@@ -243,6 +296,30 @@ def main() -> int:
     ):
         print("СТОП: фондирование получилось бы урезанным, файлы не записаны")
         return 1
+
+    # Обрезанные месячные файлы: недостающие дни — из дневного архива.
+    gaps = interior_gaps(raw)
+    daily_frames = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for frame, _ok in pool.map(fetch_perp_month, gaps):
+            if not frame.empty:
+                daily_frames.append(frame)
+    if daily_frames:
+        raw = pd.concat([raw, *daily_frames], ignore_index=True)
+        raw = raw.drop_duplicates(subset=["symbol", "date"], keep="first")
+    perp_funding = pd.concat([exact, extra], ignore_index=True)
+    unfilled = unfilled_funded_days(raw, gaps, perp_funding)
+    print(
+        f"дней внутри жизни контрактов без бара в месячных файлах: {len(gaps):,}; "
+        f"докачано из дневного архива: {sum(len(f) for f in daily_frames):,}; "
+        f"осталось без бара при наличии начисления: {len(unfilled)}"
+    )
+    if unfilled:
+        print("СТОП: дни с начислением, но без цены перпа — файлы не записаны:")
+        print("    " + ", ".join(f"{p} {d}" for p, d in unfilled[:20]))
+        return 1
+
+    bars = to_spot_units(raw, mapping)
     funding = funding_by_spot(exact, extra, mapping)
 
     for path in (OUT_MAP, OUT_PERP, OUT_FUNDING):

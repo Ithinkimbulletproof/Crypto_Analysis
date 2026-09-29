@@ -115,12 +115,14 @@ def main() -> int:
 
     data, panel, perp, funding = ec.prepare_corrected(with_returns=not args.sanity)
     calendar = pd.DatetimeIndex(sorted(data["date"].unique()))
+    ec.check_calendar(calendar)
     rows = attach_signal(data, panel)
     rho = momentum_rho(rows)
     missing = ec.missing_funding_weeks(rows, perp, funding)
     short_share = float(missing[rows["shortable"]].mean()) if rows["shortable"].any() else 0.0
 
     print("\n=== шаг 1: санитарный отчёт (без доходностей) ===")
+    print(f"календарь: {calendar[0]:%Y-%m-%d} .. {calendar[-1]:%Y-%m-%d}, {len(calendar)} недель")
     per_date = rows.groupby("date").size().reindex(calendar).fillna(0)
     print(
         f"строк в сортировке: {len(rows):,}; на дату медиана {per_date.median():.0f}, "
@@ -137,6 +139,8 @@ def main() -> int:
     )
     print(f"ρ(TI7, mom_7), среднее по датам Спирмена: {rho:.3f} (порог |ρ| > {MAX_MOMENTUM_RHO})")
 
+    if not np.isfinite(rho):
+        raise RuntimeError("ρ не посчитан — поломка, а не вердикт")
     if short_share > ec.MAX_BROKEN_SHARE:
         raise RuntimeError(
             f"поломка данных: {short_share:.2%} шортабельных монето-недель без начисления "
@@ -148,26 +152,45 @@ def main() -> int:
     if args.sanity:
         return 0
 
-    rows = rows.dropna(subset=["ret"])
-    weekly = ec.on_calendar(ev.run(rows, SIGNAL, CAPITAL), calendar)
+    if rows["ret"].isna().any():
+        raise RuntimeError("строки сортировки без доходности после И2 — поломка")
+    raw = ev.run(rows, SIGNAL, CAPITAL)
+    empty = ec.missing_weeks(raw, calendar)
+    weekly = ec.on_calendar(raw, calendar)
     net, gross = weekly["net"], weekly["gross"]
     thr = ec.verdict_threshold()
     t_net, t_gross = ec.verdict_t(net), ec.verdict_t(gross)
     sub = ec.subperiod_sharpe(net)
     outcome, label = ec.classify(t_net, t_gross, ec.subperiod_passes(sub))
 
-    print(f"\n=== эксперимент B (попытка 34): {len(weekly)} недель ===")
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    weekly.to_csv(OUT, encoding="utf-8")
+
+    print(f"\n=== эксперимент B (попытка 34): {len(weekly)} недель, без позиции {empty} ===")
     print(pd.DataFrame([describe("TI7 long-short", weekly)]).to_string(index=False))
     print(
-        f"t(net) = {t_net:.2f} (обычная {tstat(net):.2f}, HAC {ec.hac_tstat(net):.2f}), "
-        f"t(gross) = {t_gross:.2f}, порог {thr:.3f} при N = {ec.TRIALS_AB}"
+        f"t(net) = {t_net:.3f} (обычная {tstat(net):.3f}, HAC {ec.hac_tstat(net):.3f}), "
+        f"t(gross) = {t_gross:.3f}, порог {thr:.4f} при N = {ec.TRIALS_AB}"
     )
     print(
-        f"подпериод с {ec.SUBPERIOD_START:%Y-%m-%d}: Sharpe {sub:.2f} "
+        f"подпериод {ec.SUBPERIOD_START:%Y-%m-%d} .. {ec.SAMPLE_END:%Y-%m-%d}: Sharpe {sub:.3f} "
         f"(порог {ec.dw.MIN_OOS_SHARPE})"
     )
     print(f"\nИСХОД {outcome}: {label}")
+    print(f"недельный ряд: {OUT}")
 
+    try:
+        diagnostics(rows, weekly, net, calendar, funding, panel)
+    except Exception as exc:  # диагностика не может изменить вердикт и код возврата
+        print(f"\nдиагностика не посчитана: {exc!r}")
+
+    if outcome != "1":
+        print("\nСТОП-КРАН: исход не «1», код возврата 1 (README, эксперимент B)")
+        return 1
+    return 0
+
+
+def diagnostics(rows, weekly, net, calendar, funding, panel) -> None:
     print("\n=== диагностика (вердикт не меняет) ===")
     variants = [describe("TI7 long-short", weekly)]
     long_only = ec.on_calendar(ev.run(rows, SIGNAL, CAPITAL, long_only=True), calendar)
@@ -180,7 +203,8 @@ def main() -> int:
     closed = rows.assign(funding_week=ec.forward_funding_closed_window(rows, funding))
     variants.append(
         describe(
-            "окно фондирования t..t+6", ec.on_calendar(ev.run(closed, SIGNAL, CAPITAL), calendar)
+            "окно фондирования t..t+6",
+            ec.on_calendar(ev.run(closed, SIGNAL, CAPITAL), calendar),
         )
     )
     print(pd.DataFrame(variants).to_string(index=False))
@@ -192,15 +216,6 @@ def main() -> int:
     print("фазы рынка:")
     for line in ec.phase_report(net, panel):
         print(line)
-
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    weekly.to_csv(OUT, encoding="utf-8")
-    print(f"\nнедельный ряд: {OUT}")
-
-    if outcome != "1":
-        print("\nСТОП-КРАН: исход не «1», код возврата 1 (README, эксперимент B)")
-        return 1
-    return 0
 
 
 if __name__ == "__main__":
