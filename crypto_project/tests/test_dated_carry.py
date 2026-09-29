@@ -169,8 +169,16 @@ def _market(basis=0.02, days=None, dead=(), die_after=None, coin="BTC", spread=0
                 continue
             tau = max((e - d).total_seconds() / (365.25 * 86400), 0.0)
             price = s[d] * (1 + basis * tau)
-            alive = (sym, d) not in dead and (die_after is None or sym != die_after[0] or d <= die_after[1])
-            fut[(sym, d)] = {"close": price, "mark": price, "alive": alive, "high": price, "adv": 1e12}
+            alive = (sym, d) not in dead and (
+                die_after is None or sym != die_after[0] or d <= die_after[1]
+            )
+            fut[(sym, d)] = {
+                "close": price,
+                "mark": price,
+                "alive": alive,
+                "high": price,
+                "adv": 1e12,
+            }
     last_alive = {}
     for (sym, d), row in fut.items():
         if row["alive"]:
@@ -257,7 +265,13 @@ class TestRunSleeve:
 
 class TestStatistics:
     def test_im_z_matches_definition(self):
-        x = np.r_[np.full(51, 0.001), np.full(50, 0.002), np.full(50, 0.0), np.full(50, 0.003), np.full(50, 0.001)]
+        x = np.r_[
+            np.full(51, 0.001),
+            np.full(50, 0.002),
+            np.full(50, 0.0),
+            np.full(50, 0.003),
+            np.full(50, 0.001),
+        ]
         z, t, means = dc.im_z(x)
         m = np.array([0.001, 0.002, 0.0, 0.003, 0.001])
         assert means == pytest.approx(list(m))
@@ -301,7 +315,9 @@ class TestClassify36:
     def test_exhaustive(self):
         grid = [-1.0, 0.5, 1.0, 1.5, 2.0, 2.5, float("nan")]
         seen = set()
-        for z, zg, c2, c3, mean in itertools.product(grid, grid, (True, False), (True, False), (-0.01, 0.01)):
+        for z, zg, c2, c3, mean in itertools.product(
+            grid, grid, (True, False), (True, False), (-0.01, 0.01)
+        ):
             seen.add(dc.classify36(z, zg, c2, c3, mean, thr=self.thr)[0])
         assert seen == {"1", "2а", "2б", "3", "4", "5", "6"}
 

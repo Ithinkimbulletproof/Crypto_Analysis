@@ -364,9 +364,6 @@ def main():
         for k in ("1", "2а", "2б", "3", "4", "5", "6"):
             mix[k] = mix.get(k, 0.0) + w * r[k]
     print("\nPRIOR MIXTURE outcome probabilities:", {k: round(v, 3) for k, v in mix.items()})
-    t1.to_csv("t1.csv", index=False)
-    t2.to_csv("t2.csv", index=False)
-    t3.to_csv("t3.csv", index=False)
 
 
 if __name__ == "__main__":
