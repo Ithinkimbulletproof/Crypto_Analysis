@@ -42,7 +42,21 @@ INTERVAL = "1d"
 MARKET = "spot"
 WORKERS = 32
 
-KEEP = ["symbol", "date", "open", "high", "low", "close", "volume", "quote_volume", "trades"]
+# Taker-колонки нужны эксперименту B (дисбаланс taker-потока, README). Закрытое
+# исследование их не читает: факторы считаются только из OHLCV и оборота.
+KEEP = [
+    "symbol",
+    "date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "quote_volume",
+    "trades",
+    "taker_buy_base_volume",
+    "taker_buy_quote_volume",
+]
 
 _local = threading.local()
 

@@ -103,6 +103,21 @@ STEPS: tuple[Step, ...] = (
             "universe/perp_calendar.parquet",
         ),
     ),
+    Step(
+        "fetch_perp_data",
+        "перпы для экспериментов A и B: соответствие споту, дневные цены, фондирование",
+        (
+            "universe/perp_map.parquet",
+            "panel/daily_perp_usdt.parquet",
+            "costs/funding_by_spot.parquet",
+        ),
+        # Фондирование перпов с точным символом берётся готовым у fetch_funding,
+        # докачиваются только контракты с множителем (1000PEPEUSDT и т.п.).
+        needs=(
+            "panel/daily_ohlcv_usdt.parquet",
+            "costs/funding.parquet",
+        ),
+    ),
 )
 
 
