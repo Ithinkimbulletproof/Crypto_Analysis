@@ -135,6 +135,11 @@ STEPS: tuple[Step, ...] = (
         module="build_daily_panel",
         args=("--start-month", "2017-08", "--out", "panel/daily_ohlcv_usdt_2017.parquet"),
     ),
+    Step(
+        "fetch_dated_futures",
+        "датированные фьючерсы COIN-M и USD-M: дневные бары и mark-цены — для попытки 36",
+        ("panel/daily_dated_futures.parquet",),
+    ),
 )
 
 
