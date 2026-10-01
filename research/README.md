@@ -25,6 +25,10 @@ z 0.59. Разделы «Перепроверка 2026-09», «Горизонт�
 альфы сверх ставки и беты нет, и поиск в этом классе задач закрыт
 ([HANDOFF.md](HANDOFF.md), «Ответ внешнего рецензента»; там же — граница
 вывода и как оформить попытку 37, если её всё же откроют).
+Второе предложение рецензента — сменить источник дохода (maker-тариф,
+несколько бирж, поток ордеров, опционы, маркет-мейкинг) — разобрано
+2026-09-30 до кода и без единой доходности: **попытка 37 не открыта, счётчик
+остаётся 36** (HANDOFF, «Второе предложение рецензента»).
 
 Три независимые причины, каждой хватило бы по отдельности:
 
@@ -2107,7 +2111,12 @@ long-only; шорт волатильной мелочи выглядел выг�
   (2026). Order flow and cryptocurrency returns. *Journal of Financial
   Markets*, 79, 101047. 84 монеты, 2018 – июнь 2022, поток ордеров по 11
   валютам; long-only NL-Mean — альфа 0.87% в день, безубыточная издержка
-  1.07% в день.
+  1.07% в день. Сверено 2026-09-30 по полному тексту диссертации первого
+  автора (University of Guelph, 2025-12; https://hdl.handle.net/10214/29387):
+  поток — объём покупок/продаж CryptoCompare по фиатной валюте котировки;
+  дневная сортировка по нему — альфа 0.02% в день, t 0.11; R²oos линейных
+  моделей отрицателен; BTC и ETH по отдельности незначимы (HANDOFF, «Второе
+  предложение рецензента»).
 - Kitron, N. A., & Wengrowicz, J. M. (2026). Short-horizon mean reversion in
   cryptocurrency markets: a matched cross-market measurement. arXiv:2608.21888
   (препринт). 183 пары Binance, 15 минут: разворот значим у 90% пар, валовое
@@ -2125,3 +2134,30 @@ long-only; шорт волатильной мелочи выглядел выг�
 - cbenitezpy/chocotrader-research (GitHub, 2026) — независимое
   предрегистрированное исследование спота Binance 2017–2026, не рецензировано:
   ни одна простая стратегия не прошла OOS-гейт.
+
+Работы, на которые опирается разбор второго предложения рецензента
+(HANDOFF; уровень сверки — там же):
+
+- Makarov, I., & Schoar, A. (2020). Trading and arbitrage in cryptocurrency
+  markets. *Journal of Financial Economics*, 135(2), 293–319. Поток объясняет
+  доходность того же дня; на дневном лаге 1 знак отрицательный.
+- Crépellière, T., Pelster, M., & Zeisberger, S. (2023). Arbitrage in the
+  market for cryptocurrencies. *Journal of Financial Markets*, 64, 100817.
+  Между USDT-площадками расхождения BTC меньше 3 б.п. с 2019 года; при
+  розничных комиссиях net межбиржевой стратегии отрицателен.
+- Muck, M., Schmidl, T., & Wolf, J. (2025). Wish or reality? On the
+  exploitability of triangular arbitrage in cryptocurrency markets. *Finance
+  Research Letters*, 73, 106508. Binance, неделя 2024-06: 12–18 USD чистыми
+  для обычного трейдера.
+- Guo, W., Intini, S., & Jahanshahloo, H. (2025). Bitcoin arbitrage and
+  exchange default risk. *Finance Research Letters*, 71, 106364.
+- Albers, Cucuringu, Howison, Shestopaloff (2025). The
+  market maker's dilemma. arXiv:2502.18625 (препринт). Живые maker-заявки на
+  перпе BTC Binance теряют и с ребейтом: неблагоприятный отбор −0.775 б.п. на
+  исполнение.
+- Almeida, Grith, Miftachov, Wang (2024). Risk premia in the
+  Bitcoin market. arXiv:2410.15195 (препринт). VRP BTC 2017-07 .. 2022-12 —
+  около 0.14 в годовой дисперсии.
+- Han, S. (2026). The price of crypto-market volatility risk. *Research in
+  International Business and Finance*, 86, 103374. Спотовая кросс-секция по
+  бете к подразумеваемой волатильности BTC, 2021-12 .. 2024-07.
