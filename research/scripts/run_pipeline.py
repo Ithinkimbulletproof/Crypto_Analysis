@@ -140,6 +140,19 @@ STEPS: tuple[Step, ...] = (
         "датированные фьючерсы COIN-M и USD-M: дневные бары и mark-цены — для попытки 36",
         ("panel/daily_dated_futures.parquet",),
     ),
+    Step(
+        "fetch_perp37",
+        "USD-M перпы для попытки 37: klines всех USDT-перпов, премия и фондирование топ-30, манифест",
+        (
+            "attempt37/perp_klines.parquet",
+            "attempt37/premium.parquet",
+            "attempt37/funding.parquet",
+            "attempt37/manifest.csv",
+        ),
+        needs=("panel/daily_ohlcv_usdt_2017.parquet",),
+        module="ml_timing37",
+        args=("--fetch",),
+    ),
 )
 
 
