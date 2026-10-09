@@ -44,7 +44,7 @@ from . import ml37 as m
 from .funding_neutral_sorts import trial_threshold_sigma
 
 # Заполняется коммитом «Попытка 37: гиперпараметры заморожены».
-FROZEN_HPO_SHA256 = ""
+FROZEN_HPO_SHA256 = "c3f3add6e2190f73d7654aeb179490f5186ba62e88b300541a9b5080bb58190d"
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "research" / "scripts"
