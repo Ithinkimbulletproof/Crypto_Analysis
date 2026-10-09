@@ -319,6 +319,7 @@ class FundingReport:
     off_hour: int  # отметок дальше 60 с от часа
     phantom: int  # начислений в неживые дни
     duplicates: int
+    bad_rate: int = 0  # пустых или нечисловых ставок: сутки с ними — NaN
 
 
 def funding_daily(funding: pd.DataFrame, bars: pd.DataFrame) -> tuple[pd.DataFrame, FundingReport]:
@@ -329,6 +330,8 @@ def funding_daily(funding: pd.DataFrame, bars: pd.DataFrame) -> tuple[pd.DataFra
     t+1, а не в признак дня t. Отклонение больше 60 с — счётчик, больше 15
     минут — поломка. Одинаковые дубли (символ, calc_time) схлопываются,
     разные — поломка. Начисления в неживые дни отбрасываются как фантомные.
+    Пустая или нечисловая ставка не превращается в ноль: сумма её суток —
+    NaN (пропуск не заполняется), счётчик bad_rate.
     """
     from .binance_archive import _normalize_epoch
 
@@ -348,13 +351,19 @@ def funding_daily(funding: pd.DataFrame, bars: pd.DataFrame) -> tuple[pd.DataFra
             raise Breakage("разные начисления с одной отметкой времени")
     duplicates = int(frame.duplicated(["symbol", "stamp"]).sum())
     frame = frame.drop_duplicates(["symbol", "stamp"])
-    daily = frame.groupby(["symbol", "date"], as_index=False)["rate"].sum()
+    frame["bad"] = ~np.isfinite(frame["rate"].to_numpy(dtype=float))
+    daily = frame.groupby(["symbol", "date"], as_index=False).agg(
+        rate=("rate", "sum"), bad=("bad", "any")
+    )
+    daily.loc[daily["bad"], "rate"] = np.nan
+    daily = daily.drop(columns="bad")
     live = bars[["symbol", "date"]].drop_duplicates()
     merged = daily.merge(live, on=["symbol", "date"], how="inner")
     report = FundingReport(
         off_hour=int((off > pd.Timedelta(seconds=60)).sum()),
         phantom=len(daily) - len(merged),
         duplicates=duplicates,
+        bad_rate=int(frame["bad"].sum()),
     )
     return merged.rename(columns={"rate": "f"}), report
 
@@ -369,8 +378,12 @@ def hmm_observations(bars: pd.DataFrame) -> pd.DataFrame:
     btc = bars[bars["symbol"] == "BTCUSDT"].sort_values("date")
     ell = np.log(btc["close"]).diff()
     sigma = ell.rolling(14, min_periods=14).std()
-    obs = pd.DataFrame({"date": btc["date"].to_numpy(), "ell": ell, "lsig": np.log(sigma)})
+    with np.errstate(divide="ignore"):
+        lsig = np.log(sigma)
+    obs = pd.DataFrame({"date": btc["date"].to_numpy(), "ell": ell, "lsig": lsig})
     obs = obs[obs["date"] >= HMM_OBS_START].dropna()
+    if not np.isfinite(obs[["ell", "lsig"]].to_numpy(dtype=float)).all():
+        raise Breakage("наблюдение HMM не конечно (нулевая σ_14 или битый close BTC)")
     return obs.reset_index(drop=True)
 
 
@@ -491,11 +504,11 @@ def hmm_column(
         alpha, _ = forward_filter(z, fit.start, fit.trans, fit.means, fit.variances)
         alpha = alpha[:, fit.order]
         rows = np.flatnonzero(in_month.to_numpy())
-        out.loc[rows, "hmm_mid"] = alpha[rows, 1]
-        out.loc[rows, "hmm_high"] = alpha[rows, 2]
-    sums = out[["hmm_mid", "hmm_high"]].sum(axis=1)
-    if (sums.dropna() > 1 + 1e-6).any():
-        raise Breakage("вероятности HMM в сумме больше 1")
+        month_alpha = alpha[rows]
+        if not np.isfinite(month_alpha).all() or (np.abs(month_alpha.sum(axis=1) - 1) > 1e-6).any():
+            raise Breakage(f"вероятности HMM NaN или в сумме не 1 ({month.date()})")
+        out.loc[rows, "hmm_mid"] = month_alpha[:, 1]
+        out.loc[rows, "hmm_high"] = month_alpha[:, 2]
     return out, fits
 
 
@@ -512,10 +525,15 @@ def spot_alive(spot: pd.DataFrame) -> set[tuple[str, pd.Timestamp]]:
 def admission(bars: pd.DataFrame, spot_live: set) -> pd.DataFrame:
     """Строки (символ, дата) с adv_30 и флагами допуска.
 
-    Допуск: живой бар t (И4), не последний бар жизни (И2'), живая спотовая
-    пара в день t (И3'), база не из исключений; число живых баров жизни по t
-    включительно — для панели не меньше MIN_BARS, для медиан M_t — MEDIAN_BARS.
-    adv_30 — среднее quote_volume за 30 живых баров по t.
+    Допуск панели: живой бар t (И4), не последний бар жизни (И2'), живая
+    спотовая пара в день t (И3'), база не из исключений, не меньше MIN_BARS
+    живых баров жизни по t включительно. adv_30 — среднее quote_volume за 30
+    живых баров по t.
+
+    Допуск M_t (медианы rel_30 и mkt_fund_7) — те же правила, но с порогом
+    MEDIAN_BARS и БЕЗ И2' (поправка до поиска по аудиту): конец жизни в t
+    известен только по барам t+1..t+7, и через медиану он менял бы признаки
+    всех монет дня t. Признак дня t — только бары ≤ t.
     """
     frame = bars[["symbol", "date", "life", "bar", "life_end", "quote_volume"]].copy()
     frame["adv_30"] = (
@@ -531,9 +549,9 @@ def admission(bars: pd.DataFrame, spot_live: set) -> pd.DataFrame:
         for sp, d in zip(spot_pairs, frame["date"], strict=True)
     ]
     frame["excluded"] = frame["symbol"].map(is_excluded)
-    base_ok = frame["spot_live"] & ~frame["excluded"] & ~frame["life_end"] & frame["adv_30"].notna()
-    frame["admit_panel"] = base_ok & (frame["bar"] + 1 >= MIN_BARS)
-    frame["admit_median"] = base_ok & (frame["bar"] + 1 >= MEDIAN_BARS)
+    past_ok = frame["spot_live"] & ~frame["excluded"] & frame["adv_30"].notna()
+    frame["admit_panel"] = past_ok & ~frame["life_end"] & (frame["bar"] + 1 >= MIN_BARS)
+    frame["admit_median"] = past_ok & (frame["bar"] + 1 >= MEDIAN_BARS)
     return frame
 
 
@@ -554,6 +572,22 @@ def panels(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
         "median": top_by_adv(frame, "admit_median", PANEL_N),
         "count": count,
     }
+
+
+def check_admitted(count: pd.Series, days: pd.DatetimeIndex, label: str) -> None:
+    """Поломка, если в какой-то из дней допущено меньше MIN_PANEL перпов."""
+    got = count.reindex(days)
+    if got.isna().any() or (got < MIN_PANEL).any():
+        bad = got[got.isna() | (got < MIN_PANEL)]
+        raise Breakage(f"меньше {MIN_PANEL} допущенных ({label}): {bad.head().to_dict()}")
+
+
+def check_complete(rows: pd.DataFrame, label: str) -> float:
+    """Поломка, если строк панели без полного окна признаков больше MAX_BROKEN."""
+    share = float((~rows["complete"]).mean()) if len(rows) else 0.0
+    if share > MAX_BROKEN:
+        raise Breakage(f"строк панели без полного окна ({label}) {share:.2%} > 1%")
+    return share
 
 
 def discovery_start(count: pd.Series) -> pd.Timestamp:
@@ -648,10 +682,11 @@ def forward_close(
     """Цена выхода через horizon дней по правилам метки.
 
     C_{t+h} — close живого бара t+h; при пропуске внутри жизни — последний
-    живой close ≤ t+h (счётчик gap); при конце жизни d* < t+h — C_{d*}
-    (флаг delisted). Цена выхода известна, если t+h ≤ data_end или жизнь
-    кончилась; иначе NaN. Так метка строки не зависит от того, обрезаны ли
-    данные после t+h.
+    живой close ≤ t+h (счётчик gap); при конце жизни d* ≤ t+h — C_{d*} и флаг
+    delisted, в том числе при d* = t+h ровно: позицию закрывает конец жизни,
+    со спредом делистинга (поправка до поиска по аудиту). Цена выхода
+    известна, если t+h ≤ data_end или жизнь кончилась; иначе NaN. Так метка
+    строки не зависит от того, обрезаны ли данные после t+h.
     """
     b = bars[["symbol", "life", "date", "close", "life_end"]].sort_values(["symbol", "date"])
     end = np.datetime64(data_end.tz_convert(None), "ns")
@@ -664,9 +699,8 @@ def forward_close(
         idx = np.searchsorted(dates, target, side="right") - 1
         exit_close = closes[idx]
         exact = dates[idx] == target
-        beyond = target > dates[-1]
         valid = (target <= end) | ended
-        delisted = beyond & ended
+        delisted = (target >= dates[-1]) & ended
         rows.append(
             pd.DataFrame(
                 {
@@ -745,10 +779,13 @@ def discovery_hash(
     disc_rows: pd.DataFrame,
     hmm_obs: pd.DataFrame,
 ) -> str:
-    """sha256 канонического discovery: признаки строк панели 2020-04-24 .. 2021-12-24,
-    метки и роль строки в фолдах, состав panel_t по датам, наблюдения HMM."""
+    """sha256 канонического discovery: признаки ВСЕХ живых баров монет discovery
+    за 2020-04-24 .. 2021-12-24 (в том числе дней до допуска и вне топ-15: они
+    входят в окна LSTM — поправка до поиска по аудиту), метки и роль строки в
+    фолдах, состав panel_t по датам, наблюдения HMM."""
     pan = panel[(panel["date"] >= HASH_FIRST) & (panel["date"] <= DISC_LAST_ROW)]
-    feats = features.merge(pan[["symbol", "date"]], on=["symbol", "date"])
+    window = (features["date"] >= HASH_FIRST) & (features["date"] <= DISC_LAST_ROW)
+    feats = features[window & features["symbol"].isin(set(disc_rows["symbol"]))]
     lab = disc_rows[["symbol", "date", "y", "role"]]
     obs = hmm_obs[hmm_obs["date"] <= DISC_END]
     digest = hashlib.sha256()
@@ -777,6 +814,7 @@ class Dataset:
     funding: FundingReport
     f: pd.DataFrame
     data_end: pd.Timestamp
+    premium: pd.DataFrame  # (symbol, date, close) премии
 
 
 def read_inputs(data_end: pd.Timestamp) -> dict[str, pd.DataFrame]:
@@ -824,7 +862,39 @@ def build_dataset(inputs: dict[str, pd.DataFrame], data_end: pd.Timestamp) -> Da
         report,
         f,
         data_end,
+        premium,
     )
+
+
+def discovery_dataset(
+    inputs: dict[str, pd.DataFrame] | None = None,
+) -> tuple[Dataset, pd.DataFrame, list, str]:
+    """Набор поиска: данные, обрезанные по 2021-12-31 при чтении; строки
+    discovery, фолды и хэш. Один путь для поиска и для сверки шага 1.
+
+    Бар, премия или спотовая строка позже 2021-12-31 в кадре — поломка; метка
+    позже — поломка в discovery_rows; меньше 10 допущенных в день discovery
+    или больше 1% строк панели без полного окна — поломка.
+    """
+    inputs = read_inputs(DISC_END) if inputs is None else inputs
+    from .binance_archive import _normalize_epoch
+
+    for key in ("klines", "premium", "spot"):
+        if (inputs[key]["date"] > DISC_END).any():
+            raise Breakage(f"в кадре поиска есть {key} позже 2021-12-31")
+    fund_day = _normalize_epoch(inputs["funding"]["calc_time"]).round("h").floor("D")
+    if np.asarray(fund_day > DISC_END).any():
+        raise Breakage("в кадре поиска есть фондирование позже 2021-12-31")
+    ds = build_dataset(inputs, DISC_END)
+    start = discovery_start(ds.count)
+    if start != DISC_FIRST:
+        raise Breakage(f"начало discovery {start.date()} не равно зарегистрированному")
+    check_admitted(ds.count, pd.date_range(DISC_FIRST, DISC_LAST_ROW, freq="D"), "discovery")
+    check_complete(panel_rows(ds, DISC_FIRST, DISC_LAST_ROW), "discovery")
+    rows = discovery_rows(ds)
+    folds = fold_rows(rows, DISC_FIRST)
+    data_sha = discovery_hash(ds.features, ds.panel, rows, ds.hmm_obs)
+    return ds, rows, folds, data_sha
 
 
 def panel_rows(ds: Dataset, first: pd.Timestamp, last: pd.Timestamp) -> pd.DataFrame:
@@ -1142,14 +1212,20 @@ def sigma30(bars: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"symbol": b["symbol"], "date": b["date"], "sigma": sig})
 
 
-def cost_table(rows: pd.DataFrame, spot_cost: pd.DataFrame) -> dict:
-    """(date, perp) -> (spread, rvol, adv) по спотовой строке той же монеты."""
+def cost_table(rows: pd.DataFrame, spot_cost: pd.DataFrame, strict: bool = True) -> dict:
+    """(date, perp) -> (spread, rvol, adv) по спотовой строке той же монеты.
+
+    strict — строка без спотовых параметров есть поломка; иначе она просто
+    не попадает в таблицу (выход платит по последним известным параметрам).
+    """
     pairs = rows[["symbol", "date"]].drop_duplicates().copy()
     pairs["spot"] = [spot_symbol(s, d) for s, d in zip(pairs["symbol"], pairs["date"], strict=True)]
     merged = pairs.merge(spot_cost, on=["spot", "date"], how="left")
     if merged["spread"].isna().any():
-        missing = merged[merged["spread"].isna()][["symbol", "date"]].head().to_dict("records")
-        raise Breakage(f"нет спотовых параметров издержек: {missing}")
+        if strict:
+            missing = merged[merged["spread"].isna()][["symbol", "date"]].head().to_dict("records")
+            raise Breakage(f"нет спотовых параметров издержек: {missing}")
+        merged = merged[merged["spread"].notna()]
     return {
         (d, s): (sp, rv, adv)
         for s, d, sp, rv, adv in zip(
@@ -1157,6 +1233,21 @@ def cost_table(rows: pd.DataFrame, spot_cost: pd.DataFrame) -> dict:
             merged["adv_30"], strict=True,
         )
     }  # fmt: skip
+
+
+def book_cost_params(basket: pd.DataFrame, spot_cost: pd.DataFrame) -> dict:
+    """Параметры издержек книги: строки корзины (обязательно) и даты выхода t+7.
+
+    Монета, покидающая корзину в понедельник t+7, торгует по close t+7 и
+    платит по спотовой строке этой даты, как в попытке 35 (поправка до поиска
+    по аудиту: раньше таблица строилась только по строкам корзины, и выход
+    оплачивался по параметрам t). Последняя неделя закрывается по close
+    2026-08-31 — тоже по параметрам этой даты. Нет спотовой строки на дату
+    выхода — по последним известным.
+    """
+    params = cost_table(basket, spot_cost)
+    exits = basket[["symbol", "date"]].assign(date=basket["date"] + pd.Timedelta(days=HORIZON))
+    return {**cost_table(exits, spot_cost, strict=False), **params}
 
 
 def unit_cost(spread: float, rvol: float, adv: float, position: float) -> dict:
@@ -1182,16 +1273,25 @@ def static_benchmark(book: pd.DataFrame) -> pd.Series:
     return w_hat
 
 
-def fast_benchmark(panel_w: pd.DataFrame, w_hat: pd.Series) -> pd.Series:
-    """b_it = среднее w_is за до 13 предыдущих понедельников P, где i ∈ panel_s;
-    меньше 8 таких — ŵ_i. b_it известен в момент t."""
+def fast_benchmark(panel_w: pd.DataFrame) -> pd.Series:
+    """b_it = среднее w_is по понедельникам s ∈ [t − 13 недель, t − 1 неделя]
+    календаря P, где i ∈ panel_s и прогноз есть (w конечно); таких меньше 8 —
+    NaN, и вызывающий подставляет ŵ_i. b_it известен в момент t.
+
+    Окно календарное, как в синтетике мощности (поправка до поиска по аудиту):
+    монета, выпавшая из панели и вернувшаяся, не тянет w годичной давности.
+    Строки без прогноза в среднее не входят.
+    """
     out = {}
+    span = pd.Timedelta(weeks=FAST_WINDOW).value
     for sym, grp in panel_w.sort_values("date").groupby("symbol"):
-        w = grp["w"].to_numpy()
-        for k, day in enumerate(grp["date"]):
-            prev = w[max(0, k - FAST_WINDOW) : k]
-            out[(sym, day)] = prev.mean() if len(prev) >= FAST_MIN else np.nan
-    series = pd.Series(out)
+        ns = pd.DatetimeIndex(grp["date"]).asi8
+        w = grp["w"].to_numpy(dtype=float)
+        have = np.isfinite(w)
+        for day, now in zip(grp["date"], ns, strict=True):
+            past = (ns >= now - span) & (ns < now) & have
+            out[(sym, day)] = w[past].mean() if past.sum() >= FAST_MIN else np.nan
+    series = pd.Series(out, dtype=float)
     series.index = pd.MultiIndex.from_tuples(series.index, names=["symbol", "date"])
     return series
 
@@ -1214,13 +1314,25 @@ def run_book(
     по параметрам даты t, если они есть, иначе — по последним известным.
     Делистинг: закрытие по последнему живому close с обычными издержками плюс
     утроенный спред на стоимость позиции при входе. Позиции последней недели
-    закрываются в ней же (close 2026-08-31).
+    закрываются в ней же (close 2026-08-31, параметры этой даты, если есть).
+
+    Поломки книги (регистрация): дубль (symbol, date); неделя календаря без
+    строк; Σ|N| > C·(1 + 1e-9) или позиция монеты больше 0.1·C; недельный
+    убыток книги больше 50% C; NaN в посчитанной неделе.
     """
-    state: dict[str, dict] = {}
+    if book.duplicated(["symbol", "date"]).any():
+        raise Breakage("дубль (symbol, date) в книге")
     by_date = {d: g.to_dict("records") for d, g in book.groupby("date")}
+    missing = [t for t in calendar if t not in by_date]
+    if missing:
+        raise Breakage(f"неделя без строк корзины: {missing[0].date()}")
+    state: dict[str, dict] = {}
     records = []
     for t in calendar:
-        rows = by_date.get(t, [])
+        rows = by_date[t]
+        gross_n = sum(r["v"] * abs(r["w"]) for r in rows)
+        if gross_n > 1.0 + 1e-9 or any(r["v"] * abs(r["w"]) > 1.0 / BASKET_N + 1e-12 for r in rows):
+            raise Breakage(f"Σ|N| > C или позиция больше 0.1·C ({t.date()}: {gross_n:.6f})")
         costs = {"fee": 0.0, "spread": 0.0, "slippage": 0.0, "delisting": 0.0}
         goals = {r["symbol"]: capital * r["v"] * r["w"] for r in rows}
         traded = 0.0
@@ -1248,11 +1360,16 @@ def run_book(
             if value != 0:
                 state[r["symbol"]] = {"value": value, "params": params}
         if t == calendar[-1]:
-            for held in state.values():
-                _charge(costs, unit_cost(*held["params"], abs(held["value"])), abs(held["value"]))
+            close_day = t + pd.Timedelta(days=HORIZON)
+            for symbol, held in state.items():
+                params = cost_params.get((close_day, symbol), held["params"])
+                _charge(costs, unit_cost(*params, abs(held["value"])), abs(held["value"]))
                 traded += abs(held["value"])
             state = {}
         total = sum(costs.values()) / capital
+        book_pnl = sum(r["v"] * r["w"] * r["r"] for r in rows) - total
+        if book_pnl < -0.5:
+            raise Breakage(f"недельный убыток книги больше 50% C ({t.date()}: {book_pnl:.2%})")
         records.append(
             {
                 "date": t,
@@ -1264,7 +1381,7 @@ def run_book(
                 "turnover": traded / capital,
                 "exposure": sum(r["v"] * r["w"] for r in rows),
                 "gross_exposure": sum(r["v"] * abs(r["w"]) for r in rows),
-                "strategy": sum(r["v"] * r["w"] * r["r"] for r in rows) - total,
+                "strategy": book_pnl,
                 "benchmark": sum(r["v"] * r["base_w"] * r["r"] for r in rows),
             }
         )
@@ -1275,25 +1392,31 @@ def run_book(
 
 
 def holding_returns(
-    bars: pd.DataFrame, f: pd.DataFrame, rows: pd.DataFrame, data_end: pd.Timestamp
+    bars: pd.DataFrame,
+    f: pd.DataFrame,
+    rows: pd.DataFrame,
+    data_end: pd.Timestamp,
+    premium: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """R, Φ и r = R − Φ для строк (symbol, date) удержания на 7 дней.
 
     R = C_exit/C_t − 1 по правилам метки (конец жизни — C_{d*}; пропуск —
     последний живой close ≤ t+7). Φ = Σ_{d=t+1..exit} f_d·C_{d−1}/C_t по живым
     дням; C_{d−1} — последний живой close ≤ d−1. Живой день без начисления
-    считается (missing_funding), начисление не выдумывается.
+    считается (missing_funding), начисление не выдумывается; живой день без
+    бара премии — тоже (missing_premium, поломка регистрации при > 1%).
     """
     fwd = forward_close(bars, data_end).set_index(["symbol", "date"])
     closes = {s: g.set_index("date")["close"] for s, g in bars.groupby("symbol")}
     fmap = f.set_index(["symbol", "date"])["f"]
+    prem = set() if premium is None else set(zip(premium["symbol"], premium["date"], strict=True))
     out = []
     for row in rows[["symbol", "date"]].itertuples(index=False):
         info = fwd.loc[(row.symbol, row.date)]
         c = closes[row.symbol]
         c0 = c[row.date]
         held = c[(c.index > row.date) & (c.index <= info["exit_date"])]
-        phi, missing = 0.0, 0
+        phi, missing, no_prem = 0.0, 0, 0
         prev = c0
         for day, close in held.items():
             rate = fmap.get((row.symbol, day))
@@ -1301,6 +1424,8 @@ def holding_returns(
                 missing += 1
             else:
                 phi += rate * prev / c0
+            if premium is not None and (row.symbol, day) not in prem:
+                no_prem += 1
             prev = close
         big_r = info["exit_close"] / c0 - 1.0
         out.append(
@@ -1314,6 +1439,7 @@ def holding_returns(
                 "gap": bool(info["gap"]),
                 "held_days": len(held),
                 "missing_funding": missing,
+                "missing_premium": no_prem,
             }
         )
     return pd.DataFrame(out)
@@ -1376,6 +1502,49 @@ def sharpe_band(d: pd.Series) -> dict:
         "hi95": (mean + 1.96 * se) * scale,
         "lo_thr": (mean - threshold() * se) * scale,
     }
+
+
+def breakeven(weekly: pd.DataFrame) -> dict:
+    """Стоимость единицы объёма для исхода 3 (определена до поиска, по аудиту).
+
+    Объём — оборот книги в капиталах за неделю. paid — фактически уплаченная
+    стоимость единицы объёма: (комиссия + спред + проскальзывание) / оборот.
+    c0 — безубыточная: при ней среднее D = 0, то есть
+    c0 = среднее(D^gross − делистинг) / средний оборот; спред делистинга
+    остаётся как есть. c_thr — наибольшая стоимость, при которой
+    t_rule(D^gross − делистинг − c·оборот) ещё выше порога; NaN, если порог
+    не проходит и при нулевой стоимости.
+    """
+    turnover = weekly["turnover"]
+    base = weekly["D_gross"] - weekly["delisting"]
+    mean_turn = float(turnover.mean())
+    paid = float(weekly[["fee", "spread", "slippage"]].sum(axis=1).mean()) / mean_turn
+    c0 = float(base.mean()) / mean_turn
+    thr = threshold()
+
+    def t_at(c: float) -> float:
+        return t_rule(base - c * turnover)
+
+    c_thr = float("nan")
+    if c0 > 0 and t_at(0.0) > thr:
+        lo, hi = 0.0, c0
+        for _ in range(80):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if t_at(mid) > thr else (lo, mid)
+        c_thr = lo
+    return {"paid": paid, "c0": c0, "c_thr": c_thr, "turnover_year": mean_turn * 52}
+
+
+def ensemble(preds: pd.DataFrame, weights: dict) -> pd.Series:
+    """p = Σ_k вес_k · p_k по весам замороженного JSON (по 0.2); NaN — поломка."""
+    if set(weights) != set(MODELS) or any(
+        abs(weights[n] - 1 / len(MODELS)) > 1e-12 for n in MODELS
+    ):
+        raise Breakage(f"веса ансамбля в JSON не равны зарегистрированным 0.2: {weights}")
+    cols = [f"p_{n}" for n in MODELS]
+    if not np.isfinite(preds[cols].to_numpy(dtype=float)).all():
+        raise Breakage("прогноз модели NaN в ансамбле")
+    return sum(weights[n] * preds[f"p_{n}"] for n in MODELS)
 
 
 def forward_e(x: np.ndarray, tau: float = 1 / np.sqrt(52)) -> np.ndarray:

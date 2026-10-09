@@ -5,6 +5,8 @@
     python -m research.scripts.ml_hpo37              все пять моделей по порядку
     python -m research.scripts.ml_hpo37 --only xgb   одна модель
     python -m research.scripts.ml_hpo37 --inspect    вскрытие после коммита заморозки
+    python -m research.scripts.ml_hpo37 --run 2      повтор поиска с нуля (только
+                                                     при дефекте, доказанном тестом)
 
 PyCharm: Run Configuration → Module name `research.scripts.ml_hpo37`, рабочий
 каталог — корень репозитория; для полосы прогресса на месте включить
@@ -13,11 +15,13 @@ PyCharm: Run Configuration → Module name `research.scripts.ml_hpo37`, рабо
 Спецификация — research/README.md, раздел «Попытка 37», подраздел «Скрипт
 поиска». Скрипт читает только данные ≤ 2021-12-31; бар или метка позже —
 поломка. Повторный запуск докручивает незавершённые исследования до бюджета;
-оборванные испытания (RUNNING) помечаются FAIL и входят в бюджет. Когда
-бюджеты всех пяти моделей добраны, модели переобучаются с лучшими параметрами
-на фолдах, считаются OOF-прогнозы и κ, и пишется research/attempt37_hpo.json.
-Его коммит без правок вместе с FROZEN_HPO_SHA256 в ml_timing37.py и есть
-заморозка.
+оборванные испытания (RUNNING) помечаются FAIL и входят в бюджет; FAIL сверх
+10% бюджета или поломка конвейера в испытании останавливают поиск. Разные
+модели можно искать в параллельных процессах (--only), одну и ту же — нельзя
+(блокировка на модель). Когда бюджеты всех пяти моделей добраны, модели
+переобучаются с лучшими параметрами на фолдах, считаются OOF-прогнозы и κ, и
+пишется research/attempt37_hpo.json. Его коммит без правок вместе с
+FROZEN_HPO_SHA256 в ml_timing37.py и есть заморозка.
 
 Вскрытие (--inspect) работает только после заморозки и только на discovery;
 ничего из него не меняет конвейер — шаг 2 сверяет хэши кода, данных и JSON.
@@ -31,6 +35,7 @@ import json
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -38,17 +43,36 @@ import pandas as pd
 from . import ml37 as m
 from . import ml_timing37 as mt
 
-STORAGE = m.ATTEMPT_DIR / "optuna37.db"
 INSPECT_DIR = m.ATTEMPT_DIR / "inspect"
 PERMUTATIONS = 5
+FAIL_SHARE = 0.1
 
 
 def p(text: str = "") -> None:
     print(text, flush=True)
 
 
+def storage_path(run: int) -> Path:
+    """SQLite поиска: прогон 1 — optuna37.db; повтор поиска (только при дефекте,
+    доказанном тестом) — новый файл optuna37_run{N}.db, hpo_run = N."""
+    return m.ATTEMPT_DIR / ("optuna37.db" if run == 1 else f"optuna37_run{run}.db")
+
+
+def storage_url(path: Path) -> str:
+    return f"sqlite:///{path.as_posix()}"
+
+
 def space_sha(name: str) -> str:
     return hashlib.sha256(json.dumps(m.SPACES[name], sort_keys=True).encode()).hexdigest()
+
+
+def study_name(name: str, data_sha: str) -> str:
+    return f"a37_{name}_{data_sha[:12]}"
+
+
+def fail_limit(name: str) -> int:
+    """Сколько FAIL допускает бюджет: FAIL ≤ 10% бюджета (logreg 4, lstm 2, прочие 10)."""
+    return int(np.floor(FAIL_SHARE * m.BUDGETS[name] + 1e-9))
 
 
 # ════════════════════════════════════════════════════════════════
@@ -58,28 +82,23 @@ def space_sha(name: str) -> str:
 
 def discovery() -> tuple[m.Dataset, pd.DataFrame, list, str]:
     """Данные, обрезанные по 2021-12-31 при чтении; строки discovery и фолды."""
-    inputs = m.read_inputs(m.DISC_END)
-    for key in ("klines", "premium", "spot"):
-        if (inputs[key]["date"] > m.DISC_END).any():
-            raise m.Breakage(f"в кадре поиска есть {key} позже 2021-12-31")
-    ds = m.build_dataset(inputs, m.DISC_END)
-    start = m.discovery_start(ds.count)
-    if start != m.DISC_FIRST:
-        raise m.Breakage(f"начало discovery {start.date()} не равно зарегистрированному")
-    rows = m.discovery_rows(ds)
-    folds = m.fold_rows(rows, m.DISC_FIRST)
-    data_sha = m.discovery_hash(ds.features, ds.panel, rows, ds.hmm_obs)
-    return ds, rows, folds, data_sha
+    return m.discovery_dataset()
 
 
-def preflight() -> None:
-    status = mt.git("status", "--porcelain", "--", "research/")
-    if status.returncode != 0 or status.stdout.strip():
-        raise m.Breakage(f"в research/ есть незакоммиченные изменения:\n{status.stdout}")
+def preflight() -> tuple[str, dict]:
+    """Отказ стартовать: грязное дерево research/, нет регистрации, JSON уже есть.
+
+    Хэши кода берутся сразу после проверки чистого дерева, то есть в момент,
+    когда загружен код, который будет работать (поправка по ревью: раньше они
+    перечитывались с диска через минуты, после загрузки данных).
+    """
+    head = mt.require_clean_tree()
+    code = mt.code_hashes()
     if mt.REGISTRATION not in mt.README.read_text(encoding="utf-8"):
         raise m.Breakage("в README нет регистрации попытки 37")
     if mt.HPO_JSON.exists():
         raise m.Breakage("research/attempt37_hpo.json уже существует: поиск заморожен")
+    return head, code
 
 
 # ════════════════════════════════════════════════════════════════
@@ -87,55 +106,132 @@ def preflight() -> None:
 # ════════════════════════════════════════════════════════════════
 
 
-def open_study(name: str, data_sha: str, attrs: dict):
+def model_lock(name: str):
+    """Блокировка ОС на модель: одно исследование ищет один процесс. Снимается
+    при выходе процесса, в том числе аварийном."""
+    from filelock import FileLock, Timeout
+
+    lock = FileLock(str(m.ATTEMPT_DIR / f"hpo_{name}.lock"))
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as exc:
+        raise m.Breakage(f"{name}: поиск этой модели уже идёт в другом процессе") from exc
+    return lock
+
+
+def storage_lock():
+    """Создание схемы SQLite и открытие исследований — по одному процессу за раз:
+    параллельные --only на свежем файле иначе падают с ошибками SQLAlchemy."""
+    from filelock import FileLock
+
+    m.ATTEMPT_DIR.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(m.ATTEMPT_DIR / "hpo_storage.lock"))
+
+
+def session_seed(done: int) -> int:
+    """Сид семплера сессии: 42 у первой, 42 + число испытаний у продолжения.
+
+    При продолжении TPESampler создаётся заново; с тем же сидом его случайная
+    стартовая фаза (10 испытаний) повторила бы параметры уже сделанных
+    испытаний (поправка по ревью). Сид пишется в каждое испытание.
+    """
+    return m.SEED + done
+
+
+def refuse_broken(name: str, study) -> None:
+    """Поломка конвейера в любом испытании исследования — поломка поиска навсегда:
+    повторный запуск не превращает её в обычный FAIL (поправка по ревью)."""
+    broken = [t for t in study.trials if t.user_attrs.get("breakage")]
+    if broken:
+        last = broken[-1]
+        raise m.Breakage(
+            f"{name}: поломка конвейера в испытании #{last.number}: {last.user_attrs['breakage']}; "
+            "нужны исправление с тестом и новый поиск с нуля (--run N)"
+        )
+
+
+def check_storage(storage: str, data_sha: str) -> None:
+    """В хранилище только исследования этого поиска (поправка по аудиту: раньше
+    исследования с чужим хэшем данных были невидимы, и повторный поиск в том же
+    файле проходил молча)."""
+    import optuna
+
+    allowed = {study_name(n, data_sha) for n in m.MODELS}
+    foreign = sorted(set(optuna.study.get_all_study_names(storage=storage)) - allowed)
+    if foreign:
+        raise m.Breakage(
+            f"в хранилище исследования другого поиска: {foreign}; "
+            "повтор поиска — в новом SQLite (--run N)"
+        )
+
+
+def open_study(name: str, data_sha: str, attrs: dict, storage: str, resume: bool):
+    """Исследование модели. resume — у того, кто его докручивает и держит
+    блокировку модели: только он помечает оборванные RUNNING как FAIL (поправка
+    по аудиту: раньше запуск с --only в конце помечал FAIL живые испытания
+    параллельного процесса)."""
     import optuna
     from optuna.trial import TrialState
 
-    study = optuna.create_study(
-        study_name=f"a37_{name}_{data_sha[:12]}",
-        storage=f"sqlite:///{STORAGE.as_posix()}",
-        direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=m.SEED, multivariate=True, group=True),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=0, interval_steps=1),
-        load_if_exists=True,
-    )
-    if study.user_attrs:
-        if study.user_attrs != attrs:
-            raise m.Breakage(
-                f"исследование {study.study_name} создано с другими хэшами или версиями"
-            )
-    else:
-        for key, value in attrs.items():
-            study.set_user_attr(key, value)
-    for trial in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
-        study._storage.set_trial_state_values(trial._trial_id, TrialState.FAIL)
+    with storage_lock():
+        check_storage(storage, data_sha)
+        study = optuna.create_study(
+            study_name=study_name(name, data_sha),
+            storage=storage,
+            direction="minimize",
+            sampler=optuna.samplers.TPESampler(seed=m.SEED, multivariate=True, group=True),
+            pruner=optuna.pruners.MedianPruner(
+                n_startup_trials=5, n_warmup_steps=0, interval_steps=1
+            ),
+            load_if_exists=True,
+        )
+        if study.user_attrs:
+            if study.user_attrs != attrs:
+                raise m.Breakage(
+                    f"исследование {study.study_name} создано с другими хэшами или версиями"
+                )
+        else:
+            for key, value in attrs.items():
+                study.set_user_attr(key, value)
+        if resume:
+            for trial in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
+                study._storage.set_trial_state_values(trial._trial_id, TrialState.FAIL)
     if len(study.trials) > m.BUDGETS[name]:
         raise m.Breakage(f"{name}: испытаний больше бюджета")
+    refuse_broken(name, study)
+    seed = session_seed(len(study.trials))
+    study.sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True, group=True)
     return study
 
 
-def objective_factory(name: str, folds: list, windows: m.Windows):
+def objective_factory(name: str, folds: list, windows: m.Windows, seed: int = m.SEED):
     import optuna
 
     def objective(trial):
+        trial.set_user_attr("sampler_seed", seed)
         params = m.suggest(trial, name)
         losses = []
-        for k, (fold, train, valid) in enumerate(folds):
+        try:
+            for k, (fold, train, valid) in enumerate(folds):
 
-            def log(epoch, loss, fold=fold, k=k):
-                p(
-                    f"[lstm] #{trial.number} фолд {k + 1}/4 ({fold}) эпоха {epoch}/25 loss {loss:.4f}"
+                def log(epoch, loss, fold=fold, k=k):
+                    p(
+                        f"[lstm] #{trial.number} фолд {k + 1}/4 ({fold}) эпоха {epoch}/25 loss {loss:.4f}"
+                    )
+
+                (prob,), _, _ = m.fit_predict(
+                    name, params, train, [valid], windows, log if name == "lstm" else None
                 )
-
-            (prob,), _, _ = m.fit_predict(
-                name, params, train, [valid], windows, log if name == "lstm" else None
-            )
-            loss = m.log_loss(valid["y"].to_numpy(), prob)
-            losses.append(loss)
-            trial.set_user_attr("fold_losses", losses)
-            trial.report(loss, k)
-            if trial.should_prune():
-                raise optuna.TrialPruned(f"на фолде {k + 1}")
+                loss = m.log_loss(valid["y"].to_numpy(), prob)
+                losses.append(loss)
+                trial.set_user_attr("fold_losses", losses)
+                trial.report(loss, k)
+                if trial.should_prune():
+                    raise optuna.TrialPruned(f"на фолде {k + 1}")
+        except m.Breakage as exc:
+            # Поломка конвейера — не «неудачное испытание»: поиск останавливается.
+            trial.set_user_attr("breakage", str(exc))
+            raise
         return float(np.mean(losses))
 
     return objective
@@ -150,7 +246,8 @@ def trial_printer(name: str):
         complete = [t for t in study.trials if t.state == TrialState.COMPLETE]
         best = min(complete, key=lambda t: (t.value, t.number)) if complete else None
         best_txt = f"{best.value:.5f} (#{best.number})" if best else "—"
-        secs = (trial.datetime_complete - trial.datetime_start).total_seconds()
+        start, stop = trial.datetime_start, trial.datetime_complete
+        secs = (stop - start).total_seconds() if start and stop else 0.0
         value = f"{trial.value:.5f}" if trial.value is not None else ""
         p(f"[{name}] {done}/{m.BUDGETS[name]} {trial.state.name} {value} | фолды {losses} "
           f"| лучшее {best_txt} | {secs:.0f} с")  # fmt: skip
@@ -158,15 +255,48 @@ def trial_printer(name: str):
     return callback
 
 
-def run_search(only: str | None) -> int:
+def stopper(name: str):
+    """Останавливает поиск модели на поломке или когда FAIL больше 10% бюджета."""
+    from optuna.trial import TrialState
+
+    def callback(study, trial):
+        fails = sum(t.state == TrialState.FAIL for t in study.trials)
+        if trial.user_attrs.get("breakage") or fails > fail_limit(name):
+            study.stop()
+
+    return callback
+
+
+def optimize_model(study, name: str, objective, n_trials: int) -> None:
+    """Докрутка исследования до бюджета. Ошибка модели в испытании — FAIL, поиск
+    идёт дальше; поломка конвейера или FAIL сверх 10% бюджета — поломка поиска
+    (поправка по аудиту: раньше поломка становилась FAIL, а JSON писался и при
+    FAIL сверх 10%, хотя шаг 2 такой JSON отвергает)."""
+    from optuna.trial import TrialState
+
+    study.optimize(
+        objective,
+        n_trials=n_trials,
+        callbacks=[trial_printer(name), stopper(name)],
+        catch=(Exception,),
+        show_progress_bar=True,
+    )
+    refuse_broken(name, study)
+    fails = sum(t.state == TrialState.FAIL for t in study.trials)
+    if fails > fail_limit(name):
+        raise m.Breakage(f"{name}: FAIL {fails} больше 10% бюджета — нужен новый прогон поиска")
+
+
+def run_search(only: str | None, run: int) -> int:
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    preflight()
+    commit, code = preflight()
+    path = storage_path(run)
+    storage = storage_url(path)
     ds, rows, folds, data_sha = discovery()
     windows = m.Windows(ds.features)
-    commit = mt.git("rev-parse", "HEAD").stdout.strip()
-    p(f"коммит {commit}; data_sha256 {data_sha}")
+    p(f"коммит {commit}; data_sha256 {data_sha}; прогон поиска {run} ({path.name})")
     if m.MANIFEST.exists():
         p(f"manifest_sha256 {mt.sha256_file(m.MANIFEST)}")
     p(f"discovery: {m.DISC_FIRST.date()} .. {m.DISC_LAST_ROW.date()}, строк {len(rows):,}, "
@@ -176,35 +306,78 @@ def run_search(only: str | None) -> int:
         const = m.log_loss(valid["y"].to_numpy(), np.full(len(valid), base))
         p(f"  {fold}: обучение {len(train):,} строк, проверка {len(valid):,}; доля y=1 "
           f"{base:.3f} / {valid['y'].mean():.3f}; log-loss константы {const:.5f}")  # fmt: skip
+    p(
+        "Прерванное испытание (Ctrl+C, «Стоп» в PyCharm) засчитывается как FAIL. Допуск FAIL: "
+        + ", ".join(f"{n} {fail_limit(n)}" for n in m.MODELS)
+        + "; сверх него поиск ломается, и нужен новый прогон с нуля."
+    )
     versions = mt.versions()
-    code = mt.code_hashes()
+
+    def attrs(name: str) -> dict:
+        return {"data_sha256": data_sha, "code_sha256": code, "space_sha256": space_sha(name),
+                "versions": versions}  # fmt: skip
+
     for name in m.MODELS:
         if only and name != only:
             continue
-        attrs = {"data_sha256": data_sha, "code_sha256": code, "space_sha256": space_sha(name),
-                 "versions": versions}  # fmt: skip
-        study = open_study(name, data_sha, attrs)
-        left = m.BUDGETS[name] - len(study.trials)
-        p(f"== {name}: бюджет {m.BUDGETS[name]}, сделано {len(study.trials)}, осталось {left}")
-        started = time.time()
-        if left > 0:
-            study.optimize(
-                objective_factory(name, folds, windows),
-                n_trials=left,
-                callbacks=[trial_printer(name)],
-                catch=(Exception,),
-                show_progress_bar=True,
-            )
-        counts = pd.Series([t.state.name for t in study.trials]).value_counts().to_dict()
-        best = best_trial(study)
-        p(f"== {name}: итог {counts}; лучшее {best.value:.5f} (#{best.number}) {best.params}; "
-          f"{time.time() - started:.0f} с")  # fmt: skip
-    studies = {name: open_study(name, data_sha, {"data_sha256": data_sha, "code_sha256": code,
-               "space_sha256": space_sha(name), "versions": versions}) for name in m.MODELS}  # fmt: skip
+        lock = model_lock(name)
+        try:
+            study = open_study(name, data_sha, attrs(name), storage, resume=True)
+            done = len(study.trials)
+            left = m.BUDGETS[name] - done
+            p(f"== {name}: бюджет {m.BUDGETS[name]}, сделано {done}, осталось {left}; "
+              f"сид семплера {session_seed(done)}")  # fmt: skip
+            started = time.time()
+            if left > 0:
+                objective = objective_factory(name, folds, windows, session_seed(done))
+                optimize_model(study, name, objective, left)
+            counts = pd.Series([t.state.name for t in study.trials]).value_counts().to_dict()
+            best = best_trial(study)
+            p(f"== {name}: итог {counts}; лучшее {best.value:.5f} (#{best.number}) {best.params}; "
+              f"{time.time() - started:.0f} с")  # fmt: skip
+        finally:
+            lock.release()
+    studies = {n: open_study(n, data_sha, attrs(n), storage, resume=False) for n in m.MODELS}
+    if not search_done(studies):
+        return 0
+    return finish(ds, rows, folds, windows, studies, data_sha, commit, versions, code, run)
+
+
+def search_done(studies: dict) -> bool:
+    """Все пять исследований добраны и ни одно не идёт; FAIL сверх 10% — поломка."""
+    from optuna.trial import TrialState
+
+    for name, study in studies.items():
+        refuse_broken(name, study)
+    live = [n for n, s in studies.items() if any(t.state == TrialState.RUNNING for t in s.trials)]
+    if live:
+        p(f"в исследованиях {live} есть идущие испытания (другой процесс?): JSON не пишется")
+        return False
     if any(len(s.trials) < m.BUDGETS[n] for n, s in studies.items()):
         p("бюджеты добраны не у всех моделей: JSON не пишется")
-        return 0
-    return finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code)
+        return False
+    for name, study in studies.items():
+        counts = {s.name: sum(t.state == s for t in study.trials) for s in TrialState}
+        mt.frozen_counts_ok(name, {k: v for k, v in counts.items() if v})
+    return True
+
+
+def finish(ds, rows, folds, windows, studies, data_sha, commit, versions, code, run) -> int:
+    """Итог под общей блокировкой: JSON пишет ровно один процесс."""
+    from filelock import FileLock
+
+    with FileLock(str(m.ATTEMPT_DIR / "hpo_finalize.lock")):
+        if mt.HPO_JSON.exists():
+            p("JSON уже записан другим процессом")
+            return 0
+        head = mt.require_clean_tree()
+        if mt.code_hashes() != code:
+            raise m.Breakage("код в research/scripts изменился во время поиска: JSON не пишется")
+        if head != commit:
+            p(
+                f"HEAD сдвинулся во время поиска: {commit} -> {head} (код тот же); в JSON — коммит запуска"
+            )
+        return finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code, run)
 
 
 def best_trial(study):
@@ -217,7 +390,9 @@ def best_trial(study):
 
 
 def oof(folds: list, params: dict, windows: m.Windows) -> tuple[dict, pd.DataFrame]:
-    """OOF-вероятности каждой модели с лучшими параметрами по фолдам."""
+    """OOF-вероятности каждой модели с лучшими параметрами по фолдам. Повтор V1 —
+    проверка детерминизма на настоящих размерах до заморозки (бустинг и LogReg
+    побитово, LSTM в пределах 1e-6, как повтор первого перефита шага 2)."""
     frames = []
     for k, (fold, train, valid) in enumerate(folds):
         frame = valid[["symbol", "date", "y"]].copy()
@@ -227,10 +402,14 @@ def oof(folds: list, params: dict, windows: m.Windows) -> tuple[dict, pd.DataFra
             (prob,), _, _ = m.fit_predict(name, params[name], train, [valid], windows)
             frame[f"p_{name}"] = prob
             p(f"  OOF {fold} {name}: log-loss {m.log_loss(frame['y'].to_numpy(), prob):.5f}")
+            if k == 0:
+                (again,), _, _ = m.fit_predict(name, params[name], train, [valid], windows)
+                tol = 1e-6 if name == "lstm" else 0.0
+                if np.abs(again - prob).max() > tol:
+                    raise m.Breakage(f"повтор обучения {name} на {fold} не совпал: недетерминизм")
         frames.append(frame)
-        del k
     out = pd.concat(frames, ignore_index=True)
-    out["p_ens"] = out[[f"p_{n}" for n in m.MODELS]].mean(axis=1)
+    out["p_ens"] = m.ensemble(out, dict.fromkeys(m.MODELS, 0.2))
     kappa = 2.0 * float((out["p_ens"] - out["pi"]).std(ddof=1))
     by_model = {n: 2.0 * float((out[f"p_{n}"] - out["pi"]).std(ddof=1)) for n in m.MODELS}
     if kappa / 2 < 1e-4:
@@ -239,7 +418,9 @@ def oof(folds: list, params: dict, windows: m.Windows) -> tuple[dict, pd.DataFra
     return metrics, out
 
 
-def finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code) -> int:
+def finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code, run) -> int:
+    import shutil
+
     from optuna.trial import TrialState
 
     params = {n: best_trial(s).params for n, s in studies.items()}
@@ -266,6 +447,7 @@ def finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code
                 "params": t.params,
                 "intermediate": {str(k): v for k, v in t.intermediate_values.items()},
                 "value": t.value,
+                "user_attrs": t.user_attrs,
                 "seconds": (t.datetime_complete - t.datetime_start).total_seconds()
                 if t.datetime_complete and t.datetime_start
                 else None,
@@ -285,12 +467,17 @@ def finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code
             "counts": {k: v for k, v in counts.items() if v},
             "trials": trials,
         }
+    manifest_sha = mt.sha256_file(m.MANIFEST) if m.MANIFEST.exists() else None
+    if m.MANIFEST.exists():
+        shutil.copyfile(m.MANIFEST, mt.MANIFEST_HPO)  # для списка изменённых файлов на шаге 2
     frozen = {
         "attempt": m.TRIALS,
-        "hpo_run": 1,
+        "hpo_run": run,
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
         "code_commit": commit,
         "code_sha256": code,
+        "aux_sha256": mt.aux_hashes(),
+        "inputs_sha256": mt.input_hashes(),
         "versions": versions,
         "threads": m.THREADS,
         "seed": m.SEED,
@@ -302,7 +489,7 @@ def finalize(ds, rows, folds, windows, studies, data_sha, commit, versions, code
             "symbols": sorted(rows["symbol"].unique()),
             "data_sha256": data_sha,
         },
-        "manifest_sha256": mt.sha256_file(m.MANIFEST) if m.MANIFEST.exists() else None,
+        "manifest_sha256": manifest_sha,
         "features": list(m.FEATURES),
         "folds": [[n, str(s.date()), str(e.date())] for n, s, e in m.FOLDS],
         "objective": "mean binary log-loss over V1..V4, p clipped to [1e-6, 1-1e-6]",
@@ -391,10 +578,11 @@ def inspect() -> int:
     """Вскрытие замороженной модели на фолдах discovery."""
     from scipy.stats import spearmanr
 
-    if not mt.FROZEN_HPO_SHA256 or mt.sha256_file(mt.HPO_JSON) != mt.FROZEN_HPO_SHA256:
+    if not mt.FROZEN_HPO_SHA256:
         raise m.Breakage("вскрытие только после коммита заморозки (FROZEN_HPO_SHA256)")
-    if mt.git("diff", "--quiet", "HEAD", "--", "research/attempt37_hpo.json").returncode != 0:
-        raise m.Breakage("JSON поиска изменён относительно HEAD")
+    # JSON отслеживается git, не изменён и равен замороженному (поправка по аудиту:
+    # раньше неотслеживаемый файл проходил проверку git diff).
+    mt.require_committed(mt.HPO_JSON, mt.FROZEN_HPO_SHA256)
     frozen = json.loads(mt.HPO_JSON.read_text(encoding="utf-8"))
     ds, _rows, folds, data_sha = discovery()
     if data_sha != frozen["data"]["data_sha256"]:
@@ -476,9 +664,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Попытка 37: поиск гиперпараметров и вскрытие")
     parser.add_argument("--only", choices=m.MODELS, help="одна модель")
     parser.add_argument("--inspect", action="store_true", help="вскрытие после заморозки")
+    parser.add_argument(
+        "--run", type=int, default=1, help="номер прогона поиска (повтор — только по дефекту)"
+    )
     args = parser.parse_args()
+    mt.utf8_stdout()
+    if args.run < 1:
+        parser.error("--run от 1")
     try:
-        return inspect() if args.inspect else run_search(args.only)
+        return inspect() if args.inspect else run_search(args.only, args.run)
     except m.Breakage as exc:
         p(f"ПОЛОМКА: {exc}")
         return 1

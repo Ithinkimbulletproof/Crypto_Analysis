@@ -8,19 +8,25 @@ ml37.py, поиск гиперпараметров — в ml_hpo37.py (запу�
     python -m research.scripts.ml_timing37 --step 1    санитарный отчёт без доходностей
     python -m research.scripts.ml_timing37 --step 2    единственный прогон с вердиктом
 
-Шаг 2 до чтения любой метки или цены позже 2021-12-31 сверяет замороженный
-JSON поиска: файл в git без правок, sha256 = FROZEN_HPO_SHA256, хэш данных
-discovery, пересчитанный по ПОЛНЫМ данным, хэши кода, версии библиотек.
+Шаг 2 до чтения любых данных сверяет замороженный JSON поиска: рабочее дерево
+research/ чистое, файл в git без правок, sha256 = FROZEN_HPO_SHA256, хэши кода
+(все модули research/scripts, от которых зависят шаги, включая этот файл с
+пустой константой), модель спреда, версии библиотек. Затем, до любой метки или
+цены позже 2021-12-31, — хэш данных discovery, пересчитанный по ПОЛНЫМ данным.
 Любое несовпадение — поломка. Во время перефитов печатаются только номер, Q,
 число строк и время; D и метрики периода проверки считаются один раз в конце.
-Код возврата 1 — любой исход, кроме 1, и любая поломка.
+Код возврата 1 — любой исход, кроме 1, и любая поломка; сбой диагностики после
+вердикта код возврата не меняет.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -41,7 +47,10 @@ from .funding_neutral_sorts import trial_threshold_sigma
 FROZEN_HPO_SHA256 = ""
 
 REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "research" / "scripts"
 HPO_JSON = REPO / "research" / "attempt37_hpo.json"
+FIXES_JSON = REPO / "research" / "attempt37_fixes.json"
+MANIFEST_HPO = m.ATTEMPT_DIR / "manifest_hpo.csv"
 REFIT_DIR = m.ATTEMPT_DIR / "refits"
 README = REPO / "research" / "README.md"
 REGISTRATION = "## Попытка 37: ML-ансамбль для тайминга ликвидных перпов — предрегистрация"
@@ -54,22 +63,102 @@ GENERIC_DUP_SHARE = 0.001
 # Общее: git, хэши, печать
 # ════════════════════════════════════════════════════════════════
 
+CODE_ROOTS = ("ml37.py", "ml_hpo37.py", "ml_timing37.py")
+FROZEN_LINE = re.compile(rb'^FROZEN_HPO_SHA256 = "[0-9a-f]*"\r?$', re.MULTILINE)
+
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def code_hashes() -> dict[str, str]:
-    """sha256 файлов, входящих в code_sha256 (байты с LF)."""
+def _local_imports(path: Path) -> set[str]:
+    """Модули research/scripts, импортируемые файлом относительно (`from . import x`)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 1:
+            if node.module:
+                names.add(node.module.split(".")[0])
+            else:
+                names.update(alias.name for alias in node.names)
+    return {f"{n}.py" for n in names if (path.parent / f"{n}.py").exists()}
+
+
+def code_files(scripts: Path = SCRIPTS) -> list[str]:
+    """Корни попытки и все модули research/scripts, до которых они дотягиваются импортом."""
+    seen: set[str] = set()
+    todo = list(CODE_ROOTS)
+    while todo:
+        name = todo.pop()
+        if name not in seen:
+            seen.add(name)
+            todo += sorted(_local_imports(scripts / name) - seen)
+    return sorted(seen)
+
+
+def code_hashes(scripts: Path = SCRIPTS) -> dict[str, str]:
+    """sha256 файлов code_sha256 (байты с LF).
+
+    Поправка до поиска по аудиту: кроме ml37.py и ml_hpo37.py в хэш входят
+    ml_timing37.py (книга, перефиты, вердикт; значение FROZEN_HPO_SHA256
+    заменяется пустой строкой, иначе коммит заморозки менял бы хэш) и все
+    модули research/scripts, которые они импортируют: experiment_common
+    (verdict_t), evaluate_net_alpha (константы издержек, модель спреда),
+    trend_timing, funding_neutral_sorts, binance_archive, common и далее.
+    """
     out = {}
-    for name in ("ml37.py", "ml_hpo37.py"):
-        raw = (REPO / "research" / "scripts" / name).read_bytes().replace(b"\r\n", b"\n")
+    for name in code_files(scripts):
+        raw = (scripts / name).read_bytes().replace(b"\r\n", b"\n")
+        if name == "ml_timing37.py":
+            raw = FROZEN_LINE.sub(b'FROZEN_HPO_SHA256 = ""', raw)
         out[name] = hashlib.sha256(raw).hexdigest()
     return out
 
 
+def aux_hashes() -> dict[str, str | None]:
+    """Файлы вне git, от которых зависят числа шага 2: модель спреда calibrate_spread."""
+    from . import evaluate_net_alpha as ev
+
+    path = ev.SPREAD_MODEL
+    return {"spread_model.json": sha256_file(path) if path.exists() else None}
+
+
+def input_hashes() -> dict[str, str | None]:
+    """sha256 входных файлов попытки (печать на шаге 2: изменились ли после поиска)."""
+    files = {
+        "perp_klines.parquet": m.KLINES,
+        "premium.parquet": m.PREMIUM,
+        "funding.parquet": m.FUNDING,
+        "daily_ohlcv_usdt_2017.parquet": m.SPOT_PANEL,
+        "manifest.csv": m.MANIFEST,
+    }
+    return {k: sha256_file(v) if v.exists() else None for k, v in files.items()}
+
+
 def git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, check=False)
+
+
+def require_clean_tree() -> str:
+    """Поломка, если в research/ есть незакоммиченные или неотслеживаемые файлы; HEAD."""
+    status = git("status", "--porcelain", "--", "research/")
+    if status.returncode != 0 or status.stdout.strip():
+        raise m.Breakage(f"в research/ есть незакоммиченные изменения:\n{status.stdout}")
+    head = git("rev-parse", "HEAD")
+    if head.returncode != 0:
+        raise m.Breakage("git rev-parse HEAD не сработал")
+    return head.stdout.strip()
+
+
+def require_committed(path: Path, sha: str | None = None) -> None:
+    """Файл отслеживается git, не изменён относительно HEAD и (если задан) имеет этот sha256."""
+    rel = path.relative_to(REPO).as_posix()
+    if git("ls-files", "--error-unmatch", rel).returncode != 0:
+        raise m.Breakage(f"{rel} не отслеживается git")
+    if git("diff", "--quiet", "HEAD", "--", rel).returncode != 0:
+        raise m.Breakage(f"{rel} изменён относительно HEAD")
+    if sha is not None and sha256_file(path) != sha:
+        raise m.Breakage(f"sha256 {rel} не равен замороженному")
 
 
 def versions() -> dict[str, str]:
@@ -77,7 +166,10 @@ def versions() -> dict[str, str]:
     import hmmlearn
     import lightgbm
     import optuna
+    import pyarrow
+    import scipy
     import sklearn
+    import threadpoolctl
     import torch
     import xgboost
 
@@ -92,7 +184,17 @@ def versions() -> dict[str, str]:
         "optuna": optuna.__version__,
         "torch": torch.__version__,
         "hmmlearn": hmmlearn.__version__,
+        "scipy": scipy.__version__,
+        "threadpoolctl": threadpoolctl.__version__,
+        "pyarrow": pyarrow.__version__,
     }
+
+
+def utf8_stdout() -> None:
+    """Печать греческих букв и ŵ, σ̂ не падает при перенаправлении stdout в cp1251."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def p(text: str = "") -> None:
@@ -139,16 +241,36 @@ def _download(symbol: str, dataset: str, months: list[str]) -> tuple[list, list[
     return frames, keys
 
 
+def month_days(months: list[str]) -> pd.DatetimeIndex:
+    """Все дни календарных месяцев списка (по 2026-08-31 включительно)."""
+    days = [
+        pd.date_range(m.ts(f"{month}-01"), m.ts(f"{month}-01") + pd.offsets.MonthEnd(0), freq="D")
+        for month in months
+    ]
+    out = days[0].append(days[1:]) if days else pd.DatetimeIndex([], tz=m.UTC)
+    return out[out <= m.DATA_END]
+
+
 def fetch_series(symbol: str, dataset: str) -> tuple[pd.DataFrame, list[str], int]:
-    """Месячные файлы до 2026-08 плюс дневные на дни внутри истории, которых
-    нет в месячных (обрезанные месячные файлы). Возвращает (бары, ключи, докачано)."""
+    """Месячные файлы до 2026-08 плюс дневные на каждый день месяцев листинга,
+    которого нет в месячных (обрезанные месячные файлы). Возвращает (бары,
+    ключи, докачано).
+
+    Поправка до поиска по аудиту: кандидаты на докачку — все дни месяцев от
+    первого до последнего месячного файла, а не только дни между первым и
+    последним баром. Иначе обрезанный файл месяца делистинга давал бы ложную
+    раннюю смерть, а обрезанный 2026-08 — пропуск у последнего понедельника.
+    """
     months = [x for x in ba.list_months(symbol, "1d", "um", session(), dataset) if x <= LAST_MONTH]
     frames, keys = _download(symbol, dataset, months)
     bars = _frame_bars(frames, symbol)
-    if bars.empty:
+    if not months:
         return bars, keys, 0
-    days = pd.date_range(bars["date"].min(), min(bars["date"].max(), m.DATA_END), freq="D")
-    missing = days.difference(pd.DatetimeIndex(bars["date"].unique()))
+    first, last = min(months), max(months)
+    span = [str(x)[:7] for x in pd.period_range(first, last, freq="M")]
+    days = month_days(span)
+    have = pd.DatetimeIndex(bars["date"].unique()) if not bars.empty else days[:0]
+    missing = days.difference(have)
     filled = 0
     extra = []
     for day in missing:
@@ -161,6 +283,8 @@ def fetch_series(symbol: str, dataset: str) -> tuple[pd.DataFrame, list[str], in
         filled += 1
     if extra:
         bars = pd.concat([bars, _frame_bars(extra, symbol)], ignore_index=True)
+    if bars.empty:
+        return bars, keys, filled
     bars = bars[bars["date"] <= m.DATA_END]
     return bars, keys, filled
 
@@ -316,7 +440,8 @@ def p_report(rows: pd.DataFrame, cost_params: dict) -> None:
     unit = []
     for row in basket.itertuples(index=False):
         sp, rv, adv = cost_params[(row.date, row.symbol)]
-        c = m.unit_cost(sp, rv, adv, 0.4 * m.CAPITAL * m.SIGMA_REF / max(rv, 1e-9) / m.BASKET_N)
+        sigma = rv if np.isfinite(rv) else m.ev.DEFAULT_RVOL
+        c = m.unit_cost(sp, rv, adv, 0.4 * m.CAPITAL * min(m.SIGMA_REF / sigma, 1.0) / m.BASKET_N)
         unit.append({"year": row.date.year, "symbol": row.symbol, **c})
     u = pd.DataFrame(unit)
     if len(u):
@@ -329,23 +454,33 @@ def p_report(rows: pd.DataFrame, cost_params: dict) -> None:
         )
 
 
+def cut_inputs(inputs: dict, cut: pd.Timestamp) -> dict:
+    """Входы, обрезанные по дате так же, как их обрезает чтение read_inputs."""
+    return {
+        "klines": inputs["klines"][inputs["klines"]["date"] <= cut],
+        "premium": inputs["premium"][inputs["premium"]["date"] <= cut],
+        "funding": inputs["funding"][
+            np.asarray(
+                ba._normalize_epoch(inputs["funding"]["calc_time"]).round("h").floor("D") <= cut
+            )
+        ],
+        "spot": inputs["spot"][inputs["spot"]["date"] <= cut],
+    }
+
+
 def invariance_check(inputs: dict, full: m.Dataset, cuts: list[pd.Timestamp]) -> float:
-    """Признаки и состав панели при обрезке данных после даты: максимум разности."""
+    """Признаки и состав панели при обрезке данных после даты: максимум разности.
+
+    Признаки сверяются на ВСЕХ датах ≤ даты обрезки (признак дня t — только
+    бары ≤ t, поправка по аудиту: раньше сверялись только даты ≤ обрезка − 7,
+    и утечка через M_t проходила). Состав panel_t — на датах ≤ обрезка − 7:
+    И2' законно зависит от баров t+1..t+7.
+    """
     worst = 0.0
     feats_full = full.features.set_index(["symbol", "date"])[list(m.FEATURES)]
     for cut in cuts:
-        cut_inputs = {
-            "klines": inputs["klines"][inputs["klines"]["date"] <= cut],
-            "premium": inputs["premium"][inputs["premium"]["date"] <= cut],
-            "funding": inputs["funding"][
-                np.asarray(
-                    ba._normalize_epoch(inputs["funding"]["calc_time"]).round("h").floor("D") <= cut
-                )
-            ],
-            "spot": inputs["spot"][inputs["spot"]["date"] <= cut],
-        }
-        ds = m.build_dataset(cut_inputs, cut)
-        sample = ds.features[ds.features["date"] <= cut - pd.Timedelta(days=m.LIFE_PAUSE)]
+        ds = m.build_dataset(cut_inputs(inputs, cut), cut)
+        sample = ds.features[ds.features["date"] <= cut]
         a = sample.set_index(["symbol", "date"])[list(m.FEATURES)]
         b = feats_full.reindex(a.index)
         diff = np.nanmax(np.abs(a.to_numpy(dtype=float) - b.to_numpy(dtype=float)))
@@ -411,7 +546,7 @@ def step1() -> int:
     # Архив.
     fr = ds.funding
     p(f"фондирование: отметок дальше 60 с от часа {fr.off_hour}; фантомных начислений "
-      f"{fr.phantom}; одинаковых дублей {fr.duplicates}")  # fmt: skip
+      f"{fr.phantom}; одинаковых дублей {fr.duplicates}; пустых или нечисловых ставок {fr.bad_rate}")  # fmt: skip
     intervals = inputs["funding"]["funding_interval_hours"].value_counts().sort_index()
     p(f"  интервалы фондирования, ч: {intervals.to_dict()}")
 
@@ -421,8 +556,16 @@ def step1() -> int:
     p_cnt = cnt.reindex(cuts["P"])
     p(f"допущено в день discovery: мин {disc_cnt.min()}, медиана {disc_cnt.median():.0f}; "
       f"в понедельник P: мин {p_cnt.min()}, медиана {p_cnt.median():.0f}")  # fmt: skip
-    if disc_cnt.min() < m.MIN_PANEL or p_cnt.min() < m.MIN_PANEL or p_cnt.isna().any():
-        raise m.Breakage("меньше 10 допущенных в день discovery или в понедельник P")
+    m.check_admitted(cnt, pd.date_range(m.DISC_FIRST, m.DISC_LAST_ROW, freq="D"), "discovery")
+    m.check_admitted(cnt, cuts["P"], "понедельники P")
+    med_end = ds.median.merge(ds.frame[["symbol", "date", "life_end"]], on=["symbol", "date"])
+    med_end = med_end[med_end["life_end"]]
+    p(f"членов M_t в последний бар жизни (до поправки выпадали из медиан — утечка): "
+      f"discovery {int(((med_end['date'] >= m.DISC_FIRST) & (med_end['date'] <= m.DISC_LAST_ROW)).sum())}, "
+      f"P {int(((med_end['date'] >= m.P_FIRST) & (med_end['date'] <= m.DATA_END)).sum())}")  # fmt: skip
+    p(
+        f"дыр спотовой пары внутри её истории у перпов с ≥ {m.MIN_BARS} барами: {spot_holes(ds.frame, inputs['spot'])}"
+    )
     members = ds.panel.merge(
         ds.frame[["symbol", "date", "adv_30"]], on=["symbol", "date"], how="left"
     )
@@ -488,11 +631,14 @@ def step1() -> int:
     short = short[short["adv_bars"] < 30]
     p(f"строк корзины на P со спотовой историей короче 30 баров (adv_30 по имеющимся): {len(short)} "
       f"{sorted(short['symbol'].unique())}")  # fmt: skip
-    cost_params = m.cost_table(p_rows[(p_rows["rank"] <= m.BASKET_N)], spot_cost)
-    p_report(p_rows.drop(columns=[c for c in p_rows.columns if c in FORBIDDEN]), cost_params)
-    share = (~p_rows["complete"]).mean()
-    if share > m.MAX_BROKEN:
-        raise m.Breakage(f"строк панели без полного окна {share:.2%} > 1%")
+    basket_rows = p_rows[p_rows["rank"] <= m.BASKET_N]
+    cost_params = m.cost_table(basket_rows, spot_cost)
+    no_rvol = sum(1 for sp, rv, adv in cost_params.values() if not np.isfinite(rv))
+    p(f"строк корзины на P без спотовой rvol_30 (проскальзывание по ev.DEFAULT_RVOL): {no_rvol}")
+    p_report(p_rows, cost_params)
+    share_p = m.check_complete(p_rows, "P")
+    share_d = m.check_complete(m.panel_rows(ds, m.DISC_FIRST, m.DISC_LAST_ROW), "discovery")
+    p(f"строк панели без полного окна: discovery {share_d:.2%}, P {share_p:.2%}")
 
     for q_start in m.refit_dates():
         n_rows = int(
@@ -501,18 +647,31 @@ def step1() -> int:
         p(f"  перефит {q_start.date()}: строк панели в окне обучения {n_rows:,}")
 
     p("инвариантность к обрезке (реальные данные, только максимум разности):")
-    worst = invariance_check(inputs, ds, [m.ts("2021-03-31"), m.DISC_END])
+    worst = invariance_check(inputs, ds, [m.ts("2021-03-31"), m.ts("2021-09-06"), m.DISC_END])
     hmm_err = hmm_prefix_check(ds)
     p(f"  фильтр HMM против predict_proba на префиксе: max |Δ| {hmm_err:.2e}")
     if worst > 0 or hmm_err > 1e-8:
         raise m.Breakage("проверка инвариантности не прошла")
 
     data_sha = m.discovery_hash(ds.features, ds.panel, disc, ds.hmm_obs)
-    p(f"data_sha256 (по полным данным): {data_sha}")
+    _, _, _, cut_sha = m.discovery_dataset()
+    p(f"data_sha256 по полным данным:        {data_sha}")
+    p(f"data_sha256 по данным ≤ 2021-12-31: {cut_sha} (тот же путь, что у поиска)")
+    if cut_sha != data_sha:
+        raise m.Breakage("хэш discovery по обрезанным данным не равен хэшу по полным")
     p(f"code_sha256: {code_hashes()}")
-    if m.MANIFEST.exists():
-        p(f"manifest_sha256: {sha256_file(m.MANIFEST)}")
+    p(f"модель спреда: {aux_hashes()}")
+    p(f"входные файлы: {input_hashes()}")
     return 0
+
+
+def spot_holes(frame: pd.DataFrame, spot: pd.DataFrame) -> int:
+    """Строк допуска, где спотовой пары нет в день t внутри её истории (И3' их отсекает)."""
+    live = spot[(spot["trades"] > 0) & (spot["volume"] > 0)]
+    span = live.groupby("symbol")["date"].agg(["min", "max"])
+    rows = frame[~frame["excluded"] & ~frame["spot_live"] & (frame["bar"] + 1 >= m.MIN_BARS)]
+    rows = rows[rows["spot"].notna()].merge(span, left_on="spot", right_index=True)
+    return int(((rows["date"] > rows["min"]) & (rows["date"] < rows["max"])).sum())
 
 
 # ════════════════════════════════════════════════════════════════
@@ -520,45 +679,157 @@ def step1() -> int:
 # ════════════════════════════════════════════════════════════════
 
 
-def check_frozen(full: m.Dataset) -> dict:
-    """Проверки замороженного JSON до чтения любой метки или цены после 2021-12-31."""
+def frozen_counts_ok(name: str, counts: dict, trials: list | None = None) -> None:
+    """Бюджет модели добран ровно, есть COMPLETE, FAIL ≤ 10% бюджета, нет RUNNING;
+    в журнале испытаний нет поломки конвейера (user_attrs.breakage)."""
+    done = sum(counts.values())
+    budget = m.BUDGETS[name]
+    if done != budget or counts.get("COMPLETE", 0) == 0:
+        raise m.Breakage(
+            f"{name}: испытаний {done} при бюджете {budget} или нет ни одного COMPLETE"
+        )
+    if counts.get("FAIL", 0) > 0.1 * budget:
+        raise m.Breakage(f"{name}: FAIL {counts['FAIL']} больше 10% бюджета {budget}")
+    if counts.get("RUNNING", 0) or counts.get("WAITING", 0):
+        raise m.Breakage(f"{name}: незавершённые испытания в итоге поиска")
+    broken = [tr["number"] for tr in trials or () if (tr.get("user_attrs") or {}).get("breakage")]
+    if broken:
+        raise m.Breakage(f"{name}: в журнале поиска поломка конвейера (испытания {broken})")
+
+
+def last_fix() -> dict | None:
+    """Последнее исправление после поломки шага 2 (research/attempt37_fixes.json).
+
+    Файл заводится только коммитом исправления ПОСЛЕ запуска шага 2 (правило
+    a1b40fa: поломка → исправление с тестом на синтетике, падающим на старом
+    коде → перезапуск шага 2). До шага 2 любая правка кода — новый поиск.
+    Запись: reason, test, commit-сообщение и новые code_sha256 (и при правке
+    контракта данных — data_sha256). Гиперпараметры и κ берутся из JSON.
+    """
+    if not FIXES_JSON.exists():
+        return None
+    require_committed(FIXES_JSON)
+    entries = json.loads(FIXES_JSON.read_text(encoding="utf-8"))["fixes"]
+    if not entries:
+        return None
+    for entry in entries:
+        if not {"reason", "test", "code_sha256"} <= set(entry):
+            raise m.Breakage("запись attempt37_fixes.json без reason, test или code_sha256")
+        p(f"  исправление после шага 2: {entry['reason']} (тест {entry['test']})")
+    return entries[-1]
+
+
+def check_frozen_files() -> tuple[dict, dict]:
+    """Проверки заморозки, которые не читают данных: дерево, JSON, код, версии.
+
+    Возвращает (JSON, хэши кода на момент проверки): дальше шаг 2 пользуется
+    именно этими хэшами, а не перечитывает файлы с диска (поправка по ревью).
+    """
     if not FROZEN_HPO_SHA256:
         raise m.Breakage("FROZEN_HPO_SHA256 пуст: гиперпараметры не заморожены коммитом")
-    rel = HPO_JSON.relative_to(REPO).as_posix()
-    if git("ls-files", "--error-unmatch", rel).returncode != 0:
-        raise m.Breakage("JSON поиска не отслеживается git")
-    if git("diff", "--quiet", "HEAD", "--", rel).returncode != 0:
-        raise m.Breakage("JSON поиска изменён относительно HEAD")
-    if sha256_file(HPO_JSON) != FROZEN_HPO_SHA256:
-        raise m.Breakage("sha256 JSON не равен FROZEN_HPO_SHA256")
+    head = require_clean_tree()
+    p(f"HEAD {head}")
+    require_committed(HPO_JSON, FROZEN_HPO_SHA256)
     frozen = json.loads(HPO_JSON.read_text(encoding="utf-8"))
-    disc = m.discovery_rows(full)
-    data_sha = m.discovery_hash(full.features, full.panel, disc, full.hmm_obs)
-    if data_sha != frozen["data"]["data_sha256"]:
-        raise m.Breakage("хэш discovery по полным данным не совпал с JSON")
-    if code_hashes() != frozen["code_sha256"]:
-        raise m.Breakage("хэши кода не совпали с JSON")
+    code = code_hashes()
+    if code != frozen["code_sha256"]:
+        fix = last_fix()
+        if fix is None or fix["code_sha256"] != code:
+            names = set(code) | set(frozen["code_sha256"])
+            changed = sorted(k for k in names if code.get(k) != frozen["code_sha256"].get(k))
+            raise m.Breakage(f"хэши кода не совпали с JSON: {changed}")
     if git("merge-base", "--is-ancestor", frozen["code_commit"], "HEAD").returncode != 0:
         raise m.Breakage("code_commit JSON не предок HEAD")
     if versions() != frozen["versions"]:
         raise m.Breakage(f"версии библиотек не совпали: {versions()} против {frozen['versions']}")
+    if aux_hashes() != frozen["aux_sha256"]:
+        raise m.Breakage(f"модель спреда изменилась после поиска: {aux_hashes()}")
     if list(m.FEATURES) != frozen["features"]:
         raise m.Breakage("список признаков не совпал с JSON")
     for name in m.MODELS:
         info = frozen["models"][name]
-        done = sum(info["counts"].values())
-        if done < m.BUDGETS[name] or info["counts"].get("COMPLETE", 0) == 0:
-            raise m.Breakage(f"{name}: бюджет поиска не добран")
-        if info["counts"].get("FAIL", 0) > 0.1 * m.BUDGETS[name]:
-            raise m.Breakage(f"{name}: FAIL больше 10% бюджета")
-    p(f"заморозка проверена: прогонов поиска {frozen.get('hpo_run', 1)}")
-    return frozen
+        frozen_counts_ok(name, info["counts"], info["trials"])
+    m.ensemble(pd.DataFrame({f"p_{n}": [0.5] for n in m.MODELS}), frozen["ensemble"]["weights"])
+    p(f"заморозка проверена: прогон поиска № {frozen['hpo_run']}")
+    return frozen, code
+
+
+def manifest_report(frozen: dict) -> None:
+    """Печать: изменился ли манифест архива после поиска и какие файлы (не поломка)."""
+    want = frozen.get("manifest_sha256")
+    now = sha256_file(m.MANIFEST) if m.MANIFEST.exists() else None
+    if now == want:
+        p("манифест архива совпал с манифестом поиска")
+        return
+    p(f"МАНИФЕСТ АРХИВА ИЗМЕНИЛСЯ после поиска: {want} -> {now}")
+    if now is None or not MANIFEST_HPO.exists() or sha256_file(MANIFEST_HPO) != want:
+        p("  копии манифеста поиска нет или её sha256 другой: список файлов не напечатать")
+        return
+    old, new = pd.read_csv(MANIFEST_HPO), pd.read_csv(m.MANIFEST)
+    both = old.merge(new, on="key", how="outer", suffixes=("_hpo", "_now"))
+    diff = both[both["sha256_hpo"] != both["sha256_now"]]
+    p(f"  изменённых, добавленных и удалённых файлов: {len(diff)}")
+    p(diff[["key", "sha256_hpo", "sha256_now"]].to_string(index=False))
+
+
+def check_frozen_data(full: m.Dataset, frozen: dict) -> str:
+    """Хэш discovery по ПОЛНЫМ данным против JSON; печать манифеста и входных файлов."""
+    disc = m.discovery_rows(full)
+    data_sha = m.discovery_hash(full.features, full.panel, disc, full.hmm_obs)
+    if data_sha != frozen["data"]["data_sha256"]:
+        fix = last_fix()
+        if fix is None or fix.get("data_sha256") != data_sha:
+            raise m.Breakage("хэш discovery по полным данным не совпал с JSON")
+    manifest_report(frozen)
+    now = input_hashes()
+    changed = [k for k, v in now.items() if v != frozen["inputs_sha256"].get(k)]
+    p(f"входные файлы после поиска: {'совпали' if not changed else 'ИЗМЕНИЛИСЬ ' + str(changed)}")
+    return data_sha
+
+
+def inputs_digest(full: m.Dataset, rows_lab: pd.DataFrame) -> str:
+    """Отпечаток всего, от чего зависят прогнозы перефитов: признаки всех живых
+    баров (и окна LSTM), полнота окна, метки и даты их конца."""
+    digest = hashlib.sha256()
+    feats = full.features[["symbol", "date", "life", "bar", *m.FEATURES, "complete"]]
+    digest.update(pd.util.hash_pandas_object(feats, index=False).to_numpy().tobytes())
+    lab = rows_lab[["symbol", "date", "y", "exit_date"]]
+    digest.update(pd.util.hash_pandas_object(lab, index=False).to_numpy().tobytes())
+    return digest.hexdigest()
+
+
+def refit_key(q_start: pd.Timestamp, digest: str, code: dict) -> str:
+    """Ключ кэша перефита: Q, sha256 JSON, хэши кода и отпечаток данных (поправка
+    по аудиту: раньше в ключе не было ни данных P, ни кода шага 2)."""
+    payload = {"q": str(q_start.date()), "frozen": FROZEN_HPO_SHA256, "code": code, "data": digest}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def read_refit_cache(path: Path, target: pd.DataFrame) -> pd.DataFrame:
+    """Кэш перефита: строки (symbol, date) ровно цели перефита и конечные прогнозы."""
+    pred = pd.read_parquet(path)
+    cols = [f"p_{n}" for n in m.MODELS]
+    if not {"symbol", "date", "pi", "refit", *cols} <= set(pred.columns):
+        raise m.Breakage(f"кэш {path.name}: нет колонок прогноза")
+    got = list(zip(pred["symbol"], pred["date"], strict=True))
+    if got != list(zip(target["symbol"], target["date"], strict=True)):
+        raise m.Breakage(f"кэш {path.name} не совпал с целями перефита")
+    if not np.isfinite(pred[cols].to_numpy(dtype=float)).all():
+        raise m.Breakage(f"кэш {path.name}: прогноз NaN")
+    return pred
+
+
+def write_atomic(frame: pd.DataFrame, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    frame.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
 
 
 def refit_predictions(
-    full: m.Dataset, rows_lab: pd.DataFrame, frozen: dict, data_sha: str
+    full: m.Dataset, rows_lab: pd.DataFrame, frozen: dict, digest: str, code: dict
 ) -> pd.DataFrame:
-    """19 перефитов замороженного конвейера; прогнозы кэшируются по (Q, sha JSON, хэш данных)."""
+    """19 перефитов замороженного конвейера; прогнозы кэшируются по refit_key.
+    code — хэши кода, проверенные check_frozen_files."""
     REFIT_DIR.mkdir(parents=True, exist_ok=True)
     windows = m.Windows(full.features)
     refits = m.refit_dates()
@@ -567,12 +838,13 @@ def refit_predictions(
     out = []
     for k, q_start in enumerate(refits):
         q_end = refits[k + 1] - pd.Timedelta(days=1) if k + 1 < len(refits) else m.DATA_END
-        cache = REFIT_DIR / f"{q_start.date()}_{FROZEN_HPO_SHA256[:12]}_{data_sha[:12]}.parquet"
+        key = refit_key(q_start, digest, code)
+        cache = REFIT_DIR / f"{q_start.date()}_{key[:16]}.parquet"
         target = targets_all[(targets_all["date"] >= q_start) & (targets_all["date"] <= q_end)]
         train = m.training_rows(rows_lab, m.DISC_FIRST, q_start)
         started = time.time()
         if cache.exists():
-            pred = pd.read_parquet(cache)
+            pred = read_refit_cache(cache, target)
         else:
             pred = target[["symbol", "date"]].copy()
             for name in m.MODELS:
@@ -588,41 +860,47 @@ def refit_predictions(
                         raise m.Breakage(f"повтор первого перефита не совпал: {name}")
             pred["pi"] = train["y"].mean()
             pred["refit"] = q_start
-            pred.to_parquet(cache, index=False)
+            write_atomic(pred, cache)
         p(f"  перефит {k + 1}/{len(refits)} Q={q_start.date()}: строк обучения {len(train):,}, "
           f"прогнозов {len(pred):,}, {time.time() - started:.0f} с")  # fmt: skip
         out.append(pred)
     preds = pd.concat(out, ignore_index=True)
-    preds["p"] = preds[[f"p_{n}" for n in m.MODELS]].mean(axis=1)
+    preds["p"] = m.ensemble(preds, frozen["ensemble"]["weights"])
     return preds
 
 
 def build_book(
     full: m.Dataset, preds: pd.DataFrame, kappa: float, model: str = "p", top: int = m.BASKET_N
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """Строки корзины на понедельники P с v, w, R, r и эталонами; плюс w панели."""
+    """Строки корзины на понедельники P с v, w, R, r и эталонами; плюс w панели.
+
+    Вес рукава у варианта корзины из top > 10 монет — min(2.5%/σ̂, 1)/top, чтобы
+    Σ|N| ≤ C; при top ≤ 10 — v регистрации (не больше 0.1·C на монету).
+    """
     cuts = m.samples()
     monday = full.panel[full.panel["date"].isin(cuts["P"])]
     monday = monday.merge(preds[["symbol", "date", model, "pi"]], on=["symbol", "date"], how="left")
-    monday["w"] = m.exposure(monday[model].to_numpy(), monday["pi"].to_numpy(), kappa)
-    no_pred = monday["w"].isna() & (monday["rank"] <= top)
-    monday["w"] = monday["w"].fillna(0.0)
+    monday["w_model"] = m.exposure(monday[model].to_numpy(), monday["pi"].to_numpy(), kappa)
+    monday["w"] = monday["w_model"].fillna(0.0)
     basket = monday[monday["rank"] <= top].copy()
-    share = no_pred.sum() / max(len(basket), 1)
-    if share > m.MAX_BROKEN:
-        raise m.Breakage(f"монето-недель корзины без прогноза {share:.2%} > 1%")
+    sizes = basket.groupby("date").size().reindex(cuts["P"])
+    if sizes.isna().any() or (sizes != top).any():
+        raise m.Breakage(f"в корзине не {top} монет хотя бы в один понедельник P")
+    no_pred = basket["w_model"].isna()
+    if no_pred.mean() > m.MAX_BROKEN:
+        raise m.Breakage(f"монето-недель корзины без прогноза {no_pred.mean():.2%} > 1%")
     sig = m.sigma30(full.bars)
     basket = basket.merge(sig, on=["symbol", "date"], how="left")
     if basket["sigma"].isna().any():
         raise m.Breakage("нет σ̂_30 у строки корзины")
-    basket["v"] = m.sleeve(basket["sigma"].to_numpy())
-    hold = m.holding_returns(full.bars, full.f, basket, m.DATA_END)
+    basket["v"] = m.sleeve(basket["sigma"].to_numpy()) * min(1.0, m.BASKET_N / top)
+    hold = m.holding_returns(full.bars, full.f, basket, m.DATA_END, full.premium)
     basket = basket.merge(hold, on=["symbol", "date"], how="left")
     if (basket["R"].abs() > m.MAX_WEEKLY_R).any() or basket["R"].isna().any():
         raise m.Breakage("|R| > 500% за неделю или нет доходности удержания")
     w_hat = m.static_benchmark(basket.assign(in_basket=True))
     basket["base_w"] = basket["symbol"].map(w_hat)
-    fast = m.fast_benchmark(monday[["symbol", "date", "w"]], w_hat)
+    fast = m.fast_benchmark(monday[["symbol", "date", "w_model"]].rename(columns={"w_model": "w"}))
     basket["base_fast"] = [
         fast.get((s, d), np.nan) for s, d in zip(basket["symbol"], basket["date"], strict=True)
     ]
@@ -631,6 +909,7 @@ def build_book(
         "no_pred": int(no_pred.sum()),
         "gap": int(basket["gap"].sum()),
         "missing_funding": int(basket["missing_funding"].sum()),
+        "missing_premium": int(basket["missing_premium"].sum()),
         "held_days": int(basket["held_days"].sum()),
         "delisted": int(basket["delisted"].sum()),
         "w_hat": w_hat,
@@ -650,62 +929,112 @@ def perf(series: pd.Series) -> dict:
     }
 
 
+def print_verdict(res: dict, weekly: pd.DataFrame, cuts: dict, counters: dict) -> None:
+    """Вердикт и всё, что регистрация велит напечатать при каждом исходе."""
+    d = weekly["D"]
+    band = m.sharpe_band(d)
+    outcome = res["outcome"]
+    p("")
+    p("== Вердикт ==")
+    p(f"D на P ({len(d)} недель): {d.mean() * 100:+.4f}% в неделю; "
+      f"валовый {weekly['D_gross'].mean() * 100:+.4f}%")  # fmt: skip
+    p(f"C1: t_rule(D) = {res['t']:.3f} при пороге {m.threshold():.4f} -> {res['C1']}")
+    p(f"C2: t_rule(D на P_post) = {res['t_post']:.3f} при пороге {m.C2_T} -> {res['C2']}")
+    p(f"C3: t_rule(D_fast) = {res['t_fast']:.3f} при пороге {m.C3_T} -> {res['C3']}")
+    p(f"t_rule(D^gross) = {res['t_gross']:.3f}")
+    p(f"годовой Sharpe D {band['sharpe']:.2f}; 95%: {band['lo95']:.2f} .. {band['hi95']:.2f}")
+    if outcome in ("1", "2а", "2б"):
+        p(f"нижняя граница годового Sharpe D на уровне порога: {band['lo_thr']:.2f}")
+    if outcome == "2а":
+        for label in ("B", "P_post"):
+            part = d.loc[cuts[label]]
+            p(f"D на {label}: {part.mean() * 100:+.4f}% в неделю, t_rule {m.t_rule(part):.3f}")
+    if outcome == "2б":
+        fast = weekly["D_fast"]
+        p(f"D: {d.mean() * 100:+.4f}% в неделю, t_rule {res['t']:.3f}; "
+          f"D_fast: {fast.mean() * 100:+.4f}% в неделю, t_rule {res['t_fast']:.3f}")  # fmt: skip
+    if outcome == "3":
+        costs = weekly[["fee", "spread", "slippage", "delisting"]].mean() * 52 * 100
+        be = m.breakeven(weekly)
+        p(
+            f"издержки, % годовых: {costs.round(3).to_dict()}; оборот {be['turnover_year']:.1f} капиталов в год"
+        )
+        p(f"уплачено на единицу объёма {be['paid'] * 100:.4f}%; безубыточная стоимость единицы "
+          f"объёма c0 {be['c0'] * 100:.4f}%; наибольшая, при которой t выше порога, {be['c_thr'] * 100:.4f}%")  # fmt: skip
+    if outcome == "4":
+        p(f"95% интервал годового Sharpe D: {band['lo95']:.2f} .. {band['hi95']:.2f}")
+    if outcome == "5":
+        p(f"верхняя граница 95% годового Sharpe D {band['hi95']:.2f}: эффекты выше исключены")
+    p(f"ИСХОД: {outcome}")
+    p(f"счётчики: без прогноза {counters['no_pred']}, пропуск на t+7 {counters['gap']}, "
+      f"делистингов {counters['delisted']}, дней без начисления {counters['missing_funding']}/"
+      f"{counters['held_days']}, без бара премии {counters['missing_premium']}")  # fmt: skip
+
+
 def step2() -> int:
     m.check_calendars()
     p("== Шаг 2 попытки 37: единственный прогон с вердиктом ==")
+    frozen, code = check_frozen_files()
     inputs = m.read_inputs(m.DATA_END)
     full = m.build_dataset(inputs, m.DATA_END)
-    frozen = check_frozen(full)
-    data_sha = frozen["data"]["data_sha256"]
+    check_frozen_data(full, frozen)
+    cuts = m.samples()
+    m.check_admitted(
+        full.count, pd.date_range(m.DISC_FIRST, m.DISC_LAST_ROW, freq="D"), "discovery"
+    )
+    m.check_admitted(full.count, cuts["P"], "понедельники P")
+    m.check_complete(m.panel_rows(full, m.DISC_FIRST, m.DISC_LAST_ROW), "discovery")
+    m.check_complete(m.panel_rows(full, m.P_FIRST, m.P_LAST), "P")
     kappa = frozen["ensemble"]["kappa"]
 
     rows = m.panel_rows(full, m.DISC_FIRST, m.DATA_END)
     rows = rows[rows["complete"]]
     lab = m.labels(full.bars, m.DATA_END, m.DATA_END)
     rows_lab = rows.merge(lab, on=["symbol", "date"], how="inner")
-    preds = refit_predictions(full, rows_lab, frozen, data_sha)
+    preds = refit_predictions(full, rows_lab, frozen, inputs_digest(full, rows_lab), code)
 
     spot_cost = m.spot_costs(inputs["spot"])
     basket, _, counters = build_book(full, preds, kappa)
     held = counters["held_days"]
     if counters["missing_funding"] > m.MAX_BROKEN * held:
         raise m.Breakage("больше 1% удерживаемых монето-дней без начисления")
+    if counters["missing_premium"] > m.MAX_BROKEN * held:
+        raise m.Breakage("больше 1% удерживаемых монето-дней без бара премии")
     if counters["gap"] > m.MAX_GAP_LABEL * len(basket):
         raise m.Breakage("больше 0.5% монето-недель корзины с пропуском на t+7")
-    cost_params = m.cost_table(basket, spot_cost)
-    cuts = m.samples()
+    cost_params = m.book_cost_params(basket, spot_cost)
     weekly = m.run_book(basket, cost_params, cuts["P"])
     d = weekly["D"]
     res = m.classify(d, weekly["D_gross"], d.loc[cuts["P_post"]], weekly["D_fast"])
-    band = m.sharpe_band(d)
-
-    p("")
-    p("== Вердикт ==")
-    p(
-        f"D на P ({len(d)} недель): {d.mean() * 100:+.4f}% в неделю; валовый {weekly['D_gross'].mean() * 100:+.4f}%"
-    )
-    p(f"C1: t_rule(D) = {res['t']:.3f} при пороге {m.threshold():.4f} -> {res['C1']}")
-    p(f"C2: t_rule(D на P_post) = {res['t_post']:.3f} при пороге {m.C2_T} -> {res['C2']}")
-    p(f"C3: t_rule(D_fast) = {res['t_fast']:.3f} при пороге {m.C3_T} -> {res['C3']}")
-    p(f"t_rule(D^gross) = {res['t_gross']:.3f}")
-    p(f"годовой Sharpe D {band['sharpe']:.2f}; 95%: {band['lo95']:.2f} .. {band['hi95']:.2f}; "
-      f"нижняя граница на уровне порога {band['lo_thr']:.2f}")  # fmt: skip
-    p(f"ИСХОД: {res['outcome']}")
-    p(f"счётчики: без прогноза {counters['no_pred']}, пропуск на t+7 {counters['gap']}, "
-      f"делистингов {counters['delisted']}, дней без начисления {counters['missing_funding']}/{held}")  # fmt: skip
-
-    diagnostics(full, preds, basket, weekly, cost_params, spot_cost, frozen, cuts)
-    return 0 if res["outcome"] == "1" else 1
+    require_clean_tree()
+    if code_hashes() != code:
+        raise m.Breakage("код в research/scripts изменился во время шага 2")
+    print_verdict(res, weekly, cuts, counters)
+    code = 0 if res["outcome"] == "1" else 1
+    run_diagnostics(full, preds, basket, weekly, spot_cost, frozen, cuts)
+    p(f"ИСХОД: {res['outcome']} (повтор после диагностики); код возврата {code}")
+    return code
 
 
-def diagnostics(full, preds, basket, weekly, cost_params, spot_cost, frozen, cuts) -> None:
+def run_diagnostics(*args) -> None:
+    """Диагностика после вердикта: её сбой печатается и не меняет ни исход, ни код
+    возврата (поправка по аудиту: раньше сбой здесь давал «ПОЛОМКА» и код 1 уже
+    после напечатанного исхода — законный повод перезапустить шаг 2)."""
+    try:
+        diagnostics(*args)
+    except Exception as exc:  # диагностика не должна трогать вердикт
+        p(f"ДИАГНОСТИКА УПАЛА ({type(exc).__name__}: {exc}); вердикт выше не меняется")
+
+
+def diagnostics(full, preds, basket, weekly, spot_cost, frozen, cuts) -> None:
     """Диагностика, которая никогда не становится вердиктом."""
     p("")
     p("== Диагностика (вердикт не меняет) ==")
+    cost_params = m.book_cost_params(basket, spot_cost)
     costs = weekly[["fee", "spread", "slippage", "delisting"]].mean() * 52 * 100
-    p(
-        f"издержки, % годовых: {costs.round(3).to_dict()}; оборот {weekly['turnover'].mean() * 52:.1f} капиталов в год"
-    )
+    be = m.breakeven(weekly)
+    p(f"издержки, % годовых: {costs.round(3).to_dict()}; оборот {be['turnover_year']:.1f} капиталов в год; "
+      f"уплачено на единицу объёма {be['paid'] * 100:.4f}%, безубыточная {be['c0'] * 100:.4f}%")  # fmt: skip
     p(f"средние w {basket['w'].mean():.3f}, |w| {basket['w'].abs().mean():.3f}, "
       f"доля клиппинга {(basket['w'].abs() >= 1).mean():.2%}")  # fmt: skip
     ew = basket.groupby("date")["r"].mean().reindex(cuts["P"]).fillna(0.0)
@@ -768,7 +1097,7 @@ def diagnostics(full, preds, basket, weekly, cost_params, spot_cost, frozen, cut
     for label, col, k_value, top_n in variants:
         try:
             b2, _, _ = build_book(full, preds, k_value, model=col, top=top_n)
-            w2 = m.run_book(b2, {**cost_params, **m.cost_table(b2, spot_cost)}, cuts["P"])
+            w2 = m.run_book(b2, m.book_cost_params(b2, spot_cost), cuts["P"])
         except m.Breakage as exc:
             p(f"  {label}: {exc}")
             continue
@@ -791,6 +1120,7 @@ def main() -> int:
     )
     parser.add_argument("--step", type=int, choices=(1, 2), help="шаг 1 или шаг 2")
     args = parser.parse_args()
+    utf8_stdout()
     try:
         if args.fetch:
             return fetch()
