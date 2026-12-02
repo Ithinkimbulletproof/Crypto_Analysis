@@ -24,3 +24,6 @@ hyperparams/
 logs/
 *.log
 *.log.*
+
+# Local paper market archive, positions and operator stop file
+/intraday-data/

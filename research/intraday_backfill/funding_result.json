@@ -1,0 +1,78 @@
+{
+  "protocol": "F1",
+  "period_utc_inclusive": [
+    "2026-09-01",
+    "2026-11-30"
+  ],
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
+  "protocol_sha256": "9636cfdb0c9a5687392d0373ac8b6b0d386c865628d2b84e7423af97cab9c6c3",
+  "calculator_sha256": "f01b9ae4a4da22178cf45b854375361cf4d219b57c92d887b73e4e51add51a90",
+  "source_rows": {
+    "BTCUSDT": {
+      "trade_1m": 132480,
+      "premium_5m": 26496,
+      "rates": 276
+    },
+    "ETHUSDT": {
+      "trade_1m": 132480,
+      "premium_5m": 26496,
+      "rates": 276
+    },
+    "SOLUSDT": {
+      "trade_1m": 132480,
+      "premium_5m": 26496,
+      "rates": 276
+    }
+  },
+  "source_ohlc_rates_sha256": "8a93b78485ce6c45efa20323a53c77fe94ebe838a734b8ce0d21794a46a5af48",
+  "verdict": "excluded_minimum_5bps_under_model",
+  "counts": {
+    "calendar_slots": 819,
+    "complete_slots": 819
+  },
+  "trades": 819,
+  "entry_days": 91,
+  "sides": {
+    "long": 814,
+    "short": 5
+  },
+  "symbol_trades": {
+    "BTCUSDT": 273,
+    "ETHUSDT": 273,
+    "SOLUSDT": 273
+  },
+  "funding_crossings": 0,
+  "mean_bps": {
+    "gross": -0.8467280830286059,
+    "fee": 10.99643786947649,
+    "spread": 1.9993523145029737,
+    "slippage": 3.9987046290059474,
+    "funding": 0.0,
+    "net": -17.841222896014017
+  },
+  "day_clustered_bps": {
+    "net": {
+      "mean": -17.841222896014017,
+      "se": 2.176256135920284,
+      "lower": -22.53867176539795,
+      "upper": -13.143774026630084
+    },
+    "fee_only": {
+      "mean": -11.846589964690901,
+      "se": 2.1775702463411544,
+      "lower": -16.546875341418282,
+      "upper": -7.146304587963519
+    },
+    "minute_extremes": {
+      "mean": -1.5770280423469916,
+      "se": 2.288725280979336,
+      "lower": -6.517241561340889,
+      "upper": 3.363185476646906
+    }
+  },
+  "fixed_notional_net_usdt": -438.35884655506436
+}

@@ -1,0 +1,62 @@
+{
+  "sample_days": 60,
+  "symbol_hours": 180,
+  "status_counts": {
+    "replayed": 70,
+    "no_joint_burst": 37,
+    "no_liquidation_file": 18,
+    "no_liquidation_burst": 55
+  },
+  "verified_symbol_hours_excluding_liquidation_404": 162,
+  "verified_plus_no_liquidation_file": 180,
+  "verdict": "insufficient_evidence",
+  "liquidation_rows": 4795,
+  "required_flow_seconds": 462,
+  "reasons": {
+    "burst/flow_liquidation_depletion": 47,
+    "signal/continuation": 20,
+    "skip/sample_entry_window": 2,
+    "skip/book_not_depleted": 66,
+    "outcome/forward_mid_10m": 33,
+    "quality/trade_expired": 243,
+    "skip/fading": 27,
+    "outcome/forward_mid_unavailable": 10,
+    "quality/stream_gap": 19,
+    "decision/queue_entry": 15,
+    "entry/delayed_taker_fill": 14,
+    "decision/stop_loss": 6,
+    "exit/stop_loss": 6,
+    "decision/time_limit": 8,
+    "exit/time_limit": 8,
+    "quality/ticker_exchange_time_stale": 2,
+    "skip/insufficient_budget_or_depth": 1,
+    "skip/position_open": 2,
+    "quality/trade_exchange_time_stale": 2,
+    "skip/insufficient_depth_or_size": 1
+  },
+  "closed": 14,
+  "entry_days": 10,
+  "settled_and_flat": true,
+  "net_bps": -21.60270053558377,
+  "se_bps": 7.124476904185797,
+  "mean_component_bps": {
+    "gross": -6.277986171703345,
+    "spread": 0.2459970997720908,
+    "slippage": 4.076422742576384,
+    "fee": 11.00229452153195,
+    "funding": 0.0,
+    "net": -21.60270053558377
+  },
+  "lower": -36.980883933268814,
+  "upper": -6.224517137898728,
+  "usd": {
+    "gross": -4.19610000000008,
+    "spread": 0.1697999999998806,
+    "slippage": 2.7714400399997943,
+    "fee": 7.491385595452001,
+    "funding": 0.0,
+    "net": -14.628725635451755
+  },
+  "protocol_sha256": "a069c7a998dd7eaef7cdbd077f571c3a443ed13daa1d88c0d478eabda8413d31",
+  "archive_inputs_sha256": "1719c6a16c1b63166df41fc82b5232c611b71d8926d6e456b88085ee835177b4"
+}
