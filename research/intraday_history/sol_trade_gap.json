@@ -1,0 +1,118 @@
+{
+  "symbol": "SOLUSDT",
+  "day": "2025-08-29",
+  "sources": {
+    "daily": {
+      "url": "https://data.binance.vision/data/futures/um/daily/trades/SOLUSDT/SOLUSDT-trades-2025-08-29.zip",
+      "sha256": "2a2059c4490fa1be770dff31d5846bf34d38bcdc32aec801bf9121ab504ded52",
+      "bytes": 56867132,
+      "official_sha256": true
+    },
+    "agg": {
+      "url": "https://data.binance.vision/data/futures/um/daily/aggTrades/SOLUSDT/SOLUSDT-aggTrades-2025-08-29.zip",
+      "sha256": "aec878b61430a8bca061e2fdd3352dcf72be78bfb6146a3d05c1b78ef56df04b",
+      "bytes": 15651997,
+      "official_sha256": true
+    },
+    "monthly": {
+      "url": "https://data.binance.vision/data/futures/um/monthly/trades/SOLUSDT/SOLUSDT-trades-2025-08.zip",
+      "sha256": "e8f2258230f8d992af8d4ef132ca5fb2450c05e01ed9845279b21d57c41c72fc",
+      "bytes": 971704019,
+      "official_sha256": true,
+      "extracted_utc_day": "2025-08-29",
+      "extracted_sha256": "2f647fe7938dc3ea9319c2a870e6e5a6756b5fa7edde47d9a66287c90e855fb2"
+    },
+    "kline": {
+      "url": "https://data.binance.vision/data/futures/um/daily/klines/SOLUSDT/1m/SOLUSDT-1m-2025-08-29.zip",
+      "sha256": "940b6132e5b0e351a357e32bbf163d5f7fa47a0eba70fa1c56a2f39118d06bd1",
+      "bytes": 62078,
+      "official_sha256": true
+    }
+  },
+  "aggregate": {
+    "id": 951127140,
+    "price": 213.14,
+    "qty": 36.98,
+    "first": 2619828616,
+    "last": 2619828620,
+    "time": 1756449424420,
+    "maker": false
+  },
+  "aggressive_side": "buy",
+  "old_trades_rest_limit": "Binance documents a one-month lookup limit for /fapi/v1/historicalTrades.",
+  "rest_reference": "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Old-Trades-Lookup",
+  "aggregate_restart_minute_base_volume": 60017.51,
+  "kline_restart_minute": {
+    "open": 213.14,
+    "high": 215.14,
+    "low": 213.03,
+    "close": 213.14,
+    "volume": 59984.89,
+    "close_time": 1756449479999.0,
+    "quote_volume": 12802463.62892,
+    "trades": 6469.0,
+    "taker_buy_base_volume": 29872.18,
+    "taker_buy_quote_volume": 6384068.25442,
+    "ignore": 0.0
+  },
+  "empty_kline_minutes_before_restart": 19,
+  "daily": {
+    "individual_records_in_aggregate": [
+      {
+        "id": 2619828620,
+        "price": 213.14,
+        "qty": 4.36,
+        "quote": 929.2904,
+        "time": 1756449424475,
+        "maker": false
+      }
+    ],
+    "absent_ids": [
+      2619828616,
+      2619828617,
+      2619828618,
+      2619828619
+    ],
+    "unmatched_aggregate_quantity": 32.62,
+    "unmatched_aggregate_usdt": 6952.6268,
+    "restart_minute": {
+      "open": 213.14,
+      "close": 213.14,
+      "trades": 6469,
+      "base_volume": 59984.89,
+      "quote_volume": 12802463.62892,
+      "taker_buy_quantity": 29872.18
+    },
+    "prints_in_19_prior_minutes": 0
+  },
+  "monthly": {
+    "individual_records_in_aggregate": [
+      {
+        "id": 2619828620,
+        "price": 213.14,
+        "qty": 4.36,
+        "quote": 929.2904,
+        "time": 1756449424475,
+        "maker": false
+      }
+    ],
+    "absent_ids": [
+      2619828616,
+      2619828617,
+      2619828618,
+      2619828619
+    ],
+    "unmatched_aggregate_quantity": 32.62,
+    "unmatched_aggregate_usdt": 6952.6268,
+    "restart_minute": {
+      "open": 213.14,
+      "close": 213.14,
+      "trades": 6469,
+      "base_volume": 59984.89,
+      "quote_volume": 12802463.62892,
+      "taker_buy_quantity": 29872.18
+    },
+    "prints_in_19_prior_minutes": 0
+  },
+  "confirmed_by_individual_archives": false
+}

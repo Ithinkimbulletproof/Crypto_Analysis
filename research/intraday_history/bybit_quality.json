@@ -1,0 +1,518 @@
+{
+  "venue": "Bybit USDT linear perpetual",
+  "as_of_utc": "2026-12-01T00:00:00Z",
+  "ohlcv_source": "https://api.bybit.com/v5/market/kline",
+  "funding_source": "https://api.bybit.com/v5/market/funding/history",
+  "instrument_source": "https://api.bybit.com/v5/market/instruments-info",
+  "trade_source": "https://public.bybit.com/trading/{symbol}/{symbol}{date}.csv.gz",
+  "btc_public_launch_source": "https://twitter.com/Bybit_Official/status/1242844522364710912",
+  "symbols": {
+    "BTCUSDT": {
+      "symbol": "BTCUSDT",
+      "listing_utc_api": "2020-03-15T00:00:00+00:00",
+      "public_launch_date": "2020-03-25",
+      "public_launch_source": "https://twitter.com/Bybit_Official/status/1242844522364710912",
+      "first_trade_archive_file": "2020-03-25",
+      "trade_catalog_expected_days": 2442,
+      "compressed_tape_size_estimate": {
+        "method": "3 uniformly sampled UTC days per calendar quarter, fixed seed. HEAD Content-Length of gzip. Weighted by actual days in each quarter.",
+        "days_sampled": 84,
+        "coverage_days": 2442,
+        "estimated_bytes": 93740949890,
+        "estimated_sampling_se_bytes": 7268211417,
+        "already_cached_trade_bytes": 107834596,
+        "estimated_additional_bytes": 93633115294,
+        "estimated_bytes_by_year": {
+          "2020": 432714210,
+          "2021": 2884957276,
+          "2022": 7198841848,
+          "2023": 12967683064,
+          "2024": 22181307951,
+          "2025": 30521864379,
+          "2026": 17553581154
+        },
+        "max_daily_bytes_in_sample": 232586198,
+        "sampled_content_lengths_sha256": "fbc9bd8c995a1277b868c03b10971423d33c81043d59c7ec43a3c35fbcb107ab"
+      },
+      "trade_catalog_missing_utc_dates": [],
+      "downloaded_trade_days": 3,
+      "first_recorded_trade_utc": "2020-03-25T10:36:12.982000+00:00",
+      "first_v5_15m_utc": "2020-03-25T10:30:00+00:00",
+      "first_positive_v5_15m_utc": "2020-03-25T10:30:00+00:00",
+      "expected_start_ms": 1585132200000,
+      "expected_end_exclusive_ms": 1796083200000,
+      "step_ms": 900000,
+      "qualified": true,
+      "eligible_first_print_turnover": false,
+      "execution_gate_reason": "V5 candle open and turnover do not establish first print or trade-by-trade notional. See comparisons on actual trade tapes.",
+      "native_vs_public_prints": {
+        "2020-03-25": {
+          "bars_with_trades": 54,
+          "base_volume_matches": 54,
+          "open_outside_first_print_range": 51,
+          "base_matches_and_open_outside_first_print_range": 51,
+          "max_minimum_open_difference_usdt": 88.0,
+          "max_minimum_open_difference_bp": 135.3846153846154,
+          "different_turnover": 52,
+          "different_turnover_with_matching_size": 52,
+          "max_turnover_difference_usdt": 8801.800000000047,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2020-03-25T10:45:00+00:00",
+            "kline_open": 6500.0,
+            "first_trade_price_low": 6588.0,
+            "first_trade_price_high": 6588.0,
+            "kline_turnover": 13.183,
+            "trade_turnover": 13.1795
+          }
+        },
+        "2022-04-06": {
+          "bars_with_trades": 94,
+          "base_volume_matches": 94,
+          "open_outside_first_print_range": 39,
+          "base_matches_and_open_outside_first_print_range": 39,
+          "max_minimum_open_difference_usdt": 3.0,
+          "max_minimum_open_difference_bp": 0.6863496493897208,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 5.960464477539063e-08,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2022-04-06T00:15:00+00:00",
+            "kline_open": 45046.5,
+            "first_trade_price_low": 45033.5,
+            "first_trade_price_high": 45046.0,
+            "kline_turnover": 312528561.0705,
+            "trade_turnover": 312528561.0705
+          }
+        },
+        "2026-11-30": {
+          "bars_with_trades": 96,
+          "base_volume_matches": 96,
+          "open_outside_first_print_range": 49,
+          "base_matches_and_open_outside_first_print_range": 49,
+          "max_minimum_open_difference_usdt": 3.3000000000029104,
+          "max_minimum_open_difference_bp": 0.558663946707338,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 1.4901161193847656e-08,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2026-11-30T00:45:00+00:00",
+            "kline_open": 60037.9,
+            "first_trade_price_low": 60038.0,
+            "first_trade_price_high": 60038.0,
+            "kline_turnover": 56775613.0307,
+            "trade_turnover": 56775613.0307
+          }
+        }
+      },
+      "source_coverage": {
+        "v5_kline": [
+          [
+            "2020-03-25T10:30:00+00:00",
+            "2026-11-30T23:45:00+00:00",
+            234390
+          ]
+        ]
+      },
+      "expected_bars": 234390,
+      "bars": 234390,
+      "invalid_native": 0,
+      "native_bars": 234390,
+      "native_zero_vol_bars": 2,
+      "native_zero_vol_utc": [
+        [
+          "2022-04-06T08:30:00+00:00",
+          "2022-04-06T08:45:00+00:00",
+          2
+        ]
+      ],
+      "trade_reconstructed_bars": 0,
+      "identical_trade_rows_deduplicated": 0,
+      "unusable_trade_files": {},
+      "unresolved_count": 0,
+      "unresolved_utc": [],
+      "bars_per_year": {
+        "2020": 27030,
+        "2021": 35040,
+        "2022": 35040,
+        "2023": 35040,
+        "2024": 35136,
+        "2025": 35040,
+        "2026": 32064
+      },
+      "funding": {
+        "qualified": true,
+        "rows": 7324,
+        "whole_hour_observed": true,
+        "first_utc": "2020-03-25T16:00:00+00:00",
+        "last_utc": "2026-11-30T16:00:00+00:00",
+        "assessed_schedule_hours": 8,
+        "all_8h_slots_present": true,
+        "missing_8h_slots": [],
+        "additional_to_8h_slots": 0,
+        "observed_intervals": [
+          {
+            "from_utc": "2020-03-25T16:00:00+00:00",
+            "through_utc": "2026-11-30T16:00:00+00:00",
+            "period_hours": 8.0,
+            "intervals": 7323
+          }
+        ],
+        "schedule_change_notice": null
+      },
+      "bars_sha256": "dfde754cf00e89be077b755b0bf86bd80555a921e59e63b411f94006c01907d1",
+      "funding_sha256": "78f9c4b5309a29575c0db23bcd83e98132e35e3dac9ab7187a423310b904c51b",
+      "source_manifest_sha256": "a12b6cfcf6ec76c371ea58878cf4a44a7c6b6fec59eb0ecbe3f7a690d58c4cd1",
+      "source_files": 282,
+      "source_bytes": 114396743
+    },
+    "ETHUSDT": {
+      "symbol": "ETHUSDT",
+      "listing_utc_api": "2021-03-15T00:00:00+00:00",
+      "public_launch_date": "2020-10-21",
+      "public_launch_source": "https://finance.yahoo.com/news/bybit-launches-usdt-perpetual-trading-120000395.html",
+      "first_trade_archive_file": "2020-10-21",
+      "trade_catalog_expected_days": 2232,
+      "compressed_tape_size_estimate": {
+        "method": "3 uniformly sampled UTC days per calendar quarter, fixed seed. HEAD Content-Length of gzip. Weighted by actual days in each quarter.",
+        "days_sampled": 75,
+        "coverage_days": 2232,
+        "estimated_bytes": 80608492221,
+        "estimated_sampling_se_bytes": 5156587020,
+        "already_cached_trade_bytes": 313849793,
+        "estimated_additional_bytes": 80294642428,
+        "estimated_bytes_by_year": {
+          "2020": 97864416,
+          "2021": 1171105209,
+          "2022": 7709164731,
+          "2023": 5899815885,
+          "2024": 17531500658,
+          "2025": 22354573139,
+          "2026": 25844468175
+        },
+        "max_daily_bytes_in_sample": 137447094,
+        "sampled_content_lengths_sha256": "a7955d0e3ba7daa0688da464d1b6f5c056d1053c5462d6844ec67d5001f3c8eb"
+      },
+      "trade_catalog_missing_utc_dates": [],
+      "downloaded_trade_days": 148,
+      "first_recorded_trade_utc": "2020-10-21T09:23:20.483000+00:00",
+      "first_v5_15m_utc": "2021-03-15T00:00:00+00:00",
+      "first_positive_v5_15m_utc": "2021-03-15T00:00:00+00:00",
+      "expected_start_ms": 1603271700000,
+      "expected_end_exclusive_ms": 1796083200000,
+      "step_ms": 900000,
+      "qualified": true,
+      "eligible_first_print_turnover": false,
+      "execution_gate_reason": "V5 candle open and turnover do not establish first print or trade-by-trade notional. See comparisons on actual trade tapes.",
+      "native_vs_public_prints": {
+        "2021-03-15": {
+          "bars_with_trades": 96,
+          "base_volume_matches": 93,
+          "open_outside_first_print_range": 77,
+          "base_matches_and_open_outside_first_print_range": 75,
+          "max_minimum_open_difference_usdt": 2.099999999999909,
+          "max_minimum_open_difference_bp": 11.771300448429983,
+          "different_turnover": 96,
+          "different_turnover_with_matching_size": 93,
+          "max_turnover_difference_usdt": 94677.89550000057,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2021-03-15T00:15:00+00:00",
+            "kline_open": 1863.9,
+            "first_trade_price_low": 1862.55,
+            "first_trade_price_high": 1862.55,
+            "kline_turnover": 1252231.1235,
+            "trade_turnover": 1249684.622
+          }
+        },
+        "2022-04-06": {
+          "bars_with_trades": 94,
+          "base_volume_matches": 94,
+          "open_outside_first_print_range": 54,
+          "base_matches_and_open_outside_first_print_range": 54,
+          "max_minimum_open_difference_usdt": 0.6499999999996362,
+          "max_minimum_open_difference_bp": 2.0117299329927922,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 9.313225746154785e-10,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2022-04-06T00:45:00+00:00",
+            "kline_open": 3312.25,
+            "first_trade_price_low": 3311.35,
+            "first_trade_price_high": 3312.05,
+            "kline_turnover": 10308863.3395,
+            "trade_turnover": 10308863.3395
+          }
+        },
+        "2026-11-30": {
+          "bars_with_trades": 96,
+          "base_volume_matches": 96,
+          "open_outside_first_print_range": 58,
+          "base_matches_and_open_outside_first_print_range": 58,
+          "max_minimum_open_difference_usdt": 0.10000000000013642,
+          "max_minimum_open_difference_bp": 0.6049936173181626,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 1.862645149230957e-09,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2026-11-30T00:30:00+00:00",
+            "kline_open": 1656.18,
+            "first_trade_price_low": 1656.17,
+            "first_trade_price_high": 1656.17,
+            "kline_turnover": 9115145.0802,
+            "trade_turnover": 9115145.0802
+          }
+        }
+      },
+      "source_coverage": {
+        "official_trades": [
+          [
+            "2020-10-21T09:15:00+00:00",
+            "2021-03-14T23:45:00+00:00",
+            13883
+          ]
+        ],
+        "v5_kline": [
+          [
+            "2021-03-15T00:00:00+00:00",
+            "2026-11-30T23:45:00+00:00",
+            200352
+          ]
+        ]
+      },
+      "expected_bars": 214235,
+      "bars": 214235,
+      "invalid_native": 0,
+      "native_bars": 200352,
+      "native_zero_vol_bars": 2,
+      "native_zero_vol_utc": [
+        [
+          "2022-04-06T08:30:00+00:00",
+          "2022-04-06T08:45:00+00:00",
+          2
+        ]
+      ],
+      "trade_reconstructed_bars": 13883,
+      "identical_trade_rows_deduplicated": 46,
+      "unusable_trade_files": {},
+      "unresolved_count": 0,
+      "unresolved_utc": [],
+      "bars_per_year": {
+        "2020": 6875,
+        "2021": 35040,
+        "2022": 35040,
+        "2023": 35040,
+        "2024": 35136,
+        "2025": 35040,
+        "2026": 32064
+      },
+      "funding": {
+        "qualified": true,
+        "rows": 6694,
+        "whole_hour_observed": true,
+        "first_utc": "2020-10-21T16:00:00+00:00",
+        "last_utc": "2026-11-30T16:00:00+00:00",
+        "assessed_schedule_hours": 8,
+        "all_8h_slots_present": true,
+        "missing_8h_slots": [],
+        "additional_to_8h_slots": 0,
+        "observed_intervals": [
+          {
+            "from_utc": "2020-10-21T16:00:00+00:00",
+            "through_utc": "2026-11-30T16:00:00+00:00",
+            "period_hours": 8.0,
+            "intervals": 6693
+          }
+        ],
+        "schedule_change_notice": null
+      },
+      "bars_sha256": "f3fc25b742799a9f34c63f9e30df3d920d2d650f630130fad65a45df179b8642",
+      "funding_sha256": "75cb7db92600cfaf3ec6d287aeab5d339f87228d11444e654d27477af5ed53a3",
+      "source_manifest_sha256": "30fc0b2d1a41cf9bb02339e401108fd53c782528415bc430a36314e4271f5c19",
+      "source_files": 403,
+      "source_bytes": 319428299
+    },
+    "SOLUSDT": {
+      "symbol": "SOLUSDT",
+      "listing_utc_api": "2021-10-15T00:00:00+00:00",
+      "public_launch_date": "2021-06-29",
+      "public_launch_source": "https://t.me/Bybit_API_Announcements/66",
+      "first_trade_archive_file": "2021-06-29",
+      "trade_catalog_expected_days": 1981,
+      "compressed_tape_size_estimate": {
+        "method": "3 uniformly sampled UTC days per calendar quarter, fixed seed. HEAD Content-Length of gzip. Weighted by actual days in each quarter.",
+        "days_sampled": 68,
+        "coverage_days": 1981,
+        "estimated_bytes": 47963257422,
+        "estimated_sampling_se_bytes": 4400591317,
+        "already_cached_trade_bytes": 474932686,
+        "estimated_additional_bytes": 47488324736,
+        "estimated_bytes_by_year": {
+          "2021": 486288403,
+          "2022": 1965292770,
+          "2023": 7806265271,
+          "2024": 16771954774,
+          "2025": 13832286308,
+          "2026": 7101169892
+        },
+        "max_daily_bytes_in_sample": 149109441,
+        "sampled_content_lengths_sha256": "3e704f543b91c031cdab1a9f1c13f2ba667a65612c70c196122e1983c7b84572"
+      },
+      "trade_catalog_missing_utc_dates": [],
+      "downloaded_trade_days": 111,
+      "first_recorded_trade_utc": "2021-06-29T07:09:50.124000+00:00",
+      "first_v5_15m_utc": "2021-10-15T00:00:00+00:00",
+      "first_positive_v5_15m_utc": "2021-10-15T00:00:00+00:00",
+      "expected_start_ms": 1624950000000,
+      "expected_end_exclusive_ms": 1796083200000,
+      "step_ms": 900000,
+      "qualified": true,
+      "eligible_first_print_turnover": false,
+      "execution_gate_reason": "V5 candle open and turnover do not establish first print or trade-by-trade notional. See comparisons on actual trade tapes.",
+      "native_vs_public_prints": {
+        "2021-10-15": {
+          "bars_with_trades": 96,
+          "base_volume_matches": 82,
+          "open_outside_first_print_range": 71,
+          "base_matches_and_open_outside_first_print_range": 64,
+          "max_minimum_open_difference_usdt": 0.1150000000000091,
+          "max_minimum_open_difference_bp": 7.754028723620059,
+          "different_turnover": 14,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 31823.0,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2021-10-15T00:15:00+00:00",
+            "kline_open": 150.065,
+            "first_trade_price_low": 150.045,
+            "first_trade_price_high": 150.045,
+            "kline_turnover": 1847717.9545,
+            "trade_turnover": 1847717.9545
+          }
+        },
+        "2022-04-06": {
+          "bars_with_trades": 95,
+          "base_volume_matches": 95,
+          "open_outside_first_print_range": 60,
+          "base_matches_and_open_outside_first_print_range": 60,
+          "max_minimum_open_difference_usdt": 0.20000000000000284,
+          "max_minimum_open_difference_bp": 16.046856821920233,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 1.862645149230957e-09,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2022-04-06T01:00:00+00:00",
+            "kline_open": 124.58,
+            "first_trade_price_low": 124.535,
+            "first_trade_price_high": 124.57,
+            "kline_turnover": 2363876.163,
+            "trade_turnover": 2363876.163
+          }
+        },
+        "2026-11-30": {
+          "bars_with_trades": 96,
+          "base_volume_matches": 96,
+          "open_outside_first_print_range": 41,
+          "base_matches_and_open_outside_first_print_range": 41,
+          "max_minimum_open_difference_usdt": 0.010000000000005116,
+          "max_minimum_open_difference_bp": 1.421868334992907,
+          "different_turnover": 0,
+          "different_turnover_with_matching_size": 0,
+          "max_turnover_difference_usdt": 9.313225746154785e-10,
+          "native_empty_with_prints": 0,
+          "example": {
+            "utc": "2026-11-30T00:30:00+00:00",
+            "kline_open": 71.22,
+            "first_trade_price_low": 71.23,
+            "first_trade_price_high": 71.23,
+            "kline_turnover": 1807852.67,
+            "trade_turnover": 1807852.67
+          }
+        }
+      },
+      "source_coverage": {
+        "official_trades": [
+          [
+            "2021-06-29T07:00:00+00:00",
+            "2021-10-14T23:45:00+00:00",
+            10340
+          ]
+        ],
+        "v5_kline": [
+          [
+            "2021-10-15T00:00:00+00:00",
+            "2026-11-30T23:45:00+00:00",
+            179808
+          ]
+        ]
+      },
+      "expected_bars": 190148,
+      "bars": 190148,
+      "invalid_native": 0,
+      "native_bars": 179808,
+      "native_zero_vol_bars": 1,
+      "native_zero_vol_utc": [
+        [
+          "2022-04-06T08:30:00+00:00",
+          "2022-04-06T08:30:00+00:00",
+          1
+        ]
+      ],
+      "trade_reconstructed_bars": 10340,
+      "identical_trade_rows_deduplicated": 0,
+      "unusable_trade_files": {},
+      "unresolved_count": 0,
+      "unresolved_utc": [],
+      "bars_per_year": {
+        "2021": 17828,
+        "2022": 35040,
+        "2023": 35040,
+        "2024": 35136,
+        "2025": 35040,
+        "2026": 32064
+      },
+      "funding": {
+        "qualified": false,
+        "rows": 6302,
+        "whole_hour_observed": true,
+        "first_utc": "2021-06-29T08:00:00+00:00",
+        "last_utc": "2026-11-30T16:00:00+00:00",
+        "assessed_schedule_hours": 8,
+        "all_8h_slots_present": true,
+        "missing_8h_slots": [],
+        "additional_to_8h_slots": 360,
+        "observed_intervals": [
+          {
+            "from_utc": "2021-06-29T08:00:00+00:00",
+            "through_utc": "2022-11-10T08:00:00+00:00",
+            "period_hours": 8.0,
+            "intervals": 1497
+          },
+          {
+            "from_utc": "2022-11-10T08:00:00+00:00",
+            "through_utc": "2022-12-20T08:00:00+00:00",
+            "period_hours": 2.0,
+            "intervals": 480
+          },
+          {
+            "from_utc": "2022-12-20T08:00:00+00:00",
+            "through_utc": "2026-11-30T16:00:00+00:00",
+            "period_hours": 8.0,
+            "intervals": 4324
+          }
+        ],
+        "schedule_change_notice": "https://t.me/Bybit_Announcements/1714"
+      },
+      "bars_sha256": "86c3a0c3242ea4d966d1b38b97377dfa5cd490a05ec49cd1e4492dac9b4202d6",
+      "funding_sha256": "785ac1bde67d665c48461d753bf5db66c526aa8272b548292e9d2e52f2bea5eb",
+      "source_manifest_sha256": "8e7961639148066ae226015528ef02904c8d0faae9b690c1e62bd4280f745a4f",
+      "source_files": 338,
+      "source_bytes": 479577060
+    }
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "resolution_minutes": {
+    "1": {
+      "BTCUSDT": {
+        "admissible": true,
+        "native_only_admissible": false,
+        "reason": "All flagged days reconciled with individual exchange executions",
+        "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+        "corrected_minutes": 210,
+        "days_checked": 52,
+        "raw_reconstructions": 14,
+        "unresolved": 0,
+        "parquet_path": "BTCUSDT/bars_verified.parquet",
+        "parquet_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+        "original_parquet_sha256": "ac2a035c91c4dff3fc22d8024e6486ab42b844c548e3c1855a131d6a05184894",
+        "provenance_path": "BTCUSDT/repairs_1m.json",
+        "provenance_sha256": "c64c3dbdbb4a4120bafa31af99e08a42076e3b0d663b120c686aced818d0d92f"
+      },
+      "ETHUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "1 unresolved minute(s) or source(s)",
+        "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+        "corrected_minutes": 121,
+        "days_checked": 57,
+        "raw_reconstructions": 16,
+        "unresolved": 1,
+        "parquet_path": "ETHUSDT/bars_verified.parquet",
+        "parquet_sha256": "e3f8c85ac7760ed63097f810724d0b96ab5a0a31991c87a7d4a24022a562e8b3",
+        "original_parquet_sha256": "2fa8d3413b1087726655734ecb1359b4c5abad8bd401951d613a1166a80fabbb",
+        "provenance_path": "ETHUSDT/repairs_1m.json",
+        "provenance_sha256": "33095bc7f08ad89d5e45f52f99b00b46ee2abb6ae71a5bb1c487cb6ae62bd80f"
+      },
+      "SOLUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "19 unresolved minute(s) or source(s)",
+        "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+        "corrected_minutes": 117,
+        "days_checked": 76,
+        "raw_reconstructions": 13,
+        "unresolved": 19,
+        "parquet_path": "SOLUSDT/bars_verified.parquet",
+        "parquet_sha256": "9829782adf02a303ca517769e21d5cf92700c23b23bb96655acaf413dc38af52",
+        "original_parquet_sha256": "5873813e472f9ad915a42b53db65a92646d883ad1aa5ad62e7ef89fa65664ffb",
+        "provenance_path": "SOLUSDT/repairs_1m.json",
+        "provenance_sha256": "dfeed2abb40e747cc58f216b2b12b1ee86749fcfe5c7b489c0d85a0ae3fb2e17"
+      }
+    },
+    "5": {
+      "BTCUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "7 unresolved candles or sources",
+        "parquet_sha256": "68901a3a5b4f89d59ea476c0446b6f2763a11d9523ada5470a4e8e6635b42863",
+        "parquet_path": "BTCUSDT/bars_5m_verified.parquet",
+        "provenance_path": "BTCUSDT/native_5m_reconciliation.json",
+        "provenance_sha256": "e1a4008e684cea850ee0f9abea02c80f7b1ce9afab21d352e64631bd46318f49",
+        "comparison_minute_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+        "verified_days": 52,
+        "unresolved": 7,
+        "native_replacements": 38
+      },
+      "ETHUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "11 unresolved candles or sources",
+        "parquet_sha256": "e7ae71f2f72e98be793d743d9abe4797ae6a952e6f00e2497b7c0514dfa6609e",
+        "parquet_path": "ETHUSDT/bars_5m_verified.parquet",
+        "provenance_path": "ETHUSDT/native_5m_reconciliation.json",
+        "provenance_sha256": "d49a9aaf03cb68cef7e1f70ea53ced6b0643c721ff7d491313d8badeb9c2954f",
+        "comparison_minute_sha256": "e3f8c85ac7760ed63097f810724d0b96ab5a0a31991c87a7d4a24022a562e8b3",
+        "verified_days": 57,
+        "unresolved": 11,
+        "native_replacements": 19
+      },
+      "SOLUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "9 unresolved candles or sources",
+        "parquet_sha256": "330e25185fd346b67bd2fc9623c0531789858743d5895a4b5af035a568daeb60",
+        "parquet_path": "SOLUSDT/bars_5m_verified.parquet",
+        "provenance_path": "SOLUSDT/native_5m_reconciliation.json",
+        "provenance_sha256": "a2a865dde96e4484e6c105bcc42a9295e0daae98f6a3d50f728293b66c694e61",
+        "comparison_minute_sha256": "9829782adf02a303ca517769e21d5cf92700c23b23bb96655acaf413dc38af52",
+        "verified_days": 76,
+        "unresolved": 9,
+        "native_replacements": 19
+      }
+    },
+    "15": {
+      "BTCUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "5 unresolved bars or sources",
+        "verified_days": 52,
+        "native_replacements": 13,
+        "unresolved": 5,
+        "parquet_path": "BTCUSDT/bars_15m_verified.parquet",
+        "parquet_sha256": "142085722c9e4910cd15bf42a673a66191a0f37e26a91f22d602d4d5de62a139",
+        "provenance_path": "BTCUSDT/native_15m_reconciliation.json",
+        "provenance_sha256": "ff9018d2f58df62df42eab2038bce71db0daeff90ca4f93da54ec03a4c4cbdee"
+      },
+      "ETHUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "8 unresolved bars or sources",
+        "verified_days": 57,
+        "native_replacements": 7,
+        "unresolved": 8,
+        "parquet_path": "ETHUSDT/bars_15m_verified.parquet",
+        "parquet_sha256": "bbc7a094c4648c2432d0b8447d83ae3e9cfe92c3b83b68b21f9689f7febb7937",
+        "provenance_path": "ETHUSDT/native_15m_reconciliation.json",
+        "provenance_sha256": "e21321fbb6fd0c48dfcba4daaf62b23d7e4995d9aa1a157f75f6168d2957a2d8"
+      },
+      "SOLUSDT": {
+        "admissible": false,
+        "native_only_admissible": false,
+        "reason": "4 unresolved bars or sources",
+        "verified_days": 76,
+        "native_replacements": 6,
+        "unresolved": 4,
+        "parquet_path": "SOLUSDT/bars_15m_verified.parquet",
+        "parquet_sha256": "88ed9fda2079cc00479ab1ae298ca05a9abce884ff09027a31fd4f9ccaad9674",
+        "provenance_path": "SOLUSDT/native_15m_reconciliation.json",
+        "provenance_sha256": "9f9432781f7dce92f3b24a9d10a25ad8989b2f4caea5a8b8cc75af162b8d8a38"
+      }
+    }
+  },
+  "window_end_exclusive": "2026-12-01T00:00:00+00:00"
+}

@@ -1,0 +1,963 @@
+{
+  "assessment": "supplemental_after_data_audit",
+  "protocol_sha256": "4ba3e7016ed857c35706c0cc0a51dfddde39253d97bcd17c01788e3a51d5c4c5",
+  "calculator_sha256": "1d41da02f7310c0a85df50c9181ba48b6a900df59c9609004caa696f4c054e58",
+  "prior_attempt_pnl_module_sha256": "f01b9ae4a4da22178cf45b854375361cf4d219b57c92d887b73e4e51add51a90",
+  "end_exclusive": "2026-12-01T00:00:00+00:00",
+  "holdout_from": "2024-12-01T00:00:00+00:00",
+  "validation_files_sha256": {
+    "validated_15m.json": "69eff6294908678b4d6121b561a3b9278a6955a7421f47dea55e15502353f568",
+    "validated_1m.json": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450",
+    "validated_5m.json": "be3319fb25c9dc98d1e487ef96139f51dfc056f61ef6dbb790ec3bb440fab379"
+  },
+  "fee_bps_per_side": 5.5,
+  "stats": {
+    "BTCUSDT": {
+      "from": "2019-12-01T00:00:00+00:00",
+      "bars": 3682080,
+      "native_file_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+      "verified_source_path": "BTCUSDT/bars_verified.parquet",
+      "validation_sha256": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450",
+      "funding_file_sha256": "149a4c77c9c97135666f456b8076558d5897914096b20bf236ad75c2790a1b37",
+      "rules": {
+        "A": {
+          "diagnostic_2019_2020": {
+            "counts": {
+              "signal": 1583,
+              "skip_hour_boundary": 738,
+              "skip_existing_position": 28,
+              "filled": 817
+            },
+            "n": 817,
+            "entry_days": 329,
+            "longs": 409,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -17.11310045172775,
+              "se": 1.8493910007083825,
+              "lower": -21.877131669552544,
+              "upper": -12.349069233902956,
+              "weeks": 54
+            },
+            "directional_increment": {
+              "mean": -0.025206232246658505,
+              "se": 1.8555353893856406,
+              "lower": -4.8050653953040685,
+              "upper": 4.754652930810752,
+              "weeks": 54
+            },
+            "quarter_exposure_reference_net": -17.087894219481093,
+            "components_bps": {
+              "gross": -0.10932952790658937,
+              "spread": 2.000443635974328,
+              "slippage": 4.000887271948656,
+              "fee": 11.002440015898179,
+              "funding": 0.0,
+              "net": -17.11310045172775
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -11.110439985788476,
+                "se": 1.849560820465573,
+                "lower": -15.874908659307792,
+                "upper": -6.34597131226916,
+                "weeks": 54
+              },
+              "double_depth_cost": {
+                "mean": -23.11576177249763,
+                "se": 1.8492119998099137,
+                "lower": -27.879331884007968,
+                "upper": -18.352191660987295,
+                "weeks": 54
+              },
+              "hindsight_bar_extremes": {
+                "mean": 6.545281585950941,
+                "se": 2.5153239473666504,
+                "lower": 0.06580709753444935,
+                "upper": 13.024756074367433,
+                "weeks": 54
+              },
+              "same_time_long": {
+                "mean": -12.558136530215686,
+                "se": 2.468467987987314,
+                "lower": -18.916910067271008,
+                "upper": -6.199362993160364,
+                "weeks": 54
+              }
+            },
+            "net_usdt_fixed_300": -419.4420920718471,
+            "win_rate": 0.2484700122399021,
+            "net_bps_p05": -103.24571413037233,
+            "net_bps_p95": 87.55262447960327
+          },
+          "diagnostic_2020_2021": {
+            "counts": {
+              "signal": 1650,
+              "skip_hour_boundary": 758,
+              "skip_existing_position": 20,
+              "filled": 872
+            },
+            "n": 872,
+            "entry_days": 334,
+            "longs": 420,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -28.814980460429496,
+              "se": 2.17265539626429,
+              "lower": -34.4117407612063,
+              "upper": -23.218220159652684,
+              "weeks": 53
+            },
+            "directional_increment": {
+              "mean": -11.083260106433977,
+              "se": 2.1450765367653113,
+              "lower": -16.60897726514142,
+              "upper": -5.557542947726535,
+              "weeks": 53
+            },
+            "quarter_exposure_reference_net": -17.731720353995517,
+            "components_bps": {
+              "gross": -11.811706512578818,
+              "spread": 2.000384941049306,
+              "slippage": 4.000769882098612,
+              "fee": 11.002119124702759,
+              "funding": 0.0,
+              "net": -28.814980460429496
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -22.812611420393957,
+                "se": 2.172164554580421,
+                "lower": -28.40810731299312,
+                "upper": -17.217115527794792,
+                "weeks": 53
+              },
+              "double_depth_cost": {
+                "mean": -34.81749108442714,
+                "se": 2.173189338015015,
+                "lower": -40.415626819153815,
+                "upper": -29.21935534970046,
+                "weeks": 53
+              },
+              "hindsight_bar_extremes": {
+                "mean": -0.27144432942106644,
+                "se": 2.2083978130536694,
+                "lower": -5.960277095847319,
+                "upper": 5.417388437005187,
+                "weeks": 53
+              },
+              "same_time_long": {
+                "mean": -13.375183673022148,
+                "se": 2.611392605788281,
+                "lower": -20.10213102553276,
+                "upper": -6.648236320511536,
+                "weeks": 53
+              }
+            },
+            "net_usdt_fixed_300": -753.7998888448356,
+            "win_rate": 0.2993119266055046,
+            "net_bps_p05": -146.29124289655527,
+            "net_bps_p95": 83.25169352148058
+          },
+          "diagnostic_2021_2022": {
+            "counts": {
+              "signal": 1716,
+              "skip_hour_boundary": 365,
+              "skip_existing_position": 13,
+              "unpriceable_exit": 1,
+              "signals_after_unresolved_position": 978,
+              "filled": 359
+            },
+            "n": 359,
+            "entry_days": 136,
+            "longs": 164,
+            "verdict": "insufficient_data",
+            "net": {
+              "mean": -19.398343336542133,
+              "se": 1.6327058416399924,
+              "lower": -23.604193584606755,
+              "upper": -15.192493088477512,
+              "weeks": 22
+            },
+            "directional_increment": {
+              "mean": -2.55179896575893,
+              "se": 1.6712893037696932,
+              "lower": -6.857040212269659,
+              "upper": 1.7534422807517998,
+              "weeks": 22
+            },
+            "quarter_exposure_reference_net": -16.846544370783203,
+            "components_bps": {
+              "gross": -2.3984323526027125,
+              "spread": 1.9999894809644803,
+              "slippage": 3.9999789619289605,
+              "fee": 10.999942541045979,
+              "funding": 0.0,
+              "net": -19.398343336542133
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -13.398275682798483,
+                "se": 1.6325296997386443,
+                "lower": -17.60367218932523,
+                "upper": -9.192879176271735,
+                "weeks": 22
+              },
+              "double_depth_cost": {
+                "mean": -25.39872793732541,
+                "se": 1.6328960370033463,
+                "lower": -29.60506812864603,
+                "upper": -21.19238774600479,
+                "weeks": 22
+              },
+              "hindsight_bar_extremes": {
+                "mean": 3.473471344143134,
+                "se": 1.6409755014640142,
+                "lower": -0.7536815476281666,
+                "upper": 7.700624235914434,
+                "weeks": 22
+              },
+              "same_time_long": {
+                "mean": -17.619997941741772,
+                "se": 2.713846010862903,
+                "lower": -24.61086526572461,
+                "upper": -10.629130617758936,
+                "weeks": 22
+              }
+            },
+            "net_usdt_fixed_300": -208.92015773455879,
+            "win_rate": 0.2924791086350975,
+            "net_bps_p05": -108.69577793068085,
+            "net_bps_p95": 70.1151364808701,
+            "empty_scheduled_exits": [
+              {
+                "decision_utc": "2022-05-01T22:15:00+00:00",
+                "entry_utc": "2022-05-01T22:16:00+00:00",
+                "planned_exit_utc": "2022-05-01T22:46:00+00:00",
+                "first_nonempty_bar_utc": "2022-05-01T22:55:00+00:00",
+                "extra_minutes": 9,
+                "side": 1
+              }
+            ],
+            "posthoc_next_nonempty_exit_same_hour": {
+              "counts": {
+                "signal": 1716,
+                "skip_hour_boundary": 873,
+                "skip_existing_position": 21,
+                "exit_deferred": 1,
+                "filled": 822
+              },
+              "n": 822,
+              "entry_days": 330,
+              "longs": 382,
+              "net": {
+                "mean": -19.31773510596217,
+                "se": 1.8644180205401497,
+                "lower": -24.120475926873596,
+                "upper": -14.514994285050745,
+                "weeks": 53
+              },
+              "directional_increment": {
+                "mean": -2.3516612747539156,
+                "se": 1.923204368871183,
+                "lower": -7.305835728966083,
+                "upper": 2.602513179458252,
+                "weeks": 53
+              },
+              "quarter_exposure_reference_net": -16.966073831208256,
+              "components_bps": {
+                "gross": -2.3171584452993166,
+                "spread": 2.00006779745079,
+                "slippage": 4.00013559490158,
+                "fee": 11.000373268310486,
+                "funding": 0.0,
+                "net": -19.31773510596217
+              },
+              "scenarios": {
+                "fee_only": {
+                  "mean": -13.31722126716952,
+                  "se": 1.8646840537565754,
+                  "lower": -18.120647389646457,
+                  "upper": -8.513795144692581,
+                  "weeks": 53
+                },
+                "double_depth_cost": {
+                  "mean": -25.318509013924114,
+                  "se": 1.8641459675602383,
+                  "lower": -30.12054902635929,
+                  "upper": -20.51646900148894,
+                  "weeks": 53
+                },
+                "hindsight_bar_extremes": {
+                  "mean": 3.560185395388784,
+                  "se": 1.9542527477623584,
+                  "lower": -1.4739696828470508,
+                  "upper": 8.59434047362462,
+                  "weeks": 53
+                },
+                "same_time_long": {
+                  "mean": -16.743069683042055,
+                  "se": 1.9737026639080681,
+                  "lower": -21.827327745269237,
+                  "upper": -11.658811620814872,
+                  "weeks": 53
+                }
+              },
+              "net_usdt_fixed_300": -476.37534771302717,
+              "win_rate": 0.26763990267639903,
+              "net_bps_p05": -103.72217507507466,
+              "net_bps_p95": 73.73157934701439,
+              "empty_scheduled_exits": [
+                {
+                  "decision_utc": "2022-05-01T22:15:00+00:00",
+                  "entry_utc": "2022-05-01T22:16:00+00:00",
+                  "planned_exit_utc": "2022-05-01T22:46:00+00:00",
+                  "first_nonempty_bar_utc": "2022-05-01T22:55:00+00:00",
+                  "extra_minutes": 9,
+                  "side": 1
+                }
+              ]
+            }
+          },
+          "diagnostic_2022_2023": {
+            "counts": {
+              "signal": 1605,
+              "skip_hour_boundary": 819,
+              "skip_existing_position": 27,
+              "filled": 759
+            },
+            "n": 759,
+            "entry_days": 319,
+            "longs": 420,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -16.65738373343796,
+              "se": 1.7869386066263993,
+              "lower": -21.260537584107567,
+              "upper": -12.054229882768356,
+              "weeks": 53
+            },
+            "directional_increment": {
+              "mean": -0.08880783815328559,
+              "se": 1.6632082085866362,
+              "lower": -4.37323218347246,
+              "upper": 4.195616507165889,
+              "weeks": 53
+            },
+            "quarter_exposure_reference_net": -16.56857589528467,
+            "components_bps": {
+              "gross": 0.3453756057312523,
+              "spread": 2.0003246348419044,
+              "slippage": 4.000649269683809,
+              "fee": 11.0017854346435,
+              "funding": 0.0,
+              "net": -16.65738373343796
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -10.655595667426233,
+                "se": 1.7874680505251703,
+                "lower": -15.260113365579073,
+                "upper": -6.051077969273394,
+                "weeks": 53
+              },
+              "double_depth_cost": {
+                "mean": -22.658792706569884,
+                "se": 1.7864219289725949,
+                "lower": -27.260615595603287,
+                "upper": -18.05696981753648,
+                "weeks": 53
+              },
+              "hindsight_bar_extremes": {
+                "mean": -0.3530487029784643,
+                "se": 1.9456855214334556,
+                "lower": -5.365134606191046,
+                "upper": 4.659037200234118,
+                "weeks": 53
+              },
+              "same_time_long": {
+                "mean": -13.114398967619238,
+                "se": 2.097234779708118,
+                "lower": -18.51687576014735,
+                "upper": -7.711922175091126,
+                "weeks": 53
+              }
+            },
+            "net_usdt_fixed_300": -379.2886276103823,
+            "win_rate": 0.18708827404479578,
+            "net_bps_p05": -75.58493708330259,
+            "net_bps_p95": 51.78232933563945
+          },
+          "diagnostic_2023_2024": {
+            "counts": {
+              "signal": 1781,
+              "skip_hour_boundary": 884,
+              "skip_existing_position": 44,
+              "filled": 853
+            },
+            "n": 853,
+            "entry_days": 336,
+            "longs": 446,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -16.22817514478536,
+              "se": 1.894173500989797,
+              "lower": -21.10756608333508,
+              "upper": -11.348784206235642,
+              "weeks": 53
+            },
+            "directional_increment": {
+              "mean": 0.6162845934989192,
+              "se": 1.8770190426539475,
+              "lower": -4.218916460377649,
+              "upper": 5.451485647375488,
+              "weeks": 53
+            },
+            "quarter_exposure_reference_net": -16.84445973828428,
+            "components_bps": {
+              "gross": 0.7695151278761346,
+              "spread": 1.9997282823095872,
+              "slippage": 3.9994565646191744,
+              "fee": 10.998505425732732,
+              "funding": 0.0,
+              "net": -16.22817514478536
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -10.229873836351103,
+                "se": 1.8939396971797593,
+                "lower": -15.108662496286165,
+                "upper": -5.351085176416043,
+                "weeks": 53
+              },
+              "double_depth_cost": {
+                "mean": -22.2263167994543,
+                "se": 1.8943942158356926,
+                "lower": -27.106276299447043,
+                "upper": -17.346357299461555,
+                "weeks": 53
+              },
+              "hindsight_bar_extremes": {
+                "mean": 2.8546446994654424,
+                "se": 2.0483438225257347,
+                "lower": -2.42188898736085,
+                "upper": 8.131178386291735,
+                "weeks": 53
+              },
+              "same_time_long": {
+                "mean": -19.436511809191863,
+                "se": 1.580680069765134,
+                "lower": -23.508343668906846,
+                "upper": -15.364679949476878,
+                "weeks": 53
+              }
+            },
+            "net_usdt_fixed_300": -415.27900195505737,
+            "win_rate": 0.28839390386869873,
+            "net_bps_p05": -85.71463709057625,
+            "net_bps_p95": 73.8033258980121
+          },
+          "holdout": {
+            "counts": {
+              "signal": 3610,
+              "skip_hour_boundary": 1911,
+              "skip_existing_position": 78,
+              "filled": 1621
+            },
+            "n": 1621,
+            "entry_days": 660,
+            "longs": 814,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -16.84369655113823,
+              "se": 1.024518461353756,
+              "lower": -19.482856107585505,
+              "upper": -14.204536994690955,
+              "weeks": 106
+            },
+            "directional_increment": {
+              "mean": 0.007871430909023563,
+              "se": 1.0127972410273804,
+              "lower": -2.6010942619775084,
+              "upper": 2.616837123795556,
+              "weeks": 106
+            },
+            "quarter_exposure_reference_net": -16.851567982047253,
+            "components_bps": {
+              "gross": 0.15621651320783764,
+              "spread": 1.9999897753084461,
+              "slippage": 3.9999795506168923,
+              "fee": 10.999943738420729,
+              "funding": 0.0,
+              "net": -16.84369655113823
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -10.843763978322581,
+                "se": 1.0243786059337314,
+                "lower": -13.482563267207873,
+                "upper": -8.20496468943729,
+                "weeks": 106
+              },
+              "double_depth_cost": {
+                "mean": -22.843618741709477,
+                "se": 1.0246571776092825,
+                "lower": -25.48313563123099,
+                "upper": -20.204101852187964,
+                "weeks": 106
+              },
+              "hindsight_bar_extremes": {
+                "mean": -0.07701538867248113,
+                "se": 1.1726638160765228,
+                "lower": -3.097797378885604,
+                "upper": 2.943766601540642,
+                "weeks": 106
+              },
+              "same_time_long": {
+                "mean": -17.072901881996447,
+                "se": 1.0151177361906214,
+                "lower": -19.687845170423486,
+                "upper": -14.457958593569407,
+                "weeks": 106
+              }
+            },
+            "net_usdt_fixed_300": -819.108963281852,
+            "win_rate": 0.24922887106724245,
+            "net_bps_p05": -81.3620012269118,
+            "net_bps_p95": 57.91241832387936,
+            "unresolved_exit_sections": [
+              "diagnostic_2021_2022"
+            ]
+          }
+        },
+        "B": {
+          "diagnostic_2019_2020": {
+            "counts": {
+              "signal": 981,
+              "skip_hour_boundary": 229,
+              "skip_existing_position": 13,
+              "filled": 739
+            },
+            "n": 739,
+            "entry_days": 308,
+            "longs": 423,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -16.70867710189193,
+              "se": 0.9679645302036043,
+              "lower": -19.202153731696413,
+              "upper": -14.215200472087444,
+              "weeks": 52
+            },
+            "directional_increment": {
+              "mean": 0.8459529994649848,
+              "se": 0.8198006455180543,
+              "lower": -1.2658534633895233,
+              "upper": 2.957759462319493,
+              "weeks": 52
+            },
+            "quarter_exposure_reference_net": -17.554630101356913,
+            "components_bps": {
+              "gross": 0.2886671340446638,
+              "spread": 1.9996875627725497,
+              "slippage": 3.9993751255450993,
+              "fee": 10.998281547618946,
+              "funding": 0.0,
+              "net": -16.70867710189193
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -10.71076855592195,
+                "se": 0.9684262700829299,
+                "lower": -13.205434627655578,
+                "upper": -8.216102484188323,
+                "weeks": 52
+              },
+              "double_depth_cost": {
+                "mean": -22.706069517497824,
+                "se": 0.9674219529419962,
+                "lower": -25.198148468276408,
+                "upper": -20.21399056671924,
+                "weeks": 52
+              },
+              "hindsight_bar_extremes": {
+                "mean": -2.4204059200587316,
+                "se": 1.0307387227504305,
+                "lower": -5.075588869863841,
+                "upper": 0.2347770297463776,
+                "weeks": 52
+              },
+              "same_time_long": {
+                "mean": -19.249650788495355,
+                "se": 1.1388907640633237,
+                "lower": -22.183433396722478,
+                "upper": -16.315868180268232,
+                "weeks": 52
+              }
+            },
+            "net_usdt_fixed_300": -370.4313713489441,
+            "win_rate": 0.17997293640054127,
+            "net_bps_p05": -59.90232725148462,
+            "net_bps_p95": 17.94820721900222
+          },
+          "diagnostic_2020_2021": {
+            "counts": {
+              "signal": 560,
+              "skip_hour_boundary": 132,
+              "skip_existing_position": 7,
+              "filled": 421
+            },
+            "n": 421,
+            "entry_days": 239,
+            "longs": 239,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -18.719164155505222,
+              "se": 1.5596277155359446,
+              "lower": -22.736765150725816,
+              "upper": -14.701563160284628,
+              "weeks": 53
+            },
+            "directional_increment": {
+              "mean": -1.2058394822280056,
+              "se": 1.5429924612110126,
+              "lower": -5.180588062307574,
+              "upper": 2.768909097851563,
+              "weeks": 53
+            },
+            "quarter_exposure_reference_net": -17.513324673277218,
+            "components_bps": {
+              "gross": -1.7210175974060422,
+              "spread": 1.99978191460368,
+              "slippage": 3.99956382920736,
+              "fee": 10.998800814288142,
+              "funding": 0.0,
+              "net": -18.719164155505222
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -12.720674737851562,
+                "se": 1.559806226026416,
+                "lower": -16.73873557609561,
+                "upper": -8.702613899607513,
+                "weeks": 53
+              },
+              "double_depth_cost": {
+                "mean": -24.71717200068635,
+                "se": 1.5594561439464205,
+                "lower": -28.73433102749233,
+                "upper": -20.70001297388037,
+                "weeks": 53
+              },
+              "hindsight_bar_extremes": {
+                "mean": 3.0839821287758817,
+                "se": 2.0138847610236406,
+                "lower": -2.1037850156210163,
+                "upper": 8.27174927317278,
+                "weeks": 53
+              },
+              "same_time_long": {
+                "mean": -18.364144438589065,
+                "se": 1.5555616780110493,
+                "lower": -22.371271321145528,
+                "upper": -14.357017556032602,
+                "weeks": 53
+              }
+            },
+            "net_usdt_fixed_300": -236.42304328403097,
+            "win_rate": 0.23515439429928742,
+            "net_bps_p05": -80.13310132519786,
+            "net_bps_p95": 38.24743568979083
+          },
+          "diagnostic_2021_2022": {
+            "counts": {
+              "signal": 557,
+              "skip_hour_boundary": 134,
+              "skip_existing_position": 5,
+              "filled": 418
+            },
+            "n": 418,
+            "entry_days": 244,
+            "longs": 197,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -15.57292078839498,
+              "se": 1.203534833312771,
+              "lower": -18.67322651900868,
+              "upper": -12.472615057781281,
+              "weeks": 52
+            },
+            "directional_increment": {
+              "mean": 1.5205018268972923,
+              "se": 1.2072709873260434,
+              "lower": -1.5894282364545957,
+              "upper": 4.630431890249181,
+              "weeks": 52
+            },
+            "quarter_exposure_reference_net": -17.09342261529227,
+            "components_bps": {
+              "gross": 1.4267373497874674,
+              "spread": 1.9999598086581303,
+              "slippage": 3.9999196173162606,
+              "fee": 10.999778712208055,
+              "funding": 0.0,
+              "net": -15.57292078839498
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -9.573075832859816,
+                "se": 1.203872987932846,
+                "lower": -12.674252649774827,
+                "upper": -6.471899015944805,
+                "weeks": 52
+              },
+              "double_depth_cost": {
+                "mean": -21.57297714879442,
+                "se": 1.2031364908849786,
+                "lower": -24.672256749314123,
+                "upper": -18.473697548274714,
+                "weeks": 52
+              },
+              "hindsight_bar_extremes": {
+                "mean": -0.7481114602269959,
+                "se": 1.1526914970898146,
+                "lower": -3.7174447567303583,
+                "upper": 2.2212218362763667,
+                "weeks": 52
+              },
+              "same_time_long": {
+                "mean": -17.7418249966175,
+                "se": 1.3000918259645946,
+                "lower": -21.090861540302296,
+                "upper": -14.392788452932702,
+                "weeks": 52
+              }
+            },
+            "net_usdt_fixed_300": -195.28442668647304,
+            "win_rate": 0.22727272727272727,
+            "net_bps_p05": -58.17864011634487,
+            "net_bps_p95": 23.86363313038028
+          },
+          "diagnostic_2022_2023": {
+            "counts": {
+              "signal": 892,
+              "skip_hour_boundary": 217,
+              "skip_existing_position": 9,
+              "filled": 666
+            },
+            "n": 666,
+            "entry_days": 289,
+            "longs": 370,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -17.09993733280897,
+              "se": 0.6773771363396185,
+              "lower": -18.844860836019826,
+              "upper": -15.355013829598112,
+              "weeks": 52
+            },
+            "directional_increment": {
+              "mean": -0.243675188266668,
+              "se": 0.6652761792177034,
+              "lower": -1.9574266259314723,
+              "upper": 1.470076249398136,
+              "weeks": 52
+            },
+            "quarter_exposure_reference_net": -16.856262144542306,
+            "components_bps": {
+              "gross": -0.09945654860243248,
+              "spread": 2.000056560917201,
+              "slippage": 4.000113121834402,
+              "fee": 11.000311101454935,
+              "funding": 0.0,
+              "net": -17.09993733280897
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -11.099764151166731,
+                "se": 0.6774462731493984,
+                "lower": -12.844865750799581,
+                "upper": -9.354662551533881,
+                "weeks": 52
+              },
+              "double_depth_cost": {
+                "mean": -23.099715770317715,
+                "se": 0.6773271610998546,
+                "lower": -24.844510537310942,
+                "upper": -21.35492100332449,
+                "weeks": 52
+              },
+              "hindsight_bar_extremes": {
+                "mean": -6.0498743033868765,
+                "se": 0.8089800144949844,
+                "lower": -8.133806820725956,
+                "upper": -3.9659417860477966,
+                "weeks": 52
+              },
+              "same_time_long": {
+                "mean": -15.765869853624103,
+                "se": 0.7274316524814644,
+                "lower": -17.639733790416354,
+                "upper": -13.89200591683185,
+                "weeks": 52
+              }
+            },
+            "net_usdt_fixed_300": -341.6567479095233,
+            "win_rate": 0.08708708708708708,
+            "net_bps_p05": -40.7049661174738,
+            "net_bps_p95": 7.371891653247434
+          },
+          "diagnostic_2023_2024": {
+            "counts": {
+              "signal": 661,
+              "skip_hour_boundary": 165,
+              "skip_existing_position": 9,
+              "filled": 487
+            },
+            "n": 487,
+            "entry_days": 262,
+            "longs": 270,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -17.037412585959178,
+              "se": 0.9790081263648086,
+              "lower": -19.559337519474926,
+              "upper": -14.515487652443431,
+              "weeks": 53
+            },
+            "directional_increment": {
+              "mean": 0.12629288813891273,
+              "se": 0.942984046953146,
+              "lower": -2.3028340168123913,
+              "upper": 2.555419793090217,
+              "weeks": 53
+            },
+            "quarter_exposure_reference_net": -17.16370547409809,
+            "components_bps": {
+              "gross": -0.03876653575011084,
+              "spread": 1.9998407110367753,
+              "slippage": 3.9996814220735506,
+              "fee": 10.999123917098741,
+              "funding": 0.0,
+              "net": -17.037412585959178
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -11.038531101313406,
+                "se": 0.9792744018875673,
+                "lower": -13.56114196057578,
+                "upper": -8.515920242051033,
+                "weeks": 53
+              },
+              "double_depth_cost": {
+                "mean": -23.035907517285356,
+                "se": 0.978704123107067,
+                "lower": -25.55704933840916,
+                "upper": -20.51476569616155,
+                "weeks": 53
+              },
+              "hindsight_bar_extremes": {
+                "mean": -3.1359498048468173,
+                "se": 0.9461349993719135,
+                "lower": -5.573193563228866,
+                "upper": -0.6987060464647681,
+                "weeks": 53
+              },
+              "same_time_long": {
+                "mean": -17.93554281818841,
+                "se": 1.0484461523269968,
+                "lower": -20.636340106582754,
+                "upper": -15.234745529794065,
+                "weeks": 53
+              }
+            },
+            "net_usdt_fixed_300": -248.91659788086358,
+            "win_rate": 0.1704312114989733,
+            "net_bps_p05": -53.97126146486725,
+            "net_bps_p95": 12.763852078300399
+          },
+          "holdout": {
+            "counts": {
+              "signal": 1889,
+              "skip_hour_boundary": 486,
+              "skip_existing_position": 21,
+              "filled": 1382
+            },
+            "n": 1382,
+            "entry_days": 625,
+            "longs": 691,
+            "verdict": "minimum_effect_excluded",
+            "net": {
+              "mean": -16.52715813445411,
+              "se": 0.5653648833906499,
+              "lower": -17.983538074068424,
+              "upper": -15.070778194839795,
+              "weeks": 105
+            },
+            "directional_increment": {
+              "mean": 0.398540711736389,
+              "se": 0.5594103038622487,
+              "lower": -1.0425002310127636,
+              "upper": 1.8395816544855417,
+              "weeks": 105
+            },
+            "quarter_exposure_reference_net": -16.9256988461905,
+            "components_bps": {
+              "gross": 0.47165972793797184,
+              "spread": 1.999860934143051,
+              "slippage": 3.999721868286102,
+              "fee": 10.999235059962924,
+              "funding": 0.0,
+              "net": -16.52715813445411
+            },
+            "scenarios": {
+              "fee_only": {
+                "mean": -10.52799223524347,
+                "se": 0.565416234161098,
+                "lower": -11.984504454442458,
+                "upper": -9.071480016044482,
+                "weeks": 105
+              },
+              "double_depth_cost": {
+                "mean": -22.52632908329335,
+                "se": 0.5653018777650113,
+                "lower": -23.98254672041602,
+                "upper": -21.07011144617068,
+                "weeks": 105
+              },
+              "hindsight_bar_extremes": {
+                "mean": -3.893571932072076,
+                "se": 0.629380270056437,
+                "lower": -5.514855507737458,
+                "upper": -2.272288356406694,
+                "weeks": 105
+              },
+              "same_time_long": {
+                "mean": -18.385618146511906,
+                "se": 0.5763445434283428,
+                "lower": -19.870281690383315,
+                "upper": -16.900954602640496,
+                "weeks": 105
+              }
+            },
+            "net_usdt_fixed_300": -685.2159762544673,
+            "win_rate": 0.14905933429811866,
+            "net_bps_p05": -48.714462346647224,
+            "net_bps_p95": 18.289824343018523
+          }
+        }
+      }
+    },
+    "ETHUSDT": {
+      "excluded": "1 unresolved minute(s) or source(s)"
+    },
+    "SOLUSDT": {
+      "excluded": "19 unresolved minute(s) or source(s)"
+    }
+  },
+  "status": "evaluated",
+  "native_minutes": 1,
+  "input_resolution_rejections": {},
+  "ledger_sha256": "59be99f732c596f6496d1b306c6f260fbd01b8f46c48c4d3af5b1fcd07132605",
+  "posthoc_ledger_sha256": "6b82a08440939049acf166b0accc715660dbcb17b434ab006f132df97cc43b1a"
+}

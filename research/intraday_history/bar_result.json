@@ -1,0 +1,21 @@
+{
+  "assessment": "preregistered_native",
+  "protocol_sha256": "4ba3e7016ed857c35706c0cc0a51dfddde39253d97bcd17c01788e3a51d5c4c5",
+  "calculator_sha256": "1d41da02f7310c0a85df50c9181ba48b6a900df59c9609004caa696f4c054e58",
+  "prior_attempt_pnl_module_sha256": "f01b9ae4a4da22178cf45b854375361cf4d219b57c92d887b73e4e51add51a90",
+  "end_exclusive": "2026-12-01T00:00:00+00:00",
+  "holdout_from": "2024-12-01T00:00:00+00:00",
+  "validation_files_sha256": {
+    "validated_15m.json": "69eff6294908678b4d6121b561a3b9278a6955a7421f47dea55e15502353f568",
+    "validated_1m.json": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450",
+    "validated_5m.json": "be3319fb25c9dc98d1e487ef96139f51dfc056f61ef6dbb790ec3bb440fab379"
+  },
+  "fee_bps_per_side": 5.5,
+  "stats": {},
+  "status": "no_admissible_primary",
+  "input_resolution_rejections": {
+    "1m": "14 candles require reconstruction from individual trades; primary requires exchange-published native candles",
+    "5m": "No fully validated native candles: 7 unresolved candles or sources",
+    "15m": "No fully validated native candles: 5 unresolved bars or sources"
+  }
+}

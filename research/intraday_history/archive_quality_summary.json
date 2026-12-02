@@ -1,0 +1,338 @@
+{
+  "venue": "Binance USD-M USDT perpetuals",
+  "window_utc": "2019-12-01 inclusive to 2026-12-01 exclusive",
+  "official_history": "https://github.com/binance/binance-public-data",
+  "funding_history": "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History",
+  "distinct_source_payloads_for_initial_1m_build_and_repairs": 1304,
+  "sum_of_distinct_source_payload_bytes_excludes_separate_daily_and_cross_interval_sweeps": 6253078192,
+  "full_source_manifests": "research/data/intraday_history/{SYMBOL}/sources_1m.json and repairs_1m.json",
+  "raw_reconstruction_rule": "All individual executions, with continuous IDs or independently attested skipped IDs. No price, trade or volume imputation.",
+  "observations_of_zero_trades_exclude_order_execution": true,
+  "markets": {
+    "BTCUSDT": {
+      "admissible": true,
+      "native_only_admissible": false,
+      "reason": "All flagged days reconciled with individual exchange executions",
+      "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+      "corrected_minutes": 210,
+      "days_checked": 52,
+      "raw_reconstructions": 14,
+      "unresolved": 0,
+      "parquet_path": "BTCUSDT/bars_verified.parquet",
+      "parquet_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+      "original_parquet_sha256": "ac2a035c91c4dff3fc22d8024e6486ab42b844c548e3c1855a131d6a05184894",
+      "provenance_path": "BTCUSDT/repairs_1m.json",
+      "provenance_sha256": "c64c3dbdbb4a4120bafa31af99e08a42076e3b0d663b120c686aced818d0d92f",
+      "from_utc": "2019-12-01T00:00:00+00:00",
+      "until_exclusive_utc": "2026-12-01T00:00:00+00:00",
+      "first_positive_trade_minute_utc": "2019-09-08T17:57:00+00:00",
+      "expected_minutes": 3682080,
+      "original_minutes": 3682080,
+      "original_empty_minutes": 369,
+      "remaining_empty_minutes_in_candidate": 177,
+      "longest_remaining_empty_interval_minutes": 59,
+      "unresolved_days": {},
+      "repair_counts": {
+        "daily_1m": 100,
+        "rest_1m": 96,
+        "consecutive_raw_trades": 14
+      },
+      "source_manifest_sha256": "350559d8414b50f8aa6b7d76ac873854e38b6d8c4ec73514efa3118b861309a7",
+      "funding": {
+        "rows": 7671,
+        "first": "2019-12-01T00:00:00+00:00",
+        "last": "2026-11-30T16:00:00+00:00",
+        "null_official_mark": 4291,
+        "interval_hours": {
+          "8": 7670
+        },
+        "max_settlement_jitter_ms": 47,
+        "gaps_over_8h": [],
+        "parquet_sha256": "149a4c77c9c97135666f456b8076558d5897914096b20bf236ad75c2790a1b37",
+        "complete": true,
+        "missing_8h_slots": 0,
+        "extra_settlements_off_8h_grid": 0,
+        "extra_without_monthly_evidence": 0,
+        "monthly_records_in_window": 7578,
+        "bounded_rest_only_records": 93,
+        "monthly_time_or_rate_mismatches": 0,
+        "max_jitter_ms": 47,
+        "monthly_published_interval_changes": [
+          [
+            "2020-01-01T00:00:00+00:00",
+            8
+          ]
+        ]
+      },
+      "official_mark_at_funding_complete": false,
+      "ordinary_days_checked_against_raw_fills": [
+        {
+          "period": "2020-01-05",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 1106,
+          "passed": true
+        },
+        {
+          "period": "2022-01-02",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 831,
+          "passed": true
+        },
+        {
+          "period": "2024-06-02",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 588,
+          "passed": true
+        },
+        {
+          "period": "2026-11-01",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 658,
+          "passed": true
+        }
+      ]
+    },
+    "ETHUSDT": {
+      "admissible": false,
+      "native_only_admissible": false,
+      "reason": "1 unresolved minute(s) or source(s)",
+      "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+      "corrected_minutes": 121,
+      "days_checked": 57,
+      "raw_reconstructions": 16,
+      "unresolved": 1,
+      "parquet_path": "ETHUSDT/bars_verified.parquet",
+      "parquet_sha256": "e3f8c85ac7760ed63097f810724d0b96ab5a0a31991c87a7d4a24022a562e8b3",
+      "original_parquet_sha256": "2fa8d3413b1087726655734ecb1359b4c5abad8bd401951d613a1166a80fabbb",
+      "provenance_path": "ETHUSDT/repairs_1m.json",
+      "provenance_sha256": "33095bc7f08ad89d5e45f52f99b00b46ee2abb6ae71a5bb1c487cb6ae62bd80f",
+      "from_utc": "2019-12-01T00:00:00+00:00",
+      "until_exclusive_utc": "2026-12-01T00:00:00+00:00",
+      "first_positive_trade_minute_utc": "2019-11-27T07:45:00+00:00",
+      "expected_minutes": 3682080,
+      "original_minutes": 3682080,
+      "original_empty_minutes": 302,
+      "remaining_empty_minutes_in_candidate": 205,
+      "longest_remaining_empty_interval_minutes": 59,
+      "unresolved_days": {
+        "2025-08-29": [
+          [
+            1756425600000,
+            "Independent daily and monthly raw trades: Conflicting trade IDs and exchange millisecond timestamps: [(6299136398, 1756448283173, 6299136398, 1756449424472), (6299136398, 1756449424472, 6299136399, 1756448283176), (6299136399, 1756448283176, 6299136399, 1756449424498), (6299136399, 1756449424498, 6299136400, 1756448283180), (6299136400, 1756448283180, 6299136400, 1756449424504)]"
+          ]
+        ]
+      },
+      "repair_counts": {
+        "daily_1m": 0,
+        "rest_1m": 105,
+        "consecutive_raw_trades": 16
+      },
+      "source_manifest_sha256": "d03739552eac3d20b020a35ab214606f90c8560d4209a4485a9591ec03884a05",
+      "funding": {
+        "rows": 7671,
+        "first": "2019-12-01T00:00:00+00:00",
+        "last": "2026-11-30T16:00:00+00:00",
+        "null_official_mark": 4291,
+        "interval_hours": {
+          "8": 7670
+        },
+        "max_settlement_jitter_ms": 47,
+        "gaps_over_8h": [],
+        "parquet_sha256": "5f5282a8af7d5473a1ba43b18bc2e8609fb0953f6fe43f0b7199ee561116337f",
+        "complete": true,
+        "missing_8h_slots": 0,
+        "extra_settlements_off_8h_grid": 0,
+        "extra_without_monthly_evidence": 0,
+        "monthly_records_in_window": 7578,
+        "bounded_rest_only_records": 93,
+        "monthly_time_or_rate_mismatches": 0,
+        "max_jitter_ms": 47,
+        "monthly_published_interval_changes": [
+          [
+            "2020-01-01T00:00:00+00:00",
+            8
+          ]
+        ]
+      },
+      "official_mark_at_funding_complete": false,
+      "ordinary_days_checked_against_raw_fills": [
+        {
+          "period": "2020-04-05",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 852,
+          "passed": true
+        },
+        {
+          "period": "2025-04-06",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 762,
+          "passed": true
+        }
+      ]
+    },
+    "SOLUSDT": {
+      "admissible": false,
+      "native_only_admissible": false,
+      "reason": "19 unresolved minute(s) or source(s)",
+      "daily_check_sha256": "8da43832d7ee171ed514e9eba3dee8a83591b537b943ab8d4058a76a9789a25b",
+      "corrected_minutes": 117,
+      "days_checked": 76,
+      "raw_reconstructions": 13,
+      "unresolved": 19,
+      "parquet_path": "SOLUSDT/bars_verified.parquet",
+      "parquet_sha256": "9829782adf02a303ca517769e21d5cf92700c23b23bb96655acaf413dc38af52",
+      "original_parquet_sha256": "5873813e472f9ad915a42b53db65a92646d883ad1aa5ad62e7ef89fa65664ffb",
+      "provenance_path": "SOLUSDT/repairs_1m.json",
+      "provenance_sha256": "dfeed2abb40e747cc58f216b2b12b1ee86749fcfe5c7b489c0d85a0ae3fb2e17",
+      "from_utc": "2020-09-14T07:00:00+00:00",
+      "until_exclusive_utc": "2026-12-01T00:00:00+00:00",
+      "first_positive_trade_minute_utc": "2020-09-14T07:00:00+00:00",
+      "expected_minutes": 3266940,
+      "original_minutes": 3266940,
+      "original_empty_minutes": 473,
+      "remaining_empty_minutes_in_candidate": 376,
+      "longest_remaining_empty_interval_minutes": 59,
+      "unresolved_days": {
+        "2025-08-29": [
+          [
+            1756448280000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448340000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448400000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448460000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448520000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448580000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448640000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448700000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448760000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448820000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448880000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756448940000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449000000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449060000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449120000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449180000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449240000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449300000,
+            "No independently bracketed idle minute"
+          ],
+          [
+            1756449360000,
+            "No independently bracketed idle minute"
+          ]
+        ]
+      },
+      "repair_counts": {
+        "daily_1m": 0,
+        "rest_1m": 104,
+        "consecutive_raw_trades": 13
+      },
+      "source_manifest_sha256": "f20f7df70975ba9d17f72090746112019efab85d985b7c360367b800b4d82316",
+      "funding": {
+        "rows": 6881,
+        "first": "2020-09-14T08:00:00.008000+00:00",
+        "last": "2026-11-30T16:00:00+00:00",
+        "null_official_mark": 3501,
+        "interval_hours": {
+          "2": 98,
+          "4": 3,
+          "8": 6779
+        },
+        "max_settlement_jitter_ms": 47,
+        "gaps_over_8h": [],
+        "parquet_sha256": "3e158f7b0a8b993b6b1a832c16175cbebbd1714f6eb95439db8ff4665a924434",
+        "complete": true,
+        "missing_8h_slots": 0,
+        "extra_settlements_off_8h_grid": 75,
+        "extra_without_monthly_evidence": 0,
+        "monthly_records_in_window": 6881,
+        "bounded_rest_only_records": 0,
+        "monthly_time_or_rate_mismatches": 0,
+        "max_jitter_ms": 47,
+        "monthly_published_interval_changes": [
+          [
+            "2020-09-14T08:00:00.008000+00:00",
+            8
+          ],
+          [
+            "2022-11-09T20:00:00.018000+00:00",
+            4
+          ],
+          [
+            "2022-11-10T04:00:00.011000+00:00",
+            2
+          ],
+          [
+            "2022-11-18T16:00:00+00:00",
+            8
+          ]
+        ]
+      },
+      "official_mark_at_funding_complete": false,
+      "ordinary_days_checked_against_raw_fills": [
+        {
+          "period": "2020-10-04",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 1222,
+          "passed": true
+        },
+        {
+          "period": "2025-08-03",
+          "traded_minutes": 1440,
+          "first_trade_differs_from_previous_close": 695,
+          "passed": true
+        }
+      ]
+    }
+  }
+}

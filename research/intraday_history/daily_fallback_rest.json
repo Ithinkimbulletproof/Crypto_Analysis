@@ -1,0 +1,246 @@
+{
+  "BTCUSDT": {
+    "2019-12-31": {
+      "day": "2019-12-31",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "a93ad15c5f2312a3b4b14d95e2642c7a0ca129a2a301eb2914794206809cc491",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&startTime=1577750400000&endTime=1577810399999&limit=1000",
+          "sha256": "5637f8455b6aecdb5392d54ac5453d08bbd72ed32464a7412581355153b0f659",
+          "bytes": 122706,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&startTime=1577810400000&endTime=1577836799999&limit=1000",
+          "sha256": "087e12a6e2dae242aa78759379b2b53abf2207f2262363474794ac9c0d8c0926",
+          "bytes": 53945,
+          "format": "json"
+        }
+      ]
+    }
+  },
+  "ETHUSDT": {
+    "2019-12-31": {
+      "day": "2019-12-31",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "f2869a1080b2d0c5310b00054cff31a1cbe0f19374c2a3c1bc345a560db4d011",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=ETHUSDT&interval=1m&startTime=1577750400000&endTime=1577810399999&limit=1000",
+          "sha256": "31120a7148a8899a1e23d0fcfd158fda3a7daa5842568f44105eecb8e2867c18",
+          "bytes": 119418,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=ETHUSDT&interval=1m&startTime=1577810400000&endTime=1577836799999&limit=1000",
+          "sha256": "c537c159e32a270773ee7adae623636adb274b54c324246c473295abf51892fe",
+          "bytes": 52576,
+          "format": "json"
+        }
+      ]
+    }
+  },
+  "SOLUSDT": {
+    "2022-02-26": {
+      "day": "2022-02-26",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "34edc8ed16789b073f5936c5aeac77d5233ee97261dd4f8cf424404565069a9b",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1645833600000&endTime=1645893599999&limit=1000",
+          "sha256": "0b17e7c9fd2a884deae79f03ff4cb7e8acb86d3f42dce1a3608902d40e6d5efe",
+          "bytes": 119750,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1645893600000&endTime=1645919999999&limit=1000",
+          "sha256": "ad26bbb2c26edbc44059af1b072d300c30b53d94b36dc7246714fdfc11e5d44d",
+          "bytes": 52623,
+          "format": "json"
+        }
+      ]
+    },
+    "2022-02-27": {
+      "day": "2022-02-27",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "2c27849bc6b152578ec54ad8cbc4c418f7653cd3e0f712de0107b289bbe0c355",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1645920000000&endTime=1645979999999&limit=1000",
+          "sha256": "2f31f60fefc3824f9253af74cc28c09326812754eae5a506e2fe9f14bf0899eb",
+          "bytes": 119742,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1645980000000&endTime=1646006399999&limit=1000",
+          "sha256": "da09566964809a258b6d479e45271e370408445aed11dc61213729a62ae857c4",
+          "bytes": 53053,
+          "format": "json"
+        }
+      ]
+    },
+    "2022-02-28": {
+      "day": "2022-02-28",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "f77272622c24ef8ceb46048cc88683360d50ad6ddb7d4f6b08995041f85ab794",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1646006400000&endTime=1646066399999&limit=1000",
+          "sha256": "3cb8c88a3ccdb763901bdd1a55faad2db0b23cc074b0ab1943fca298dc2d3525",
+          "bytes": 120946,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1646066400000&endTime=1646092799999&limit=1000",
+          "sha256": "e691b14982c844ed986ebe6e90855c350f43e0c697f79c117b2cad3d4cb87b10",
+          "bytes": 53454,
+          "format": "json"
+        }
+      ]
+    },
+    "2022-04-01": {
+      "day": "2022-04-01",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "44e3335fbdf3b8337acd4032e90b66c086d910b948089d860250593f8518f791",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1648771200000&endTime=1648831199999&limit=1000",
+          "sha256": "a8236eea611fb55999c28ada344a58d6249508b43112fb29f14cef2789ecf216",
+          "bytes": 126016,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1648831200000&endTime=1648857599999&limit=1000",
+          "sha256": "87070e2fef2f8fcece2dc6043459d1c5c53eec058cdf5f5a17d73728517b5338",
+          "bytes": 55130,
+          "format": "json"
+        }
+      ]
+    },
+    "2022-04-02": {
+      "day": "2022-04-02",
+      "rows": 1440,
+      "fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+        "ignore"
+      ],
+      "different_minutes": 0,
+      "different_fields": {},
+      "daily_sha256": "d2f9d68165c7a13c6bbaee9efb44a90844b0f9d6090bd315f31d3666b852f6c7",
+      "rest_sources": [
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1648857600000&endTime=1648917599999&limit=1000",
+          "sha256": "dde57d869d070fc6e063455295fa5e67e8f9ebc7530e4b791d2f6833cfd6610a",
+          "bytes": 125218,
+          "format": "json"
+        },
+        {
+          "url": "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1m&startTime=1648917600000&endTime=1648943999999&limit=1000",
+          "sha256": "1cbe5f9f158dd7bbcad09aabd72e11047bbe1d45f57a3a200ab35bae5669cf80",
+          "bytes": 54938,
+          "format": "json"
+        }
+      ]
+    }
+  }
+}
