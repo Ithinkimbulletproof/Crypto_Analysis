@@ -1,0 +1,127 @@
+{
+  "symbol": "BTCUSDT",
+  "rows": 3682080,
+  "funding_events": 7671,
+  "calibration_start_utc": "2019-12-01T00:00:00+00:00",
+  "holdout_start_utc": "2022-12-01T00:00:00+00:00",
+  "end_exclusive_utc": "2026-12-01T00:00:00+00:00",
+  "archive": {
+    "bars_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+    "repair_provenance_sha256": "c64c3dbdbb4a4120bafa31af99e08a42076e3b0d663b120c686aced818d0d92f",
+    "funding_sha256": "149a4c77c9c97135666f456b8076558d5897914096b20bf236ad75c2790a1b37",
+    "validation_sha256": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450"
+  },
+  "protocol_sha256": "dca5fb86b828a0fd7d74cadd8092f22df606d7520e812ae468e1c24cbccc9e6d",
+  "runner_sha256": "4b92f5d10a5949e234ea4586b15c6e0485add783f20cc6f91d28c896bfab942c",
+  "ledgers": {
+    "events_sha256": "cd018e2d280b272de2efbefd91e52cbe02ed8b008320fb58c292e2da674c6749",
+    "pairs_sha256": "dd0401426256345489784d149b447193baae82bc36fc2109529477c5bbc401ab"
+  },
+  "hour_counts": {
+    "calibration": {
+      "scheduled": 6576,
+      "full_history": 6575,
+      "all_minutes_traded": 6574,
+      "eligible": 1293
+    },
+    "holdout": {
+      "scheduled": 8766,
+      "full_history": 8766,
+      "all_minutes_traded": 8766,
+      "eligible": 2618
+    }
+  },
+  "calibration": {
+    "hours": 1293,
+    "q25_effective_blocks": 3.2950531028407752,
+    "q75_effective_blocks": 5.441558202529797
+  },
+  "groups": {
+    "middle": 1301,
+    "concentrated": 678,
+    "persistent": 639
+  },
+  "persistent": {
+    "signals": 639,
+    "closed": 639,
+    "days": 516,
+    "active_weeks": 196,
+    "cancelled_entry": 0,
+    "unpriced_exits": 0,
+    "delayed_exits": 0,
+    "net_bp": {
+      "mean": -20.739344234365323,
+      "se": 2.091125901752031,
+      "lower": -25.426393830552325,
+      "upper": -16.05229463817832
+    },
+    "mean_components_bp": {
+      "gross": -3.7361800093355884,
+      "fee": 11.002047657302663,
+      "spread": 2.000372189242356,
+      "slippage": 4.000744378484712,
+      "funding": 0.0,
+      "fee_only": -14.736933359617865,
+      "stress": -26.742184211076403
+    },
+    "net_usdt_fixed_300": -397.57322897278317,
+    "win_rate": 0.28169014084507044
+  },
+  "matched": {
+    "formed": 225,
+    "closed": 225,
+    "days": 210,
+    "active_weeks": 143,
+    "unpriced_legs": 0,
+    "median_calendar_lag_days": 56.0,
+    "net_increment_bp": {
+      "mean": -2.2698407593188143,
+      "se": 4.360654378474576,
+      "lower": -12.04381148323173,
+      "upper": 7.504129964594101
+    },
+    "high_net_bp": -21.36594304567886,
+    "low_net_bp": -19.096102286360047,
+    "future_flow_increment_pp": {
+      "mean": 0.8438120410650215,
+      "se": 0.761428743460083,
+      "lower": -0.8628543445264086,
+      "upper": 2.5504784266564515
+    },
+    "standardized_mean_differences": {
+      "imbalance": 0.08261776722423998,
+      "log_turnover": -0.11091627497156116,
+      "signed_move_bp": 0.040954659398578404,
+      "log_volatility": -0.08192044635548501,
+      "flow_center": 0.04871446381436641
+    },
+    "balanced": true
+  },
+  "diagnostic_calendar_year": {
+    "2022": {
+      "closed": 8,
+      "mean_net_bp": -22.37847942622188
+    },
+    "2023": {
+      "closed": 141,
+      "mean_net_bp": -22.8555980029213
+    },
+    "2024": {
+      "closed": 135,
+      "mean_net_bp": -18.33870564111032
+    },
+    "2025": {
+      "closed": 183,
+      "mean_net_bp": -16.691473735759665
+    },
+    "2026": {
+      "closed": 172,
+      "mean_net_bp": -25.119237539208424
+    }
+  },
+  "verdict": {
+    "economic": "minimum_effect_excluded",
+    "comparative": "increment_unconfirmed",
+    "advances": false
+  }
+}
