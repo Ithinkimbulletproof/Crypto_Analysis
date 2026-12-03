@@ -74,8 +74,8 @@ def http(url, **kwargs):
     raise RuntimeError(f"Cannot fetch {url}")
 
 
-def get_zip(symbol, dataset, interval, period):
-    key = archive_key(symbol, period, market="um", dataset=dataset, interval=interval)
+def get_zip(symbol, dataset, interval, period, *, market="um"):
+    key = archive_key(symbol, period, market=market, dataset=dataset, interval=interval)
     url = f"{DOWNLOAD_URL}/{key}"
     path = BASE / "raw" / key
     checksum = Path(str(path) + ".CHECKSUM")
@@ -133,8 +133,8 @@ def get_large_zip(symbol, dataset, period):
     }
 
 
-def historical_json(route, params):
-    url = requests.Request("GET", API + route, params=params).prepare().url
+def historical_json(route, params, *, base_url=API):
+    url = requests.Request("GET", base_url + route, params=params).prepare().url
     path = BASE / "raw" / "rest" / (sha(url.encode()) + ".json.gz")
     if path.exists():
         raw = gzip.decompress(path.read_bytes())
