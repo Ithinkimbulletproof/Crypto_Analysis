@@ -1,0 +1,135 @@
+{
+  "symbol": "BTCUSDT",
+  "rows": 3682080,
+  "history_from_utc": "2019-12-01T00:00:00+00:00",
+  "holdout_from_utc": "2022-12-01T00:00:00+00:00",
+  "until_exclusive_utc": "2026-12-01T00:00:00+00:00",
+  "archive": {
+    "bars_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+    "repair_provenance_sha256": "c64c3dbdbb4a4120bafa31af99e08a42076e3b0d663b120c686aced818d0d92f",
+    "funding_sha256": "149a4c77c9c97135666f456b8076558d5897914096b20bf236ad75c2790a1b37",
+    "validation_sha256": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450"
+  },
+  "funding_events": 7671,
+  "protocol_sha256": "e566881c064b28cbac4df0c2067fd0fda22f149eb0fecd325de24a15123f0991",
+  "runner_sha256": "7fde3200326e72c97faeb2fd52c579c95f517eb4d374ab9a4919c84aa8223430",
+  "ledger_hashes": {
+    "hours_sha256": "6eb64c14098a206e8cbcf1bf7f2728d12c923357ba50e0770cf1c04a50daf591",
+    "pairs_sha256": "f5b43b8bf67f37eec08259675b9ad942a281136d0a825e36481dc05275aedd9b",
+    "weak_sha256": "a34cc0693151c65dc43e61c96ceaeef90fcdcd1131c8e2743314e0450f2cc535",
+    "ordinary_sha256": "f3cb7134e3865811d4ab1104f09a6838686ef9c31c7a40a61fd475aba3e535ec"
+  },
+  "hour_counts": {
+    "history": {
+      "scheduled": 9864,
+      "all_minutes_traded": 9858,
+      "strong_flow": 1858,
+      "eligible_response": 1719
+    },
+    "holdout": {
+      "scheduled": 13149,
+      "all_minutes_traded": 13145,
+      "strong_flow": 3864,
+      "eligible_response": 3614
+    }
+  },
+  "selection_counts": {
+    "other": 1994,
+    "ordinary": 725,
+    "selected": 615,
+    "unavailable_reference": 229,
+    "later_same_cycle": 51
+  },
+  "weak": {
+    "signals": 615,
+    "closed": 615,
+    "days": 506,
+    "active_weeks": 183,
+    "cancelled_entry": 0,
+    "unpriced_exits": 0,
+    "delayed_exits": 0,
+    "net_bp": {
+      "mean": -18.461200962207737,
+      "se": 3.0095831830584903,
+      "lower": -25.206880708715037,
+      "upper": -11.715521215700438
+    },
+    "mean_components_bp": {
+      "gross": -1.4626805545578334,
+      "fee": 10.999042701894277,
+      "spread": 1.9998259019185427,
+      "slippage": 3.9996518038370854,
+      "funding": 0.0,
+      "fee_only": -12.462412910709933,
+      "stress": -24.45959085693738
+    },
+    "net_usdt_fixed_300": -340.60915775273276,
+    "win_rate": 0.3284552845528455
+  },
+  "matched": {
+    "formed": 383,
+    "closed": 383,
+    "days": 344,
+    "active_weeks": 163,
+    "unpriced_legs": 0,
+    "median_lag_days": 73.0,
+    "net_increment_bp": {
+      "mean": 1.4167933557856252,
+      "se": 4.875378397172147,
+      "lower": -9.510879783636026,
+      "upper": 12.344466495207277
+    },
+    "standardized_mean_differences": {
+      "imbalance": -0.10676051026516684,
+      "log_turnover": -0.05736473591873288,
+      "log_prior_volatility": 0.05940761103561534
+    },
+    "balanced": true,
+    "weak_net_bp": -17.787526250760568,
+    "ordinary_net_bp": -19.204319606546193,
+    "weak_response_bp": 8.626062007634824,
+    "ordinary_response_bp": 27.722220793786292
+  },
+  "diagnostics": {
+    "year": {
+      "2022": {
+        "closed": 12,
+        "net_bp": -29.5392105574745
+      },
+      "2023": {
+        "closed": 130,
+        "net_bp": -29.57508886663052
+      },
+      "2024": {
+        "closed": 136,
+        "net_bp": -19.112298610948372
+      },
+      "2025": {
+        "closed": 201,
+        "net_bp": -17.080842096886933
+      },
+      "2026": {
+        "closed": 136,
+        "net_bp": -8.249151763550335
+      }
+    },
+    "side": {
+      "short": {
+        "closed": 273,
+        "net_bp": -17.448222216828643
+      },
+      "long": {
+        "closed": 342,
+        "net_bp": -19.269806802817364
+      }
+    },
+    "median_response_bp": 8.249267223175673,
+    "median_typical_response_bp": 25.56198079682117,
+    "median_response_residual_bp": -16.91370850942446
+  },
+  "verdict": {
+    "economic": "minimum_effect_excluded",
+    "comparative": "increment_unconfirmed",
+    "advances": false
+  }
+}
