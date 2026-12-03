@@ -1,0 +1,124 @@
+{
+  "symbol": "BTCUSDT",
+  "history_from_utc": "2019-12-01T00:00:00+00:00",
+  "evaluation_from_utc": "2022-12-01T00:00:00+00:00",
+  "until_exclusive_utc": "2026-12-01T00:00:00+00:00",
+  "rows": 3682080,
+  "confirmed_idle_minutes": 177,
+  "funding_events": 7671,
+  "archive": {
+    "bars_sha256": "f81963672e0db08691a7ceb70d6dbd430d04efbd96655a91c01da8d155806b33",
+    "repair_provenance_sha256": "c64c3dbdbb4a4120bafa31af99e08a42076e3b0d663b120c686aced818d0d92f",
+    "funding_sha256": "149a4c77c9c97135666f456b8076558d5897914096b20bf236ad75c2790a1b37",
+    "validation_sha256": "eae34cf6c148e986bdb965a7f28a67eb4c003a6bb5105e18f3a3f0a9bb894450"
+  },
+  "protocol_sha256": "7969dec8ed8d2b413e0f63921bc7d5b045e82271f3229b8b8f6ab85aa166c2c7",
+  "runner_sha256": "eafecaf80a033221dcff52e42e8261e6664736c3fe780bcc979bb93a0bf733cb",
+  "ledger_sha256": {
+    "events": "3444e696fd506d057eace0b630d23ea0495d6f5052ef9496317e2ea39d3c2915",
+    "round": "2de4e779d5b1b59d09a163a531257a57a892b6e8c42580aa091739a88d46b652",
+    "control": "7f15ab5c50ff13381bc953e11dd8e2bbf72b52da72e56a8b4f72b1c634788e92",
+    "pairs": "bbaa08de3f48112785c8dc03bfd72a163efd105ef72ab19e7ee472697ccb8a1c"
+  },
+  "selection_counts": {
+    "control": {
+      "selected": 538,
+      "later_in_cycle": 118,
+      "outside_window": 105
+    },
+    "round": {
+      "selected": 631,
+      "outside_window": 141,
+      "later_in_cycle": 124
+    }
+  },
+  "controls_also_crossing_round": 26,
+  "round": {
+    "signals": 631,
+    "closed": 630,
+    "days": 527,
+    "active_weeks": 181,
+    "cancelled_entry": 1,
+    "unpriced_exits": 0,
+    "delayed_exits": 0,
+    "net_bp": {
+      "mean": -20.677316219091946,
+      "se": 3.366428004490842,
+      "lower": -28.22282794835772,
+      "upper": -13.131804489826173
+    },
+    "mean_components_bp": {
+      "gross": -3.673077057483197,
+      "fee": 11.002743200826028,
+      "spread": 2.000498653594239,
+      "slippage": 4.000997307188478,
+      "funding": 0.0,
+      "fee_only": -14.674413111609656,
+      "stress": -26.680008727997667
+    },
+    "net_usdt_fixed_300": -390.80127654083776,
+    "win_rate": 0.31746031746031744
+  },
+  "matched": {
+    "formed": 486,
+    "closed": 485,
+    "days": 429,
+    "active_weeks": 172,
+    "unpriced_legs": 0,
+    "median_lag_days": 9.00173611111111,
+    "net_increment_bp": {
+      "mean": -6.384323350971972,
+      "se": 5.2668255579531,
+      "lower": -18.189386156568048,
+      "upper": 5.420739454624107
+    },
+    "round_net_bp": -20.536575289708082,
+    "control_net_bp": -14.15225193873611,
+    "standardized_mean_differences": {
+      "log_price": 0.03164424025898617,
+      "log_volatility": 0.02296698828043554,
+      "prior_move_bp": -0.035040419141940185,
+      "signal_move": -0.09846765707347552
+    },
+    "balanced": true
+  },
+  "diagnostics": {
+    "year": {
+      "2022": {
+        "closed": 2,
+        "net_bp": 57.81133508076272
+      },
+      "2023": {
+        "closed": 51,
+        "net_bp": -7.720910884736154
+      },
+      "2024": {
+        "closed": 185,
+        "net_bp": -23.89339649750044
+      },
+      "2025": {
+        "closed": 219,
+        "net_bp": -16.04337573883582
+      },
+      "2026": {
+        "closed": 173,
+        "net_bp": -27.831143319221262
+      }
+    },
+    "side": {
+      "long": {
+        "closed": 334,
+        "net_bp": -15.417881920970506
+      },
+      "short": {
+        "closed": 296,
+        "net_bp": -26.611948163593837
+      }
+    }
+  },
+  "verdict": {
+    "economic": "minimum_effect_excluded",
+    "comparative": "increment_unconfirmed",
+    "advances": false
+  }
+}
